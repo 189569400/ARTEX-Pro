@@ -17,7 +17,7 @@ const (
 	TaskTargetHoneypotLLMAssessmentExpired     = "expired"
 	TaskTargetHoneypotLLMAssessmentFailed      = "failed"
 	MaxTaskTargetHoneypotLLMAssessmentAttempts = 3
-	MaxTaskTargetHoneypotLLMLatencyMS          = 180000
+	MaxTaskTargetHoneypotLLMLatencyMS          = 300000
 )
 
 const (

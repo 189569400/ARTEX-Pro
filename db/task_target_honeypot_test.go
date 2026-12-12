@@ -154,6 +154,7 @@ func TestNormalizeTaskTargetHoneypotLLMAssessmentResult(t *testing.T) {
 		RecommendedVerification: "independent_request",
 		ReasonCode:              "prioritize_independent_verification",
 		ModelID:                 "fixture",
+		LatencyMS:               240000,
 	})
 	if err != nil || valid.Assessment != "needs_verification" {
 		t.Fatalf("valid result=%+v err=%v", valid, err)
@@ -417,7 +418,7 @@ func TestRetryFailedTaskTargetHoneypotLLMAssessmentPreservesAttemptsAndCapsRetri
 		t.Fatalf("create initial assessment=(%+v, %v), err=%v", assessment, created, err)
 	}
 	for expectedAttempt := 2; expectedAttempt <= MaxTaskTargetHoneypotLLMAssessmentAttempts; expectedAttempt++ {
-		if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 60000); err != nil {
+		if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 240000); err != nil {
 			t.Fatalf("mark attempt %d failed: %v", assessment.Attempt, err)
 		}
 		retry, retried, err := d.RetryFailedTaskTargetHoneypotLLMAssessment(assessment.ID, input)
@@ -431,7 +432,7 @@ func TestRetryFailedTaskTargetHoneypotLLMAssessmentPreservesAttemptsAndCapsRetri
 		}
 		assessment = retry
 	}
-	if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 60000); err != nil {
+	if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 240000); err != nil {
 		t.Fatalf("mark final attempt failed: %v", err)
 	}
 	if retry, retried, err := d.RetryFailedTaskTargetHoneypotLLMAssessment(assessment.ID, input); err != nil || retried || retry != nil {
