@@ -25,9 +25,11 @@ import (
 )
 
 const (
-	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v40"
-	targetHoneypotLLMTimeout                              = 120 * time.Second
+	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v40"
+	// The observed provider P95 exceeds two minutes, so allow slow valid responses
+	// to finish while keeping each assessment bounded.
+	targetHoneypotLLMTimeout                              = 4 * time.Minute
 	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
 	targetHoneypotLLMMaxInputBytes                        = 256 << 10

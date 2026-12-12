@@ -2012,6 +2012,12 @@ func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotLLMTimeoutProvidesLatencyHeadroom(t *testing.T) {
+	if targetHoneypotLLMTimeout < 3*time.Minute {
+		t.Fatalf("honeypot assessment timeout = %s, want at least 3m for observed provider latency", targetHoneypotLLMTimeout)
+	}
+}
+
 func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
 	risk := &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected}
 	for _, version := range []string{"target-honeypot-assessment-v2", targetHoneypotLLMPromptVersion} {
