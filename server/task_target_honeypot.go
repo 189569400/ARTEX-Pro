@@ -39,7 +39,7 @@ type taskTargetHoneypotDTO struct {
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
 	return enabled && risk != nil && risk.Status == db.TaskTargetHoneypotStatusSuspected && assessment != nil &&
-		assessment.State == db.TaskTargetHoneypotLLMAssessmentFailed && assessment.PromptVersion != targetHoneypotLLMPromptVersion
+		assessment.State == db.TaskTargetHoneypotLLMAssessmentFailed && assessment.Attempt < db.MaxTaskTargetHoneypotLLMAssessmentAttempts
 }
 
 // targetHoneypotSignalReporter records Worker signals and applies a task-local
@@ -1912,7 +1912,7 @@ func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *
 		writeErr(w, http.StatusInternalServerError, "蜜罐 LLM 评估记录无效")
 		return
 	}
-	record, created, err := pg.CreateTaskTargetHoneypotLLMAssessment(db.TaskTargetHoneypotLLMAssessmentInput{
+	record, created, err := pg.RetryFailedTaskTargetHoneypotLLMAssessment(previous.ID, db.TaskTargetHoneypotLLMAssessmentInput{
 		RiskID: riskID, TaskID: taskID, SummaryHash: summaryHash,
 		RuleVersion: targetHoneypotLLMRuleVersion, PromptVersion: targetHoneypotLLMPromptVersion, AssessmentInput: payload,
 	})
@@ -1921,7 +1921,7 @@ func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *
 		return
 	}
 	if !created || record == nil {
-		writeErr(w, http.StatusConflict, "当前版本的 LLM 评估已在进行或已完成")
+		writeErr(w, http.StatusConflict, "该蜜罐线索没有可重试的失败评估，或已达到重试上限")
 		return
 	}
 	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(record, summary, payload) }) {

@@ -374,6 +374,74 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	}
 }
 
+func TestRetryFailedTaskTargetHoneypotLLMAssessmentPreservesAttemptsAndCapsRetries(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("LLM retry fixture", "retry a timed out assessment", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-retry-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8443, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat("f", 64),
+		RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v1",
+		AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+	}
+	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(input)
+	if err != nil || !created || assessment == nil || assessment.Attempt != 1 {
+		t.Fatalf("create initial assessment=(%+v, %v), err=%v", assessment, created, err)
+	}
+	for expectedAttempt := 2; expectedAttempt <= MaxTaskTargetHoneypotLLMAssessmentAttempts; expectedAttempt++ {
+		if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 60000); err != nil {
+			t.Fatalf("mark attempt %d failed: %v", assessment.Attempt, err)
+		}
+		retry, retried, err := d.RetryFailedTaskTargetHoneypotLLMAssessment(assessment.ID, input)
+		if err != nil || !retried || retry == nil || retry.Attempt != expectedAttempt {
+			t.Fatalf("create retry attempt %d=(%+v, %v), err=%v", expectedAttempt, retry, retried, err)
+		}
+		if expectedAttempt == 2 {
+			if staleRetry, retriedStale, staleErr := d.RetryFailedTaskTargetHoneypotLLMAssessment(assessment.ID, input); staleErr != nil || retriedStale || staleRetry != nil {
+				t.Fatalf("older failed attempt was retried: result=(%+v, %v), err=%v", staleRetry, retriedStale, staleErr)
+			}
+		}
+		assessment = retry
+	}
+	if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "timeout", 60000); err != nil {
+		t.Fatalf("mark final attempt failed: %v", err)
+	}
+	if retry, retried, err := d.RetryFailedTaskTargetHoneypotLLMAssessment(assessment.ID, input); err != nil || retried || retry != nil {
+		t.Fatalf("retry beyond attempt limit=(%+v, %v), err=%v", retry, retried, err)
+	}
+	history, err := d.TaskTargetHoneypotLLMAssessmentHistory(task.ID, risk.ID, MaxTaskTargetHoneypotLLMAssessmentAttempts)
+	if err != nil || len(history) != MaxTaskTargetHoneypotLLMAssessmentAttempts {
+		t.Fatalf("assessment history length=%d err=%v; want %d retained attempts", len(history), err, MaxTaskTargetHoneypotLLMAssessmentAttempts)
+	}
+}
+
 func TestSuspectedTargetHoneypotsReachBoundedVerification(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {

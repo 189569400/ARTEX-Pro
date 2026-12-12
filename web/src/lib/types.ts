@@ -117,6 +117,7 @@ export interface TaskTargetHoneypotLLMAssessment {
   prompt_version: string;
   model_id?: string;
   state: "shadow" | "displayed" | "accepted" | "rejected" | "expired" | "failed";
+  attempt: number;
   latency_ms?: number;
   failure_class?: "provider_unavailable" | "timeout" | "provider_error" | "invalid_output" | "verdict_action_failed";
   failure_reason_code?:

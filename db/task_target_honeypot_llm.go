@@ -10,12 +10,14 @@ import (
 )
 
 const (
-	TaskTargetHoneypotLLMAssessmentShadow    = "shadow"
-	TaskTargetHoneypotLLMAssessmentDisplayed = "displayed"
-	TaskTargetHoneypotLLMAssessmentAccepted  = "accepted"
-	TaskTargetHoneypotLLMAssessmentRejected  = "rejected"
-	TaskTargetHoneypotLLMAssessmentExpired   = "expired"
-	TaskTargetHoneypotLLMAssessmentFailed    = "failed"
+	TaskTargetHoneypotLLMAssessmentShadow      = "shadow"
+	TaskTargetHoneypotLLMAssessmentDisplayed   = "displayed"
+	TaskTargetHoneypotLLMAssessmentAccepted    = "accepted"
+	TaskTargetHoneypotLLMAssessmentRejected    = "rejected"
+	TaskTargetHoneypotLLMAssessmentExpired     = "expired"
+	TaskTargetHoneypotLLMAssessmentFailed      = "failed"
+	MaxTaskTargetHoneypotLLMAssessmentAttempts = 3
+	MaxTaskTargetHoneypotLLMLatencyMS          = 180000
 )
 
 const (
@@ -48,6 +50,7 @@ type TaskTargetHoneypotLLMAssessment struct {
 	PromptVersion           string    `json:"prompt_version"`
 	ModelID                 string    `json:"model_id,omitempty"`
 	State                   string    `json:"state"`
+	Attempt                 int       `json:"attempt"`
 	LatencyMS               int       `json:"latency_ms,omitempty"`
 	FailureClass            string    `json:"failure_class,omitempty"`
 	FailureReasonCode       string    `json:"failure_reason_code,omitempty"`
@@ -107,7 +110,7 @@ type TaskTargetHoneypotLLMAssessmentResult struct {
 const taskTargetHoneypotLLMAssessmentCols = `id, risk_id, task_id,
 COALESCE(assessment,''), COALESCE(confidence,''), supporting_signal_ids, counter_signal_ids,
 	COALESCE(recommended_verification,''), COALESCE(reason_code,''), COALESCE(adversarial_analysis,''), summary_hash, rule_version,
-prompt_version, COALESCE(model_id,''), state, COALESCE(latency_ms,0), COALESCE(failure_class,''),
+prompt_version, COALESCE(model_id,''), state, attempt, COALESCE(latency_ms,0), COALESCE(failure_class,''),
 COALESCE(failure_reason_code,''),
 created_at, updated_at`
 
@@ -118,7 +121,7 @@ func scanTaskTargetHoneypotLLMAssessment(row interface{ Scan(...any) error }) (*
 		&assessment.ID, &assessment.RiskID, &assessment.TaskID,
 		&assessment.Assessment, &assessment.Confidence, &supporting, &counter,
 		&assessment.RecommendedVerification, &assessment.ReasonCode, &assessment.AdversarialAnalysis, &assessment.SummaryHash,
-		&assessment.RuleVersion, &assessment.PromptVersion, &assessment.ModelID, &assessment.State,
+		&assessment.RuleVersion, &assessment.PromptVersion, &assessment.ModelID, &assessment.State, &assessment.Attempt,
 		&assessment.LatencyMS, &assessment.FailureClass, &assessment.FailureReasonCode,
 		&assessment.CreatedAt, &assessment.UpdatedAt,
 	); err != nil {
@@ -161,7 +164,7 @@ func normalizeTaskTargetHoneypotLLMAssessmentInput(input TaskTargetHoneypotLLMAs
 	return input, nil
 }
 
-// CreateTaskTargetHoneypotLLMAssessment stores the exact model input once per
+// CreateTaskTargetHoneypotLLMAssessment stores the initial model input once per
 // versioned evidence hash. Returning created=false avoids duplicate requests.
 func (d *DB) CreateTaskTargetHoneypotLLMAssessment(input TaskTargetHoneypotLLMAssessmentInput) (*TaskTargetHoneypotLLMAssessment, bool, error) {
 	input, err := normalizeTaskTargetHoneypotLLMAssessmentInput(input)
@@ -170,19 +173,90 @@ func (d *DB) CreateTaskTargetHoneypotLLMAssessment(input TaskTargetHoneypotLLMAs
 	}
 	assessment, err := scanTaskTargetHoneypotLLMAssessment(d.QueryRow(`
 		INSERT INTO task_target_honeypot_llm_assessments(
-			risk_id, task_id, summary_hash, rule_version, prompt_version, assessment_input, state
+			risk_id, task_id, summary_hash, rule_version, prompt_version, assessment_input, attempt, state
 		)
-			SELECT risk.id, risk.task_id, $3, $4, $5, $6::text, 'shadow'
+			SELECT risk.id, risk.task_id, $3, $4, $5, $6::text, 1, 'shadow'
 		FROM task_target_honeypots risk
 		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
 		WHERE risk.id=$1 AND risk.task_id=$2 AND risk.status='suspected'
-		ON CONFLICT (risk_id, summary_hash) DO NOTHING
+		ON CONFLICT (risk_id, summary_hash, attempt) DO NOTHING
 		RETURNING `+taskTargetHoneypotLLMAssessmentCols, input.RiskID, input.TaskID,
 		input.SummaryHash, input.RuleVersion, input.PromptVersion, string(input.AssessmentInput)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
+		return nil, false, err
+	}
+	return assessment, true, nil
+}
+
+// RetryFailedTaskTargetHoneypotLLMAssessment appends a bounded attempt for the
+// latest failed assessment while preserving the failed row for audit history.
+func (d *DB) RetryFailedTaskTargetHoneypotLLMAssessment(previousID int64, input TaskTargetHoneypotLLMAssessmentInput) (*TaskTargetHoneypotLLMAssessment, bool, error) {
+	input, err := normalizeTaskTargetHoneypotLLMAssessmentInput(input)
+	if err != nil {
+		return nil, false, err
+	}
+	if previousID <= 0 {
+		return nil, false, fmt.Errorf("%w: invalid previous LLM assessment id", ErrTaskTargetHoneypotInvalid)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-llm-retry:' || $1::text || ':' || $2, 0))`, input.RiskID, input.SummaryHash); err != nil {
+		return nil, false, err
+	}
+	var eligible bool
+	if err := tx.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM task_target_honeypots risk
+			JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+			JOIN task_target_honeypot_llm_assessments previous
+			  ON previous.id=$3 AND previous.risk_id=risk.id AND previous.task_id=risk.task_id
+			WHERE risk.id=$1 AND risk.task_id=$2 AND risk.status='suspected'
+			  AND previous.state='failed'
+			  AND previous.id=(
+				SELECT latest.id FROM task_target_honeypot_llm_assessments latest
+				WHERE latest.risk_id=risk.id ORDER BY latest.id DESC LIMIT 1
+			  )
+		)`, input.RiskID, input.TaskID, previousID).Scan(&eligible); err != nil {
+		return nil, false, err
+	}
+	if !eligible {
+		return nil, false, nil
+	}
+	var attempt int
+	if err := tx.QueryRow(`
+		SELECT COALESCE(MAX(attempt), 0) + 1
+		FROM task_target_honeypot_llm_assessments
+		WHERE risk_id=$1 AND summary_hash=$2`, input.RiskID, input.SummaryHash).Scan(&attempt); err != nil {
+		return nil, false, err
+	}
+	if attempt > MaxTaskTargetHoneypotLLMAssessmentAttempts {
+		return nil, false, nil
+	}
+	assessment, err := scanTaskTargetHoneypotLLMAssessment(tx.QueryRow(`
+		INSERT INTO task_target_honeypot_llm_assessments(
+			risk_id, task_id, summary_hash, rule_version, prompt_version, assessment_input, attempt, state
+		)
+			SELECT risk.id, risk.task_id, $3, $4, $5, $6::text, $7, 'shadow'
+			FROM task_target_honeypots risk
+			JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+			WHERE risk.id=$1 AND risk.task_id=$2 AND risk.status='suspected'
+		ON CONFLICT (risk_id, summary_hash, attempt) DO NOTHING
+		RETURNING `+taskTargetHoneypotLLMAssessmentCols,
+		input.RiskID, input.TaskID, input.SummaryHash, input.RuleVersion, input.PromptVersion, string(input.AssessmentInput), attempt))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
 	return assessment, true, nil
@@ -346,7 +420,7 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 	if result.Assessment != "needs_verification" && result.Assessment != "inconclusive" && result.Assessment != "suspected" && result.RecommendedVerification != "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: non-verification assessment cannot request verification", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.LatencyMS < 0 || result.LatencyMS > 120000 || len(result.ModelID) > 256 || len([]rune(result.AdversarialAnalysis)) > 1000 {
+	if result.LatencyMS < 0 || result.LatencyMS > MaxTaskTargetHoneypotLLMLatencyMS || len(result.ModelID) > 256 || len([]rune(result.AdversarialAnalysis)) > 1000 {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM assessment metadata", ErrTaskTargetHoneypotInvalid)
 	}
 	if _, err := marshalTaskTargetHoneypotLLMSignalIDs(result.SupportingSignalIDs); err != nil {
@@ -468,7 +542,7 @@ func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, 
 func (d *DB) FailTaskTargetHoneypotLLMAssessmentWithReason(id int64, failureClass, failureReasonCode string, latencyMS int) error {
 	failureClass = strings.TrimSpace(failureClass)
 	failureReasonCode = strings.TrimSpace(failureReasonCode)
-	if id <= 0 || latencyMS < 0 || latencyMS > 120000 {
+	if id <= 0 || latencyMS < 0 || latencyMS > MaxTaskTargetHoneypotLLMLatencyMS {
 		return fmt.Errorf("%w: invalid LLM assessment failure", ErrTaskTargetHoneypotInvalid)
 	}
 	switch failureClass {

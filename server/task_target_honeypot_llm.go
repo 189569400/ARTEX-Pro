@@ -27,7 +27,7 @@ import (
 const (
 	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
 	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v40"
-	targetHoneypotLLMTimeout                              = 60 * time.Second
+	targetHoneypotLLMTimeout                              = 120 * time.Second
 	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
 	targetHoneypotLLMMaxInputBytes                        = 256 << 10

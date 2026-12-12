@@ -2005,16 +2005,16 @@ func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 
 func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
 	risk := &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected}
-	for _, version := range []string{"target-honeypot-assessment-v2", "target-honeypot-assessment-v32", "target-honeypot-assessment-v33"} {
-		legacy := &db.TaskTargetHoneypotLLMAssessment{
-			State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: version,
+	for _, version := range []string{"target-honeypot-assessment-v2", targetHoneypotLLMPromptVersion} {
+		failed := &db.TaskTargetHoneypotLLMAssessment{
+			State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: version, Attempt: 1,
 		}
-		if !targetHoneypotLLMAssessmentRetryable(true, risk, legacy) {
+		if !targetHoneypotLLMAssessmentRetryable(true, risk, failed) {
 			t.Fatalf("failed assessment at %s should be retryable", version)
 		}
 	}
 	legacy := &db.TaskTargetHoneypotLLMAssessment{
-		State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: "target-honeypot-assessment-v33",
+		State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: "target-honeypot-assessment-v33", Attempt: 1,
 	}
 	for _, test := range []struct {
 		name       string
@@ -2025,7 +2025,7 @@ func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
 		{name: "disabled", risk: risk, assessment: legacy},
 		{name: "not suspected", enabled: true, risk: &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusAvoided}, assessment: legacy},
 		{name: "not failed", enabled: true, risk: risk, assessment: &db.TaskTargetHoneypotLLMAssessment{PromptVersion: "target-honeypot-assessment-v2"}},
-		{name: "current version", enabled: true, risk: risk, assessment: &db.TaskTargetHoneypotLLMAssessment{State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: targetHoneypotLLMPromptVersion}},
+		{name: "attempt limit", enabled: true, risk: risk, assessment: &db.TaskTargetHoneypotLLMAssessment{State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: targetHoneypotLLMPromptVersion, Attempt: db.MaxTaskTargetHoneypotLLMAssessmentAttempts}},
 		{name: "missing risk", enabled: true, assessment: legacy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
