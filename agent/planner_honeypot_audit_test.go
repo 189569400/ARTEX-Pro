@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -11,6 +12,73 @@ import (
 )
 
 const serviceAuditBatchSize = 64
+
+func TestEnsureTargetHoneypotDirectVerificationWaitsForSavedAssessment(t *testing.T) {
+	pg := testDB(t)
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := pg.CreateTaskWithOptions("等待蜜罐评估证据", "只在评估证据保存后派发离线核验", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pg.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	host := fmt.Sprintf("honeypot-evidence-%d.invalid", task.ID)
+	assetID, err := pg.Assets().UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := pg.Assets().DeleteByIDs([]int64{assetID}); err != nil {
+			t.Errorf("delete test asset: %v", err)
+		}
+	})
+	risk, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 18080, Scheme: "http",
+		Source: "operator", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exploration := pg.Exploration(task.ExplorationID)
+	available, err := pg.Assets().TargetHoneypotVerificationEvidenceAvailable(task.ID, risk.ID)
+	if err != nil || available {
+		t.Fatalf("assessment evidence available before assessment=%v err=%v; want false", available, err)
+	}
+	if id, created, err := ensureTargetHoneypotDirectVerificationIntent(task.ID, pg.Assets(), exploration); err != nil || created || id != 0 {
+		t.Fatalf("verification before assessment=(%d, %v), err=%v; want no intent", id, created, err)
+	}
+	intents, err := exploration.ListByKind(db.KindIntent, 20)
+	if err != nil || len(intents) != 0 {
+		t.Fatalf("intents before assessment=%d err=%v; want none", len(intents), err)
+	}
+	_, created, err := pg.CreateTaskTargetHoneypotLLMAssessment(db.TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat("a", 64),
+		RuleVersion: "target-honeypot-rules-fixture", PromptVersion: "target-honeypot-assessment-fixture",
+		AssessmentInput: []byte(`{"http_exchange_available":true}`),
+	})
+	if err != nil || !created {
+		t.Fatalf("save assessment evidence: created=%v err=%v", created, err)
+	}
+	available, err = pg.Assets().TargetHoneypotVerificationEvidenceAvailable(task.ID, risk.ID)
+	if err != nil || !available {
+		t.Fatalf("assessment evidence available after assessment=%v err=%v; want true", available, err)
+	}
+	id, created, err := ensureTargetHoneypotDirectVerificationIntent(task.ID, pg.Assets(), exploration)
+	if err != nil || !created || id <= 0 {
+		t.Fatalf("verification after assessment=(%d, %v), err=%v", id, created, err)
+	}
+	intent, err := exploration.GetNode(id)
+	if err != nil || intent == nil || !strings.Contains(string(intent.Payload), fmt.Sprintf(`"target_honeypot_risk_id":%d`, risk.ID)) {
+		t.Fatalf("verification intent is not bound to risk %d: intent=%+v err=%v", risk.ID, intent, err)
+	}
+}
 
 func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T) {
 	pg := testDB(t)

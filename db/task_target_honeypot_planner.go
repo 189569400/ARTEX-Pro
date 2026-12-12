@@ -513,3 +513,18 @@ func (s *AssetStore) TargetHoneypotVerificationEvidence(taskID, riskID int64) ([
 	}
 	return append([]byte(nil), items[0].AssessmentInput...), nil
 }
+
+// TargetHoneypotVerificationEvidenceAvailable checks for a saved assessment
+// input without loading its potentially large evidence payload into the planner.
+func (s *AssetStore) TargetHoneypotVerificationEvidenceAvailable(taskID, riskID int64) (bool, error) {
+	if _, err := s.TargetHoneypotVerificationEndpoint(taskID, riskID); err != nil {
+		return false, err
+	}
+	var available bool
+	err := s.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM task_target_honeypot_llm_assessments
+			WHERE task_id=$1 AND risk_id=$2 AND assessment_input IS NOT NULL
+		)`, taskID, riskID).Scan(&available)
+	return available, err
+}

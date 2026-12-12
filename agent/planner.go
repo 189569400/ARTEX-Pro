@@ -277,6 +277,13 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 		if exists {
 			continue
 		}
+		evidenceAvailable, err := assets.TargetHoneypotVerificationEvidenceAvailable(taskID, candidate.RiskID)
+		if err != nil {
+			return 0, false, fmt.Errorf("检查蜜罐候选已保存评估证据失败: %w", err)
+		}
+		if !evidenceAvailable {
+			continue
+		}
 		hits, err := assets.CheckAssetsIntercept(taskID, []int64{candidate.AssetID})
 		if err != nil {
 			return 0, false, fmt.Errorf("检查蜜罐候选隔离规则失败: %w", err)
