@@ -183,7 +183,7 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		"专用蜜罐核验子意图只核验自己绑定的单条线索。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试两次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试两次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。探测结果作为子 Agent 的核验事实交回主 Agent；不启动单独的 LLM 评估。",
+		"普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试两次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试两次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。离线核验子意图不会获得此工具。",
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
@@ -502,21 +502,6 @@ func targetHoneypotProbeTargetHasRiskID(target db.TaskTargetHoneypotProbeTarget,
 		}
 	}
 	return false
-}
-
-func (t *ToolSet) preflightTargetHoneypotService(ctx context.Context, riskID int64) (int, int, error) {
-	if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
-		return 0, 0, fmt.Errorf("服务探测需要任务资产、当前意图和专用 Runner")
-	}
-	if riskID <= 0 || riskID != t.targetHoneypotVerificationRiskID {
-		return 0, 0, fmt.Errorf("核验意图未绑定唯一蜜罐线索")
-	}
-	targets, err := t.listTargetHoneypotServiceTargets(64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
-	}
-	_, completed, failed := t.runTargetHoneypotServiceProbes(ctx, targets)
-	return completed, failed, nil
 }
 
 func (t *ToolSet) preflightTargetHoneypotServices(ctx context.Context) (int, int, error) {

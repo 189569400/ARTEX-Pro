@@ -1,12 +1,30 @@
 package server
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 )
+
+func TestTaskTargetHoneypotReadErrorIncludesReadStage(t *testing.T) {
+	response := httptest.NewRecorder()
+	writeTaskTargetHoneypotReadError(response, errors.New("database unavailable"), "线索列表")
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("HTTP status=%d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if !strings.Contains(response.Body.String(), "蜜罐记录读取失败（线索列表）") {
+		t.Fatalf("response=%s, missing read-stage error", response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "database unavailable") {
+		t.Fatalf("response leaked internal error: %s", response.Body.String())
+	}
+}
 
 func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 	port := 443

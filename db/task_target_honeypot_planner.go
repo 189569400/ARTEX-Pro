@@ -497,3 +497,19 @@ func (s *AssetStore) TargetHoneypotVerificationEndpoint(taskID, riskID int64) (T
 	}
 	return endpoint, nil
 }
+
+// TargetHoneypotVerificationEvidence returns the latest saved assessment input
+// for an endpoint that is still authorized for task-local verification.
+func (s *AssetStore) TargetHoneypotVerificationEvidence(taskID, riskID int64) ([]byte, error) {
+	if _, err := s.TargetHoneypotVerificationEndpoint(taskID, riskID); err != nil {
+		return nil, err
+	}
+	items, err := s.db.TaskTargetHoneypotLLMAssessmentHistory(taskID, riskID, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 || len(items[0].AssessmentInput) == 0 {
+		return nil, ErrTaskTargetHoneypotNotFound
+	}
+	return append([]byte(nil), items[0].AssessmentInput...), nil
+}

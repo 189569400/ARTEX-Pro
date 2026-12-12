@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -803,6 +804,65 @@ func TestTaskTargetHoneypotLLMAssessmentHistoryIsTaskAndRiskScoped(t *testing.T)
 	}
 	if _, err := d.TaskTargetHoneypotLLMAssessmentHistory(task.ID, firstRisk.ID, 0); err == nil {
 		t.Fatal("zero history limit must be rejected")
+	}
+}
+
+func TestTargetHoneypotVerificationEvidenceUsesLatestInScopeAssessment(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("蜜罐离线核验记录", "复用当前任务内保存的评估证据", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "192.0.2.10"
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + host + ":8080", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8080, Scheme: "http",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createAssessment := func(hash, body string) []byte {
+		t.Helper()
+		input := []byte(fmt.Sprintf(`{"transport_protocol":"http","http_exchange_available":true,"target_url":"http://%s:8080/","response_status":200,"response_body":%q}`, host, body))
+		assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(hash, 64),
+			RuleVersion: "target-honeypot-rules-fixture", PromptVersion: "target-honeypot-assessment-fixture",
+			AssessmentInput: input,
+		})
+		if err != nil || !created || assessment == nil {
+			t.Fatalf("create saved assessment=(%+v, %v), err=%v", assessment, created, err)
+		}
+		return input
+	}
+	createAssessment("a", "older saved observation")
+	want := createAssessment("b", "latest saved observation")
+
+	got, err := assets.TargetHoneypotVerificationEvidence(task.ID, risk.ID)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("saved verifier evidence=%s err=%v, want latest task-local assessment", got, err)
+	}
+	if _, err := assets.TargetHoneypotVerificationEvidence(task.ID+1, risk.ID); err == nil {
+		t.Fatal("verification evidence escaped its task scope")
+	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET status='resolved' WHERE task_id=$1 AND id=$2`, task.ID, risk.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.TargetHoneypotVerificationEvidence(task.ID, risk.ID); err == nil {
+		t.Fatal("offline verification read evidence for a resolved risk")
 	}
 }
 

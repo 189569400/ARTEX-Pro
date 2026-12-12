@@ -170,8 +170,8 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 	}
 }
 
-func TestTargetHoneypotVerificationGuidanceAllowsBoundedEvidenceCollection(t *testing.T) {
-	for _, phrase := range []string{"一次有界只读预检", "不代表目标正常", "probe_target_honeypot_services", "最多选择 1–4 个", "只发送 GET", "一次 record_fact", "立即结束", "不得自行更新蜜罐状态"} {
+func TestTargetHoneypotVerificationGuidanceIsOffline(t *testing.T) {
+	for _, phrase := range []string{"离线核验", "不得发起 HTTP、TCP", "不可信观测数据", "证据不足", "一次 record_fact", "不得自行更新蜜罐状态"} {
 		if !strings.Contains(targetHoneypotVerificationWorkerGuidance, phrase) {
 			t.Errorf("核验子任务提示缺少规则 %q", phrase)
 		}
@@ -184,6 +184,9 @@ func TestTargetHoneypotVerificationGuidanceAllowsBoundedEvidenceCollection(t *te
 	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		return map[string]any{}, nil
 	})
+	tools.setTargetHoneypotServicePathProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error) {
+		return map[string]any{}, nil
+	})
 	tools.SetTargetHoneypotVerificationRiskID(8)
 	names := toolNames(targetHoneypotVerificationTools(tools.WorkerTools()))
 	hasFact, hasProbe := false, false
@@ -191,8 +194,121 @@ func TestTargetHoneypotVerificationGuidanceAllowsBoundedEvidenceCollection(t *te
 		hasFact = hasFact || name == "record_fact"
 		hasProbe = hasProbe || name == "probe_target_honeypot_services"
 	}
-	if !hasFact || !hasProbe || len(names) != 2 {
-		t.Fatalf("核验子任务可用工具=%v，期望只包含 record_fact 和精确端点只读探测", names)
+	if !hasFact || hasProbe || len(names) != 1 {
+		t.Fatalf("核验子任务可用工具=%v，期望只包含 record_fact", names)
+	}
+}
+
+func TestCompactTargetHoneypotVerificationEvidenceKeepsBoundedDirectEvidence(t *testing.T) {
+	body := strings.Repeat("响应正文", 1200)
+	raw, err := json.Marshal(map[string]any{
+		"transport_protocol":      "http",
+		"application_protocol":    "http",
+		"port":                    8080,
+		"signal_ids":              []string{"inconsistent_service"},
+		"confidence":              "low",
+		"http_exchange_available": true,
+		"response_status":         200,
+		"response_headers": map[string][]string{
+			"Server":        {"unusual-server"},
+			"Set-Cookie":    {"session=secret-value"},
+			"Authorization": {"Bearer secret-value"},
+			"Content-Type":  {"text/html"},
+		},
+		"response_body":    body,
+		"related_services": []map[string]any{{"url": "http://other-host.invalid/"}},
+		"related_endpoint_behavior": map[string]int{
+			"compared_http_exchange_count":       3,
+			"matching_http_response_shape_count": 0,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compact, err := compactTargetHoneypotVerificationEvidence(raw, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(compact)
+	for _, expected := range []string{"\"risk_id\":31", "\"signal_ids\":[\"inconsistent_service\"]", "unusual-server", "\"compared_http_exchange_count\":3", "[截断]"} {
+		if !strings.Contains(text, expected) {
+			t.Errorf("compact evidence missing %q: %s", expected, text)
+		}
+	}
+	for _, forbidden := range []string{"secret-value", "other-host.invalid", "related_services"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("compact evidence retained %q", forbidden)
+		}
+	}
+	if len(compact) > maxTargetHoneypotVerificationEvidenceOutput {
+		t.Fatalf("compact evidence size=%d, limit=%d", len(compact), maxTargetHoneypotVerificationEvidenceOutput)
+	}
+}
+
+func TestCompactTargetHoneypotVerificationEvidenceCapsObservationHistory(t *testing.T) {
+	largeText := strings.Repeat("evidence", 512)
+	headers := make(map[string][]string, 24)
+	for i := 0; i < 24; i++ {
+		headers[fmt.Sprintf("X-Evidence-%02d", i)] = []string{largeText, largeText}
+	}
+	observedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	prior := make([]map[string]any, 5)
+	related := make([]map[string]any, 9)
+	for i := range prior {
+		prior[i] = map[string]any{
+			"assessment_id": i + 1, "observed_at": observedAt, "transport_protocol": "http",
+			"application_protocol": "http", "signal_ids": []string{"inconsistent_service"},
+			"request_path": "/", "request_method": "GET", "http_status": 200,
+			"response_headers": headers, "response_header_names": []string{"Server", "Content-Type"},
+			"response_body": largeText, "response_body_sha256": strings.Repeat("a", 64),
+			"tcp_response": largeText, "tcp_response_sha256": strings.Repeat("b", 64),
+		}
+	}
+	for i := range related {
+		related[i] = map[string]any{
+			"risk_id": i + 20, "port": 8000 + i, "scheme": "http", "service_type": largeText,
+			"service_name": largeText, "observation": prior[0],
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"transport_protocol": "http", "application_protocol": "http", "port": 8080,
+		"signal_ids": []string{"inconsistent_service"}, "confidence": "low",
+		"response_headers": headers, "response_body": largeText, "tcp_response": largeText,
+		"prior_observations": prior, "related_endpoint_observations": related,
+		"host_service_profile": map[string]any{
+			"endpoint_count": 100, "distinct_port_count": 100, "distinct_page_title_count": 100,
+			"protocol_counts": map[string]int{largeText: 1}, "service_type_counts": map[string]int{largeText: 1},
+			"http_status_counts": map[int]int{200: 100},
+			"page_title_samples": []string{largeText}, "service_name_samples": []string{largeText},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compact, err := compactTargetHoneypotVerificationEvidence(raw, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compact) > maxTargetHoneypotVerificationEvidenceOutput {
+		t.Fatalf("compact evidence size=%d, limit=%d", len(compact), maxTargetHoneypotVerificationEvidenceOutput)
+	}
+	var result struct {
+		Evidence targetHoneypotVerificationAssessment `json:"evidence"`
+	}
+	if err := json.Unmarshal(compact, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Evidence.PriorObservations) != 2 || !result.Evidence.PriorObservationsTruncated {
+		t.Fatalf("prior observation cap=%d truncated=%v", len(result.Evidence.PriorObservations), result.Evidence.PriorObservationsTruncated)
+	}
+	if len(result.Evidence.RelatedEndpointObservations) != 4 || !result.Evidence.RelatedEndpointObservationsTruncated {
+		t.Fatalf("related observation cap=%d truncated=%v", len(result.Evidence.RelatedEndpointObservations), result.Evidence.RelatedEndpointObservationsTruncated)
+	}
+	relatedEvidence := result.Evidence.RelatedEndpointObservations[0].Observation
+	if relatedEvidence.ResponseBody != "" || len(relatedEvidence.ResponseBodySHA256) != 64 {
+		t.Fatalf("related observation should keep hashes and omit raw body: %+v", relatedEvidence)
 	}
 }
 
@@ -274,6 +390,8 @@ func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
 func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
 	for _, phrase := range []string{
 		"每条具有精确资产",
+		"离线核验",
+		"不得发起任何网络请求",
 		"核验子意图",
 		"review_target_honeypot",
 		"confirmed",
@@ -353,68 +471,6 @@ func TestPreflightTargetHoneypotServicesProbesAllTargetsAndRetriesFailures(t *te
 		if attempts[target.RiskID] != want {
 			t.Errorf("risk %d attempts=%d, want %d", target.RiskID, attempts[target.RiskID], want)
 		}
-	}
-}
-
-func TestPreflightTargetHoneypotServiceProbesOnlyBoundRisk(t *testing.T) {
-	targets := []db.TaskTargetHoneypotProbeTarget{
-		{RiskID: 7, AssetID: 99, Host: "192.0.2.1", Port: 8080, Scheme: "http"},
-		{RiskID: 8, AssetID: 99, Host: "192.0.2.1", Port: 8443, Scheme: "https"},
-		{RiskID: 9, AssetID: 99, Host: "192.0.2.1", Port: 9000, Scheme: "tcp"},
-	}
-	tools := NewToolSet(nil, "worker")
-	tools.SetTaskID(12)
-	tools.SetOwnerNode(34)
-	tools.SetTargetHoneypotVerificationRiskID(8)
-	tools.as = &db.AssetStore{}
-	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
-		if taskID != 12 || intentID != 34 || limit != 64 {
-			return nil, errors.New("candidate lookup escaped the active task or intent")
-		}
-		return targets, nil
-	}
-	var probed []int64
-	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
-		probed = append(probed, target.RiskID)
-		return map[string]any{"risk_id": target.RiskID}, nil
-	})
-
-	completed, failed, err := tools.preflightTargetHoneypotService(context.Background(), 8)
-	if err != nil || completed != 1 || failed != 0 {
-		t.Fatalf("single-risk preflight=(%d completed, %d failed), err=%v", completed, failed, err)
-	}
-	if len(probed) != 1 || probed[0] != 8 {
-		t.Fatalf("single-risk preflight probed risks %v, want [8]", probed)
-	}
-	if _, _, err := tools.preflightTargetHoneypotService(context.Background(), 7); err == nil {
-		t.Fatal("preflight accepted a risk outside the child intent binding")
-	}
-}
-
-func TestPreflightTargetHoneypotServiceStopsAfterOneRetry(t *testing.T) {
-	target := db.TaskTargetHoneypotProbeTarget{RiskID: 8, AssetID: 99, Host: "192.0.2.1", Port: 8443, Scheme: "https"}
-	tools := NewToolSet(nil, "worker")
-	tools.SetTaskID(12)
-	tools.SetOwnerNode(34)
-	tools.SetTargetHoneypotVerificationRiskID(target.RiskID)
-	tools.as = &db.AssetStore{}
-	tools.targetHoneypotServiceTargets = func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error) {
-		return []db.TaskTargetHoneypotProbeTarget{target}, nil
-	}
-	probeCalls := 0
-	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
-		probeCalls++
-		return nil, errors.New("runner unavailable")
-	})
-
-	for attempt := 1; attempt <= 3; attempt++ {
-		completed, failed, err := tools.preflightTargetHoneypotService(context.Background(), target.RiskID)
-		if err != nil || completed != 0 || failed != 1 {
-			t.Fatalf("attempt %d=(%d completed, %d failed), err=%v", attempt, completed, failed, err)
-		}
-	}
-	if probeCalls != maxTargetHoneypotServiceAttempts {
-		t.Fatalf("persistent failure triggered %d probes, want at most %d", probeCalls, maxTargetHoneypotServiceAttempts)
 	}
 }
 

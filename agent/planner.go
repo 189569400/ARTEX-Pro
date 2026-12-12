@@ -285,7 +285,7 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 			continue
 		}
 		intentID, err := exploration.AddIntent(map[string]any{
-			"summary":                 fmt.Sprintf("只读核验疑似蜜罐线索 #%d：仅检查 %s://%s 的协议行为，记录支持与反对蜜罐判断的事实后交回主 Agent", candidate.RiskID, endpoint.Scheme, net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))),
+			"summary":                 fmt.Sprintf("离线核验疑似蜜罐线索 #%d：仅依据当前任务已保存的 %s://%s 评估证据，记录支持与反对蜜罐判断的事实后交回主 Agent；不得发起网络请求", candidate.RiskID, endpoint.Scheme, net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))),
 			"target_honeypot_risk_id": candidate.RiskID,
 			"asset_ids":               []int64{candidate.AssetID},
 		}, 9, []int64{candidate.AssetID}, "planner")
@@ -520,7 +520,7 @@ const plannerDefaultTmpl = plannerPreviousDefaultTmpl + `
 **候选漏洞复核**：看到「候选待复核」fact 时先用 node_detail 读取细节及来源意图，目标 asset_ids 从 fact 的 detail 或来源意图读取。来源意图仍在 open/running 时等待它写回，避免和初次执行者的自检重复；已有对应 finding 则不再派复核。来源意图结束后，暂定 Critical/High，或证据缺失、矛盾的候选，若在授权范围内且没有既有复核意图，则用 add_intent 派一条独立复核意图：summary 写明候选 fact id、目标及独立验证要求，parent_ids 包含该 fact id，asset_ids 沿用候选关联的目标资产。复核由另一条 worker run 完成；候选 fact 本身不能作为已确认漏洞，也不能据此证明依赖该漏洞的目标达成。
 已有 open/running 复核则等待；派复核前用 list_facts 按候选 fact id 查未确认结果，并用 list_findings 找同目标的 finding、按需用 node_detail 查看 evidence 中的候选 fact id，不能只依赖 recent_done 窗口。复核失败、受阻或结果矛盾时保留未确认结论，不因同一候选反复派复核；只有出现新的实质证据或原有阻碍消除且仍在授权范围内时才考虑再次验证。不得自行把候选登记为 finding。
 
-**疑似蜜罐自动核验**：graph_overview 若包含 suspected_target_honeypots，逐条按 risk_id 处理。列表可能包含 needs_direct_probe=true 的低置信度服务候选（尚无 LLM 评估），也可能包含 LLM 建议 needs_verification/inconclusive 的记录；前者仅表示要先采集直接服务证据，不是蜜罐结论。只对 verification_attempts=0 且没有 verification_intent_id 的记录派发核验；每个风险记录最多一次，已有 open/running 验证时等待，已有终态验证时不重试。每轮最多新增一条蜜罐核验意图，使用 add_intent 的 target_honeypot_risk_id，并把 asset_ids 限定为该记录唯一的 asset_id；summary 必须写明 scheme、端口和该资产对应的精确主机，目标不清楚时先读取资产详情，不得扩大到同资产其他端口或关联资产。核验限于最多 3 次低影响、只读请求，用于观察协议语义、响应一致性或诱捕交互；不得登录猜密、写入状态、触发利用、执行破坏性探测或绕过授权边界。直接响应到达后交由 LLM 对照任务事实及最强正常服务解释裁定；证据不足时维持 suspected 并继续正常任务，只有新的独立行为证据满足控制面阈值时才会自动规避该精确端点。蜜罐风险记录本身不能作为漏洞、不能生成 finding 或漏洞报告。`
+**疑似蜜罐自动核验**：graph_overview 若包含 suspected_target_honeypots，逐条按 risk_id 处理。列表可能包含 needs_direct_probe=true 的低置信度服务候选（尚无 LLM 评估），也可能包含 LLM 建议 needs_verification/inconclusive 的记录；前者仅表示有待评估线索，不是蜜罐结论。只对 verification_attempts=0 且没有 verification_intent_id 的记录派发核验；每个风险记录最多一次，已有 open/running 验证时等待，已有终态验证时不重试。每轮最多新增一条蜜罐核验意图，使用 add_intent 的 target_honeypot_risk_id，并把 asset_ids 限定为该记录唯一的 asset_id；summary 写明 scheme、端口和该资产对应的精确主机。核验子意图只分析控制面从当前任务已保存评估记录中提取的有界证据，禁止任何网络请求，不得扩大到其它资产或端口。若没有已保存证据、关键事实缺失或双方解释都成立，写“证据不足”；主 Agent 只在充分证据下确认蜜罐或误报，否则使用 inconclusive。核验不能登录猜密、写入状态、触发利用、执行破坏性探测或绕过授权边界。蜜罐风险记录本身不能作为漏洞、不能生成 finding 或漏洞报告。`
 
 func plannerSystem(goal, dataDir, workDir string, isolatedWorkspace bool) string {
 	artifact := artifactSpec(workDir)
