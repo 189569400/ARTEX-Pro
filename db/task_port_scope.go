@@ -166,12 +166,22 @@ func taskPortLists(text string, markers []string, intersect bool) (map[int]struc
 			if relative < 0 {
 				break
 			}
-			found = true
-			start := cursor + relative + len(lowerMarker)
+			markerStart := cursor + relative
+			if intersect && taskPortMarkerIsNegated(text, markerStart) {
+				cursor = markerStart + len(lowerMarker)
+				continue
+			}
+			start := markerStart + len(lowerMarker)
 			rawList, end := taskPortListAfter(text, start)
 			if rawList == "" {
-				return nil, true, fmt.Errorf("explicit task port scope is missing a valid port list")
+				if taskPortMarkerHasListSyntax(text, start) {
+					found = true
+					return nil, true, fmt.Errorf("explicit task port scope is missing a valid port list")
+				}
+				cursor = start
+				continue
 			}
+			found = true
 			ports, err := parseTaskPortList(rawList)
 			if err != nil {
 				return nil, true, err
@@ -199,6 +209,52 @@ func taskPortLists(text string, markers []string, intersect bool) (map[int]struc
 		}
 	}
 	return values, found, nil
+}
+
+func taskPortMarkerHasListSyntax(text string, start int) bool {
+	i := start
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if unicode.IsSpace(r) {
+			i += size
+			continue
+		}
+		if r == ':' || r == '：' {
+			return true
+		}
+		return r >= '0' && r <= '9'
+	}
+	return false
+}
+
+func taskPortMarkerIsNegated(text string, start int) bool {
+	prefix := strings.TrimRight(strings.ToLower(text[:start]), " \t\r\n:：")
+	for _, negation := range []string{
+		"未", "未经", "未授权", "未经授权", "没有", "没有授权", "无", "无授权", "非", "非授权",
+		"不", "不允许", "不准", "不可以",
+	} {
+		if strings.HasSuffix(prefix, negation) {
+			return true
+		}
+	}
+	for _, negation := range []string{"un", "dis", "not"} {
+		if hasTaskPortWordSuffix(prefix, negation) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTaskPortWordSuffix(value, word string) bool {
+	if !strings.HasSuffix(value, word) {
+		return false
+	}
+	start := len(value) - len(word)
+	if start == 0 {
+		return true
+	}
+	previous, _ := utf8.DecodeLastRuneInString(value[:start])
+	return !unicode.IsLetter(previous) && !unicode.IsDigit(previous) && previous != '_'
 }
 
 func taskPortListAfter(text string, start int) (string, int) {

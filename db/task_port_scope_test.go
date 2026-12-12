@@ -60,6 +60,40 @@ func TestParseTaskPortPolicyTargetTCPPortScope(t *testing.T) {
 	}
 }
 
+func TestParseTaskPortPolicyIgnoresNegatedAllowMarkers(t *testing.T) {
+	for name, goal := range map[string]string{
+		"chinese": "授权端口：80,443。对每个授权端口逐项观察。禁止访问未授权端口和未授权 TCP 端口。",
+		"english": "allowed ports: 80,443. Do not access disallowed ports or unauthorized ports.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			policy, err := parseTaskPortPolicy("", goal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, port := range []int{80, 443} {
+				if !policy.Allows(port) {
+					t.Errorf("authorized port %d was denied", port)
+				}
+			}
+			for _, port := range []int{22, 8080} {
+				if policy.Allows(port) {
+					t.Errorf("unlisted port %d was allowed", port)
+				}
+			}
+		})
+	}
+}
+
+func TestParseTaskPortPolicyIgnoresScopeTermsInProse(t *testing.T) {
+	policy, err := parseTaskPortPolicy("", "对每个授权端口逐项观察，并记录未授权端口拦截情况。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.Explicit() {
+		t.Fatalf("prose was treated as an explicit port policy: %+v", policy)
+	}
+}
+
 func TestParseTaskPortPolicyIntersectsMultipleAllowLists(t *testing.T) {
 	policy, err := parseTaskPortPolicy("允许端口：80,443。", "授权端口：80,8080。")
 	if err != nil {

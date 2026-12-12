@@ -1787,6 +1787,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	if includeSummary || filter != "" {
 		totals, audit, matches, err := pg.TaskTargetHoneypotAuditFiltered(taskID, filter)
 		if err != nil {
+			log.Printf("[target-honeypot] task %d audit query failed: %v", taskID, err)
 			writeTaskTargetHoneypotError(w, err)
 			return
 		}
@@ -1797,6 +1798,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	}
 	risks, total, allTotal, err := pg.ListTaskTargetHoneypotsFilteredPage(taskID, assetIDs, offset, size, view, search, matchingIDs)
 	if err != nil {
+		log.Printf("[target-honeypot] task %d risk page query failed: %v", taskID, err)
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
@@ -1809,6 +1811,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	}
 	assets, err := s.m.Assets().GetByIDsInScope(taskID, riskAssetIDs)
 	if err != nil {
+		log.Printf("[target-honeypot] task %d scoped asset lookup failed: %v", taskID, err)
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
@@ -1820,6 +1823,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	}
 	assessments, err := pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
 	if err != nil {
+		log.Printf("[target-honeypot] task %d LLM assessment lookup failed: %v", taskID, err)
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
@@ -1831,6 +1835,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	if includeSummary {
 		tokenUsage, err = pg.TaskTargetHoneypotTokenTotals(taskID)
 		if err != nil {
+			log.Printf("[target-honeypot] task %d token total lookup failed: %v", taskID, err)
 			writeTaskTargetHoneypotError(w, err)
 			return
 		}
