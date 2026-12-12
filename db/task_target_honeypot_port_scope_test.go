@@ -54,6 +54,19 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 		VALUES($1,$2,$3,'worker','service_observation','low',0,'unknown','','pending')`, task.ID, assetID, intentID); err != nil {
 		t.Fatalf("insert legacy candidate without a known port: %v", err)
 	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_status='observed',probe_attempts=1 WHERE task_id=$1 AND asset_id=$2 AND target_port IN (22,80)`, task.ID, assetID); err != nil {
+		t.Fatal(err)
+	}
+	plannerCandidates, err := d.Exploration(task.ExplorationID).ListSuspectedTargetHoneypots(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plannerCandidates) != 1 || plannerCandidates[0].Port != 80 {
+		t.Fatalf("planner candidates=%+v; want only the in-scope observed port", plannerCandidates)
+	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_status='pending',probe_attempts=0 WHERE id=$1`, legacyRiskID); err != nil {
+		t.Fatal(err)
+	}
 	reportRisks, err := d.ListTaskTargetHoneypotsForReport(task.ID)
 	if err != nil {
 		t.Fatal(err)

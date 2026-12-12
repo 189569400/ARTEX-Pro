@@ -288,12 +288,30 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	if s == nil || s.db == nil || s.expID <= 0 {
 		return nil, fmt.Errorf("exploration store is required")
 	}
+	var taskID int64
+	if err := s.db.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL AND anti_honeypot_enabled`, s.expID).Scan(&taskID); err != nil {
+		if err == sql.ErrNoRows {
+			return []TaskTargetHoneypotPlannerCandidate{}, nil
+		}
+		return nil, fmt.Errorf("load task for honeypot candidate scope: %w", err)
+	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("load task port authorization scope: %w", err)
+	}
 	if limit <= 0 {
 		limit = 30
 	} else if limit > 1000 {
 		limit = 1000
 	}
-	rows, err := s.db.Query(`
+	where := `risk.status='suspected' AND risk.target_port IS NOT NULL
+		AND risk.target_scheme IN ('http','https','tcp')
+		AND (risk.signal <> 'service_observation'
+		     OR (risk.probe_attempts > 0 AND risk.probe_status IN ('observed','no_response')))`
+	args := []any{s.expID}
+	where, args = appendTaskPortPolicySQL(portPolicy, "risk.target_port", where, args)
+	args = append(args, limit)
+	rows, err := s.db.Query(fmt.Sprintf(`
 		SELECT risk.id, risk.asset_id, risk.target_port, risk.target_scheme,
 		       risk.source, risk.signal, risk.confidence, risk.intent_id,
 		       COALESCE(verifier.id,0), COALESCE(verifier.state,''), COALESCE(verifier.attempts,0)
@@ -307,12 +325,9 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	   AND node.payload->>'target_honeypot_risk_id'=risk.id::text
 	 ORDER BY node.id DESC LIMIT 1
 	) verifier ON true
-		WHERE risk.status='suspected' AND risk.target_port IS NOT NULL
-	  AND risk.target_scheme IN ('http','https','tcp')
-		  AND (risk.signal <> 'service_observation'
-		       OR (risk.probe_attempts > 0 AND risk.probe_status IN ('observed','no_response')))
+		WHERE %s
 	ORDER BY risk.updated_at DESC, risk.id DESC
-	LIMIT $2`, s.expID, limit)
+	LIMIT $%d`, where, len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
