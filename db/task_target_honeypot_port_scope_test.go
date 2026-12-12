@@ -98,13 +98,11 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 2 {
-		t.Fatalf("probe targets=%d; want 2 authorized endpoints: %+v", len(targets), targets)
+	if len(targets) != 1 {
+		t.Fatalf("probe targets=%d; want only the authorized endpoint still pending: %+v", len(targets), targets)
 	}
-	for _, target := range targets {
-		if target.Port != 80 && target.Port != 443 {
-			t.Errorf("out-of-scope port %d was exposed as a probe target", target.Port)
-		}
+	if targets[0].Port != 443 {
+		t.Errorf("probe target port=%d; want only pending authorized port 443", targets[0].Port)
 	}
 	if attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, legacyRiskID); err != nil || attempt != 0 {
 		t.Fatalf("out-of-scope risk claim attempt=%d err=%v; want no claim", attempt, err)

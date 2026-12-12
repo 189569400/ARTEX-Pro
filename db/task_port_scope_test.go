@@ -94,6 +94,26 @@ func TestParseTaskPortPolicyIgnoresScopeTermsInProse(t *testing.T) {
 	}
 }
 
+func TestParseTaskPortPolicyIgnoresCommaAfterScopeTermInProse(t *testing.T) {
+	policy, err := parseTaskPortPolicy(
+		"授权 TCP 端口：80,443。",
+		"仅访问列明端口，不访问其他主机或任何排除端口，不跟随外部重定向。",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{80, 443} {
+		if !policy.Allows(port) {
+			t.Errorf("authorized port %d was denied", port)
+		}
+	}
+	for _, port := range []int{22, 8080} {
+		if policy.Allows(port) {
+			t.Errorf("unlisted port %d was allowed", port)
+		}
+	}
+}
+
 func TestParseTaskPortPolicyIntersectsMultipleAllowLists(t *testing.T) {
 	policy, err := parseTaskPortPolicy("允许端口：80,443。", "授权端口：80,8080。")
 	if err != nil {

@@ -173,7 +173,7 @@ func taskPortLists(text string, markers []string, intersect bool) (map[int]struc
 			}
 			start := markerStart + len(lowerMarker)
 			rawList, end := taskPortListAfter(text, start)
-			if rawList == "" {
+			if rawList == "" || !strings.ContainsAny(rawList, "0123456789") {
 				if taskPortMarkerHasListSyntax(text, start) {
 					found = true
 					return nil, true, fmt.Errorf("explicit task port scope is missing a valid port list")
