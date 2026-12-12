@@ -21,6 +21,7 @@ type cyberspaceSearch struct {
 	db                 *db.DB
 	keyPath            string
 	client             *http.Client
+	resolver           cyberspaceDNSResolver
 	mu                 sync.Mutex
 	batch              *cyberspaceBatch
 	activeProbes       map[string]context.CancelFunc
