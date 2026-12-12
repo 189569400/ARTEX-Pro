@@ -23,6 +23,7 @@ type TaskTargetHoneypotSummary struct {
 	Isolated     int `json:"isolated"`
 	Resolved     int `json:"resolved"`
 	Unmapped     int `json:"unmapped_records"`
+	OutOfScope   int `json:"out_of_scope_records"`
 }
 
 type TaskTargetHoneypotTokenUsage struct {
@@ -87,6 +88,10 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 	if err != nil {
 		return summary, nil, nil, err
 	}
+	portPolicy, err := d.TaskPortPolicy(taskID)
+	if err != nil {
+		return summary, nil, nil, err
+	}
 	rows, err := d.Query(`
 		SELECT risk.id, risk.target_port, risk.target_scheme, risk.signal,
 		       risk.status, risk.verified_at IS NOT NULL, risk.updated_at,
@@ -122,6 +127,10 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		var updatedAt time.Time
 		if err := rows.Scan(&id, &port, &scheme, &signal, &status, &verified, &updatedAt, &assetURL, &domain, &ip, &llmAssessment, &llmState); err != nil {
 			return summary, nil, nil, err
+		}
+		if portPolicy.Explicit() && (!port.Valid || !portPolicy.Allows(int(port.Int64))) {
+			summary.OutOfScope++
+			continue
 		}
 		review, reviewed := reviews[id]
 		if reviewed && status == TaskTargetHoneypotStatusSuspected && review.ReviewedAt.Before(updatedAt) {

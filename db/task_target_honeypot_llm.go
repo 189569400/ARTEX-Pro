@@ -206,7 +206,7 @@ func (d *DB) RetryFailedTaskTargetHoneypotLLMAssessment(previousID int64, input 
 		return nil, false, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-llm-retry:' || $1::text || ':' || $2, 0))`, input.RiskID, input.SummaryHash); err != nil {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-llm-retry:' || $1::bigint::text || ':' || $2::text, 0))`, input.RiskID, input.SummaryHash); err != nil {
 		return nil, false, err
 	}
 	var eligible bool

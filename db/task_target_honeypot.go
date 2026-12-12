@@ -287,14 +287,19 @@ func (d *DB) listTaskTargetHoneypots(taskID int64, includeResolved bool) ([]*Tas
 	if taskID <= 0 {
 		return nil, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
+	portPolicy, err := d.TaskPortPolicy(taskID)
+	if err != nil {
+		return nil, err
+	}
+	where, args := appendTaskPortPolicySQL(portPolicy, "target_port", "task_id=$1", []any{taskID})
 	query := `SELECT ` + taskTargetHoneypotCols + `
 			FROM task_target_honeypots
-			WHERE task_id=$1`
+			WHERE ` + where
 	if !includeResolved {
 		query += ` AND status <> 'resolved'`
 	}
 	query += ` ORDER BY updated_at DESC, id DESC`
-	rows, err := d.Query(query, taskID)
+	rows, err := d.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -382,6 +387,11 @@ func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64,
 		where += " AND task_target_honeypots.asset_id = ANY($2)"
 		args = append(args, assetIDs)
 	}
+	portPolicy, err := d.TaskPortPolicy(taskID)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	where, args = appendTaskPortPolicySQL(portPolicy, "task_target_honeypots.target_port", where, args)
 	search = strings.TrimSpace(search)
 	if search != "" {
 		args = append(args, search)
@@ -733,9 +743,15 @@ func targetHoneypotEvidenceWeight(confidence string) int {
 }
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
+	allowed, err := taskTargetPortAllowed(queryer, input.TaskID, input.Port)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, fmt.Errorf("%w: service port is outside the task authorization scope", ErrTaskTargetHoneypotInvalid)
+	}
 	applicationProtocol := input.ApplicationProtocol
 	if applicationProtocol == "" {
-		var err error
 		applicationProtocol, err = taskTargetHoneypotApplicationProtocol(queryer, input.TaskID, input.AssetID)
 		if err != nil {
 			return nil, err
@@ -1161,6 +1177,13 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 	input, err := normalizeTaskTargetHoneypotInput(input)
 	if err != nil {
 		return nil, false, err
+	}
+	allowed, err := d.taskTargetPortAllowed(input.TaskID, input.Port)
+	if err != nil {
+		return nil, false, err
+	}
+	if !allowed {
+		return nil, false, fmt.Errorf("%w: service port is outside the task authorization scope", ErrTaskTargetHoneypotInvalid)
 	}
 	if input.IntentID <= 0 || input.Source != "worker" || input.Signal != "service_observation" || input.Confidence != "low" {
 		return nil, false, fmt.Errorf("%w: invalid service observation candidate", ErrTaskTargetHoneypotInvalid)

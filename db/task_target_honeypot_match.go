@@ -28,6 +28,10 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 {
 		return 0, fmt.Errorf("task, intent and asset store are required")
 	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return 0, fmt.Errorf("load task port authorization scope: %w", err)
+	}
 	rows, err := s.db.Query(`
 		SELECT asset.id, asset.type, COALESCE(asset.url,''), COALESCE(asset.domain,''),
 		       COALESCE(asset.ip,''), COALESCE(asset.port,0), COALESCE(asset.service_type,''),
@@ -85,7 +89,7 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 	candidates := make([]candidate, 0)
 	seen := make(map[string]struct{})
 	add := func(asset anchoredAsset, port int, scheme, serviceType, serviceName string) {
-		if asset.id <= 0 || port < 1 || port > 65535 || (scheme != "http" && scheme != "https" && scheme != "tcp") {
+		if asset.id <= 0 || !portPolicy.Allows(port) || (scheme != "http" && scheme != "https" && scheme != "tcp") {
 			return
 		}
 		if applyAssetGate {
@@ -243,6 +247,13 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 	if err != nil {
 		return TaskTargetHoneypotProbeTarget{}, false, err
 	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return TaskTargetHoneypotProbeTarget{}, false, err
+	}
+	if !portPolicy.Allows(target.Port) {
+		return TaskTargetHoneypotProbeTarget{}, false, nil
+	}
 	if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
 		return TaskTargetHoneypotProbeTarget{}, false, nil
 	}
@@ -319,6 +330,10 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 	if limit <= 0 || limit > 64 {
 		limit = 64
 	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return nil, afterRiskID, err
+	}
 	if _, err := s.db.Exec(`
 		UPDATE task_target_honeypots risk
 		SET probe_status='failed', probe_completed_at=NOW(), probe_error_class=$3
@@ -369,6 +384,9 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 			return nil, nextRiskID, err
 		}
 		nextRiskID = target.RiskID
+		if !portPolicy.Allows(target.Port) {
+			continue
+		}
 		if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
 			continue
 		}
@@ -397,8 +415,23 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 {
 		return 0, fmt.Errorf("task, intent, risk and asset store are required")
 	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return 0, err
+	}
+	var port int
+	err = s.db.QueryRow(`SELECT target_port FROM task_target_honeypots WHERE task_id=$1 AND id=$2`, taskID, riskID).Scan(&port)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !portPolicy.Allows(port) {
+		return 0, nil
+	}
 	var attempt int
-	err := s.db.QueryRow(`
+	err = s.db.QueryRow(`
 		WITH candidate AS (
 			SELECT risk.id
 			FROM tasks task

@@ -78,9 +78,8 @@ func (s *Server) sandboxEgressPolicyHealth(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"ready": true})
 }
 
-// authorizeSandboxEgress applies endpoint avoidance and configured asset rules.
-// Task scope is handled before execution; this connection-level check must not
-// second-guess normal probing, port discovery, or toolchain behavior.
+// authorizeSandboxEgress applies endpoint avoidance, explicit task port scopes,
+// and configured asset rules before a Runner can open the connection.
 func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) {
 	if !s.sandboxEgressAuthorized(r) {
 		writeErr(w, http.StatusUnauthorized, "未授权")
@@ -112,6 +111,23 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
 		return
+	}
+	portPolicy, err := s.m.Assets().TaskPortPolicy(request.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "任务端口授权范围无法读取")
+		return
+	}
+	if portPolicy.Explicit() {
+		targetHost, err := s.m.Assets().TaskHasAssetHost(request.TaskID, request.Host)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "任务目标范围无法读取")
+			return
+		}
+		if targetHost && !portPolicy.Allows(request.Port) {
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "task_port_scope", "", request.Host, request.Port, "")
+			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标端口不在任务授权范围"})
+			return
+		}
 	}
 	if task.AntiHoneypotEnabled {
 		avoided, err := s.m.Assets().TargetHoneypotAvoidedAtEndpoint(request.TaskID, request.Host, request.Port, request.Scheme)

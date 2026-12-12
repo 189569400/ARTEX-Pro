@@ -231,9 +231,10 @@ export interface TaskTargetHoneypotSummary {
   isolated: number;
   resolved: number;
   unmapped_records: number;
+  out_of_scope_records: number;
 }
 
-export type TaskTargetHoneypotFilter = keyof TaskTargetHoneypotSummary;
+export type TaskTargetHoneypotFilter = Exclude<keyof TaskTargetHoneypotSummary, "out_of_scope_records">;
 
 export interface TaskTargetHoneypotTokenUsage {
   group: "verification" | "other_intents" | "planner_shared" | "unattributed";

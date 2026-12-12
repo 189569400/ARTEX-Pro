@@ -466,6 +466,13 @@ func (s *AssetStore) TargetHoneypotVerificationEndpoint(taskID, riskID int64) (T
 	if err != nil {
 		return TaskTargetHoneypotVerificationEndpoint{}, fmt.Errorf("suspected endpoint is no longer available: %w", err)
 	}
+	portPolicy, err := s.db.TaskPortPolicy(taskID)
+	if err != nil {
+		return TaskTargetHoneypotVerificationEndpoint{}, err
+	}
+	if !portPolicy.Allows(endpoint.Port) {
+		return TaskTargetHoneypotVerificationEndpoint{}, fmt.Errorf("suspected endpoint is outside the task port authorization scope")
+	}
 	endpoint.Host, err = taskTargetHoneypotAssetHostKey(s.db, taskID, assetID)
 	if err != nil {
 		return TaskTargetHoneypotVerificationEndpoint{}, err

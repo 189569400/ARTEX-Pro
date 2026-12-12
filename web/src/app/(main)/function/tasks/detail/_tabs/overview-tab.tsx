@@ -869,6 +869,11 @@ function TaskTargetHoneypotsCard({
             })}
           </fieldset>
         )}
+        {summary && summary.out_of_scope_records > 0 && (
+          <p className="text-muted-foreground text-sm" role="status">
+            {summary.out_of_scope_records} 条历史线索超出或无法核验任务授权端口范围；记录保留供审计，未纳入当前线索、端点统计或报告。
+          </p>
+        )}
         {tokenUsage.length > 0 && <HoneypotTokenUsage usage={tokenUsage} />}
         <div className="min-h-5" role="status" aria-live="polite">
           {loading && <p className="text-muted-foreground text-sm">正在加载蜜罐线索，当前列表暂时保留。</p>}

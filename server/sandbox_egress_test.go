@@ -205,6 +205,67 @@ func TestSandboxEgressAllowsManualTaskLinkedIPWithoutCyberspaceSelection(t *test
 	}
 }
 
+func TestSandboxEgressEnforcesTaskPortScopeOnlyForTaskAssets(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTaskWithOptions("范围靶场", "授权端口：80,443。", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := m.Assets().UpsertIP(db.UpsertIPReq{
+		IP: "198.51.100.37", TaskID: taskID,
+		OpenPorts: []db.PortService{{Port: 80, Service: "http"}, {Port: 443, Service: "https"}, {Port: 3306, Service: "mysql"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+		if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("cleanup asset: %v", err)
+		}
+	})
+
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	check := func(host string, port int, wantAllowed bool) {
+		t.Helper()
+		requestBody, err := json.Marshal(sandbox.EgressPolicyRequest{TaskID: taskID, Host: host, Port: port, Scheme: "tcp"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+		request.Header.Set("Authorization", "Bearer fixture-policy")
+		response := httptest.NewRecorder()
+		s.authorizeSandboxEgress(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("host=%s port=%d status=%d body=%s", host, port, response.Code, response.Body.String())
+		}
+		var decision sandbox.EgressPolicyResponse
+		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+			t.Fatal(err)
+		}
+		if decision.Allowed != wantAllowed {
+			t.Errorf("host=%s port=%d allowed=%v; want %v", host, port, decision.Allowed, wantAllowed)
+		}
+	}
+	check("198.51.100.37", 80, true)
+	check("198.51.100.37", 3306, false)
+	check("pypi.org", 3306, true)
+}
+
 func TestSandboxEgressDoesNotRequireCyberspaceScopeAtConnectionTime(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
