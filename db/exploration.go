@@ -1574,8 +1574,8 @@ type TaskListMetrics struct {
 }
 
 // TaskListMetricsAll returns list aggregates for every live task in one query.
-// The lateral lookups use the per-exploration indexes instead of grouping the
-// complete activity history on every poll.
+// The lateral lookups use per-task/per-exploration indexes instead of grouping
+// the complete usage and activity histories on every poll.
 func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 	rows, err := d.Query(`
 		SELECT task.exploration_id,
@@ -1596,10 +1596,10 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
 			       SUM(output_tokens) AS output_tokens,
-			       SUM(cache_read_tokens) AS cache_read_tokens,
-			       SUM(cache_write_tokens) AS cache_write_tokens
-			FROM activity
-			WHERE exploration_id=task.exploration_id AND kind='result'
+			       SUM(cache_read) AS cache_read_tokens,
+			       SUM(cache_write) AS cache_write_tokens
+			FROM llm_usage
+			WHERE task_id=task.id::text
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
 			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
