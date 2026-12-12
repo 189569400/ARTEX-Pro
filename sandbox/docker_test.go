@@ -434,6 +434,28 @@ func TestDockerSupervisorReRegistersCachedRunnerAfterEgressRestart(t *testing.T)
 	}
 }
 
+func TestDockerSupervisorReconcilesEgressRegistrationsForActiveRunners(t *testing.T) {
+	t.Parallel()
+	egress := &recordingEgressAdmin{}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), &fakeCommandRunner{}, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.endpoints[42] = "http://192.0.2.12:8790"
+	supervisor.endpoints[43] = "http://192.0.2.13:8790"
+	supervisor.pendingCleanup[43] = runner.TaskDestructionCauseClosed
+
+	if err := supervisor.ReconcileEgressRegistrations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := egress.registered; !reflect.DeepEqual(got, []struct {
+		taskID int64
+		ip     string
+	}{{42, "192.0.2.12"}}) {
+		t.Fatalf("restored egress registrations = %#v", got)
+	}
+}
+
 func TestDockerSupervisorDisconnectsSandboxNetworkWhenEgressRevocationFails(t *testing.T) {
 	t.Parallel()
 	fake := &fakeCommandRunner{output: []byte("runner-42-id|worker-runner|artex-supervisor|42\n")}

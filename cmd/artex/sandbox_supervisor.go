@@ -60,10 +60,13 @@ func runSandboxSupervisor(addr string, cfg sandbox.Config, tlsConfig *tls.Config
 			case <-ticker.C:
 				scanCtx, cancelScan := context.WithTimeout(sigCtx, 5*time.Second)
 				err := resolver.DiscoverOrphanedRunners(scanCtx)
-				cancelScan()
 				if err != nil && sigCtx.Err() == nil {
 					log.Printf("[sandbox] 检查遗留任务容器失败: %v", err)
 				}
+				if err := resolver.ReconcileEgressRegistrations(scanCtx); err != nil && sigCtx.Err() == nil {
+					log.Printf("[sandbox] 恢复任务出口注册失败: %v", err)
+				}
+				cancelScan()
 				if err := resolver.RetryPendingCleanup(sigCtx); err != nil && sigCtx.Err() == nil {
 					log.Printf("[sandbox] 重试任务容器清理失败: %v", err)
 				}

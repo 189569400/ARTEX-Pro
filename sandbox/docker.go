@@ -1100,6 +1100,29 @@ func (s *DockerSupervisor) registerEgressLocked(ctx context.Context, taskID int6
 	return nil
 }
 
+// ReconcileEgressRegistrations restores live Runner identities after the shared
+// gateway restarts and loses its in-memory registration table.
+func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) error {
+	if s == nil || s.command == nil || s.egress == nil {
+		return fmt.Errorf("sandbox egress registration reconciler is unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil
+	}
+	var failures []error
+	for taskID, endpoint := range s.endpoints {
+		if _, pending := s.pendingCleanup[taskID]; pending {
+			continue
+		}
+		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
+			failures = append(failures, fmt.Errorf("restore egress registration for task %d: %w", taskID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot string) []string {
 	return s.startArgsForNetwork(name, taskID, skillSnapshot, s.cfg.Network, s.cfg.EgressProxyURL, s.cfg.EgressSocksProxyURL)
 }
