@@ -1837,6 +1837,8 @@ func targetHoneypotLLMFormatRetryFeedback(err error) llm.Message {
 	if err != nil {
 		message := err.Error()
 		switch {
+		case strings.Contains(message, "长度无效"):
+			reason = "裁定输出必须是非空且不超过 16 KiB 的完整 JSON 对象"
 		case strings.Contains(message, "信号"):
 			reason = "信号 ID 必须来自输入、不得重复，也不能同时列为支持和反对"
 		case strings.Contains(message, "建议") || strings.Contains(message, "原因码"):
@@ -1882,7 +1884,6 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 		if parseErr == nil {
 			return output, int(time.Since(started).Milliseconds()), nil
 		}
-		request.System = append(request.System, targetHoneypotLLMTextFormatRetrySystem)
 		request.Messages = append(request.Messages, targetHoneypotLLMFormatRetryFeedback(parseErr))
 		message, _, _, err = provider.Complete(ctx, request)
 		if err != nil {
@@ -1899,8 +1900,10 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 		return output, int(time.Since(started).Milliseconds()), nil
 	}
 
+	request.Tools = nil
+	request.System[len(request.System)-1] = targetHoneypotLLMTextFormatRetrySystem
 	request.Messages = append(request.Messages, targetHoneypotLLMFormatRetryFeedback(parseErr))
-	message, _, _, retryErr := provider.Complete(agent.WithRequiredToolChoice(ctx, targetHoneypotLLMOutputToolName), request)
+	message, _, _, retryErr := provider.Complete(ctx, request)
 	if retryErr != nil {
 		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr
 	}
