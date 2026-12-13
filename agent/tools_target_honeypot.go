@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sort"
 	"strings"
@@ -358,6 +359,8 @@ func targetHoneypotProbeErrorClass(err error) string {
 		return db.TaskTargetHoneypotProbeErrorTimeout
 	case errors.Is(err, context.Canceled):
 		return db.TaskTargetHoneypotProbeErrorCancelled
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return db.TaskTargetHoneypotProbeErrorRunnerTransport
 	case errors.Is(err, ErrDedicatedRunnerNotReady):
 		return db.TaskTargetHoneypotProbeErrorRunnerUnavailable
 	}
