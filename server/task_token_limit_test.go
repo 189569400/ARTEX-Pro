@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/notify"
 )
@@ -22,6 +23,30 @@ func TestTaskTokenUsageUnavailablePausesInMemory(t *testing.T) {
 
 	if !task.lifecycleSnapshot().Paused || !s.engine.IsPaused(task.ID) {
 		t.Fatal("task kept running when Token usage could not be verified")
+	}
+}
+
+func TestCapTaskLLMOutputTokens(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		configured int
+		remaining  int64
+		want       int
+	}{
+		{name: "unset cap uses remaining budget", remaining: 900, want: 900},
+		{name: "larger cap is reduced", configured: 4096, remaining: 1200, want: 1200},
+		{name: "smaller cap is retained", configured: 256, remaining: 1200, want: 256},
+		{name: "zero remaining leaves request unchanged", configured: 256, want: 256},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := llm.CompletionRequest{MaxTokens: tt.configured}
+			capTaskLLMOutputTokens(&request, tt.remaining)
+			if request.MaxTokens != tt.want {
+				t.Fatalf("MaxTokens=%d want %d", request.MaxTokens, tt.want)
+			}
+		})
 	}
 }
 

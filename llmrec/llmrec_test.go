@@ -73,15 +73,18 @@ type admissionCountingProvider struct {
 	completeProvider
 	streamCalls   int
 	completeCalls int
+	lastRequest   llm.CompletionRequest
 }
 
-func (p *admissionCountingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+func (p *admissionCountingProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	p.streamCalls++
+	p.lastRequest = req
 	return func(func(llm.StreamEvent, error) bool) {}
 }
 
 func (p *admissionCountingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.completeCalls++
+	p.lastRequest = req
 	return p.completeProvider.Complete(ctx, req)
 }
 
@@ -89,7 +92,7 @@ func TestTaskAdmissionRejectsCallsBeforeProvider(t *testing.T) {
 	provider := &admissionCountingProvider{}
 	denied := errors.New("task token limit reached")
 	var admittedTaskIDs []string
-	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(_ context.Context, taskID string) (func(), error) {
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(_ context.Context, taskID string, _ *llm.CompletionRequest) (func(), error) {
 		admittedTaskIDs = append(admittedTaskIDs, taskID)
 		return nil, denied
 	})
@@ -114,7 +117,7 @@ func TestTaskAdmissionRejectsCallsBeforeProvider(t *testing.T) {
 func TestTaskAdmissionSkipsNonTaskCalls(t *testing.T) {
 	provider := &admissionCountingProvider{}
 	admissionCalls := 0
-	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(context.Context, string) (func(), error) {
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(context.Context, string, *llm.CompletionRequest) (func(), error) {
 		admissionCalls++
 		return nil, errors.New("unexpected admission")
 	})
@@ -128,6 +131,36 @@ func TestTaskAdmissionSkipsNonTaskCalls(t *testing.T) {
 	}
 	if admissionCalls != 0 || provider.completeCalls != 1 || provider.streamCalls != 1 {
 		t.Fatalf("admission=%d provider complete=%d stream=%d", admissionCalls, provider.completeCalls, provider.streamCalls)
+	}
+}
+
+func TestTaskAdmissionCanClampRequestOutputTokens(t *testing.T) {
+	for _, mode := range []string{"complete", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			provider := &admissionCountingProvider{}
+			recorder := WrapWithUsageObserverAndAdmission(
+				provider, nil, "model", "profile", "", "", func() bool { return false }, nil,
+				func(_ context.Context, _ string, req *llm.CompletionRequest) (func(), error) {
+					req.MaxTokens = 17
+					return func() {}, nil
+				},
+			)
+			request := llm.CompletionRequest{MaxTokens: 4096}
+			if mode == "complete" {
+				if _, _, _, err := recorder.Complete(WithTaskID(context.Background(), "task-42"), request); err != nil {
+					t.Fatalf("Complete() error: %v", err)
+				}
+			} else {
+				for _, err := range recorder.Stream(WithTaskID(context.Background(), "task-42"), request) {
+					if err != nil {
+						t.Fatalf("Stream() error: %v", err)
+					}
+				}
+			}
+			if provider.lastRequest.MaxTokens != 17 || request.MaxTokens != 4096 {
+				t.Fatalf("provider request max_tokens=%d, caller request max_tokens=%d", provider.lastRequest.MaxTokens, request.MaxTokens)
+			}
+		})
 	}
 }
 

@@ -3784,7 +3784,7 @@ function CreateTaskSheet({
                     onChange={(e) => setTokenLimitM(e.target.value)}
                   />
                   <p className="text-muted-foreground text-xs">
-                    1 M = 1,000,000 个输入与输出 Token。模型请求完成并计量后检查上限，触顶自动暂停；在途请求可能使最终用量超过上限。已启用任务异常通知时会发送通知。
+                    1 M = 1,000,000 个输入与输出 Token。每次请求的输出上限受剩余预算约束；输入用量按模型返回值记账，因此最终总量仍可能超过上限，触顶后自动暂停。已启用任务异常通知时会发送通知。
                   </p>
                 </div>
                 <div className="grid gap-2">

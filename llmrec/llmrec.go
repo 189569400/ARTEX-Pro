@@ -74,7 +74,7 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 	usageObserver   func(taskID string, recordErr error)
-	taskAdmission   func(context.Context, string) (func(), error)
+	taskAdmission   func(context.Context, string, *llm.CompletionRequest) (func(), error)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -93,19 +93,19 @@ func WrapWithUsageObserver(inner llm.Provider, pg *db.DB, model, profName, think
 
 // WrapWithUsageObserverAndAdmission can reject task-scoped calls before they
 // reach the provider, while preserving the durable usage observer behavior.
-func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(context.Context, string) (func(), error)) *Recorder {
+func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(context.Context, string, *llm.CompletionRequest) (func(), error)) *Recorder {
 	return &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer, taskAdmission: admission,
 	}
 }
 
-func (r *Recorder) admitTask(ctx context.Context) (func(), error) {
+func (r *Recorder) admitTask(ctx context.Context, req *llm.CompletionRequest) (func(), error) {
 	taskID := TaskIDFrom(ctx)
 	if taskID == "" || r.taskAdmission == nil {
 		return func() {}, nil
 	}
-	release, err := r.taskAdmission(ctx, taskID)
+	release, err := r.taskAdmission(ctx, taskID, req)
 	if err != nil {
 		return nil, err
 	}
@@ -165,25 +165,23 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		taskID = parsedID
 	}
 
-	// Serialize the request only when storing bodies (this is the expensive part).
-	// Alongside it, attach a Capture so the HTTP transport can hand back the
-	// untouched wire bodies — the normalized view below cannot reconstruct them
-	// (tool schemas are dropped, tool_use blocks never reach this layer, and the
-	// SSE framing is already decoded). See capture.go.
-	reqBody := ""
-	var capt *Capture
-	if recordBodies {
-		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
-	}
-
 	return func(yield func(llm.StreamEvent, error) bool) {
-		release, err := r.admitTask(ctx)
+		request := req
+		callCtx := ctx
+		release, err := r.admitTask(callCtx, &request)
 		if err != nil {
 			yield(llm.StreamEvent{}, err)
 			return
 		}
 		defer release()
+		// Record the same request that reaches the provider after budget admission
+		// has capped its output tokens.
+		reqBody := ""
+		var capt *Capture
+		if recordBodies {
+			reqBody = r.serializeRequest(request)
+			callCtx, capt = NewCapture(callCtx)
+		}
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
@@ -206,12 +204,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(request, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
 			}
 		}
-		defer func() { finish(ctx.Err()) }()
+		defer func() { finish(callCtx.Err()) }()
 
-		for ev, err := range r.inner.Stream(ctx, req) {
+		for ev, err := range r.inner.Stream(callCtx, request) {
 			if err != nil {
 				streamErr = err
 				finish(streamErr)
@@ -256,7 +254,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	release, err := r.admitTask(ctx)
+	release, err := r.admitTask(ctx, &req)
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}

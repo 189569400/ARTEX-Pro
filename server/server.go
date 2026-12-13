@@ -729,8 +729,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
-			return s.admitTaskTokenCall(ctx, taskID)
+		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (func(), error) {
+			return s.admitTaskTokenCall(ctx, taskID, req)
 		})
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
@@ -881,8 +881,8 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if p == nil {
 		return nil, agent.Config{}, false
 	}
-	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
-		return s.admitTaskTokenCall(ctx, taskID)
+	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (func(), error) {
+		return s.admitTaskTokenCall(ctx, taskID, req)
 	})
 	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()

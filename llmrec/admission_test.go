@@ -68,7 +68,7 @@ func TestTaskAdmissionLeaseSpansUsageRecording(t *testing.T) {
 						<-resumeObserver
 					}
 				},
-				func(ctx context.Context, _ string) (func(), error) {
+				func(ctx context.Context, _ string, _ *llm.CompletionRequest) (func(), error) {
 					if attempts.Add(1) == 2 {
 						close(secondAttempted)
 					}

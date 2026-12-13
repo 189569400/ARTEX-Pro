@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 )
@@ -22,7 +23,7 @@ type taskTokenGateEntry struct {
 	refs int
 }
 
-func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string) (func(), error) {
+func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request *llm.CompletionRequest) (func(), error) {
 	task, exists := s.m.Task(taskID)
 	if !exists || task.TokenLimit <= 0 {
 		return nil, nil
@@ -32,11 +33,29 @@ func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string) (func(),
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkTaskTokenBudget(taskID, nil); err != nil {
+	remaining, enabled, err := s.taskTokenBudgetRemaining(taskID)
+	if err != nil {
 		release()
 		return nil, err
 	}
+	if enabled {
+		capTaskLLMOutputTokens(request, remaining)
+	}
 	return release, nil
+}
+
+func capTaskLLMOutputTokens(request *llm.CompletionRequest, remaining int64) {
+	if request == nil || remaining <= 0 {
+		return
+	}
+	maxInt := int64(^uint(0) >> 1)
+	if remaining > maxInt {
+		remaining = maxInt
+	}
+	limit := int(remaining)
+	if request.MaxTokens <= 0 || request.MaxTokens > limit {
+		request.MaxTokens = limit
+	}
 }
 
 func (s *Server) acquireTaskTokenGate(ctx context.Context, taskID string) (func(), error) {
@@ -100,20 +119,33 @@ func (s *Server) checkTaskTokenBudget(taskID string, recordErr error) error {
 	if !exists || t.TokenLimit <= 0 {
 		return nil
 	}
-	if recordErr != nil || s.m.pg == nil {
+	if recordErr != nil {
 		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
 		return errTaskTokenUsageUnavailable
+	}
+	_, _, err := s.taskTokenBudgetRemaining(taskID)
+	return err
+}
+
+func (s *Server) taskTokenBudgetRemaining(taskID string) (int64, bool, error) {
+	t, exists := s.m.Task(taskID)
+	if !exists || t.TokenLimit <= 0 {
+		return 0, false, nil
+	}
+	if s.m.pg == nil {
+		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
+		return 0, true, errTaskTokenUsageUnavailable
 	}
 	used, err := s.m.pg.TaskLLMTokenTotal(taskID)
 	if err != nil {
 		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
-		return errTaskTokenUsageUnavailable
+		return 0, true, errTaskTokenUsageUnavailable
 	}
 	if used >= t.TokenLimit {
 		s.pauseTaskForTokenLimit(t, "token_limit_reached", used)
-		return errTaskTokenLimitReached
+		return 0, true, errTaskTokenLimitReached
 	}
-	return nil
+	return t.TokenLimit - used, true, nil
 }
 
 func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) bool {
