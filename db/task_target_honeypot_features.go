@@ -65,7 +65,7 @@ func validTaskTargetHoneypotFeatureVersion(value string) bool {
 }
 
 // CreateTaskTargetHoneypotFeatureSnapshot stores a bounded, versioned feature
-// vector only when its task, risk, and intent provenance match exactly.
+// vector only when the risk and observation intent belong to the same task asset.
 func (d *DB) CreateTaskTargetHoneypotFeatureSnapshot(input TaskTargetHoneypotFeatureSnapshotInput) (bool, error) {
 	input, snapshotHash, err := normalizeTaskTargetHoneypotFeatureSnapshotInput(input)
 	if err != nil {
@@ -83,8 +83,14 @@ func (d *DB) CreateTaskTargetHoneypotFeatureSnapshot(input TaskTargetHoneypotFea
 	var riskExists bool
 	if err := tx.QueryRow(`
 		SELECT EXISTS (
-			SELECT 1 FROM task_target_honeypots
-			WHERE id=$1 AND task_id=$2 AND intent_id=$3
+			SELECT 1
+			FROM task_target_honeypots risk
+			JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+			JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+			JOIN exploration_nodes intent
+			  ON intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+			JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
+			WHERE risk.id=$1 AND risk.task_id=$2
 		)`, input.RiskID, input.TaskID, input.IntentID).Scan(&riskExists); err != nil {
 		return false, err
 	}

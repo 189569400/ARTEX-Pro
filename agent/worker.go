@@ -574,7 +574,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		if as == nil {
 			log.Printf("[target-honeypot] task %d risk %d saved assessment evidence unavailable: asset store missing", taskID, verificationRiskID)
 		} else if stored, err := as.TargetHoneypotVerificationEvidence(taskID, verificationRiskID); err != nil {
-			log.Printf("[target-honeypot] task %d risk %d load saved assessment evidence failed: %v", taskID, verificationRiskID, err)
+			if errors.Is(err, db.ErrTaskTargetHoneypotNotFound) {
+				log.Printf("[target-honeypot] task %d risk %d saved assessment evidence unavailable: no prior assessment input", taskID, verificationRiskID)
+			} else {
+				log.Printf("[target-honeypot] task %d risk %d load saved assessment evidence failed: %v", taskID, verificationRiskID, err)
+			}
 		} else if compact, err := compactTargetHoneypotVerificationEvidence(stored, verificationRiskID); err != nil {
 			log.Printf("[target-honeypot] task %d risk %d compact saved assessment evidence failed: %v", taskID, verificationRiskID, err)
 		} else {

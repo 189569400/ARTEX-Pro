@@ -68,11 +68,25 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	secondIntentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"description": "复查同一目标服务"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{
+		Domain: fmt.Sprintf("honeypot-features-other-%d.example.test", time.Now().UnixNano()), TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherIntentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"description": "检查另一个目标服务"}, 1, []int64{otherAssetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
 			t.Errorf("delete fixture task: %v", err)
 		}
-		if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+		if _, err := d.Exec(`DELETE FROM assets WHERE id IN ($1,$2)`, assetID, otherAssetID); err != nil {
 			t.Errorf("delete fixture asset: %v", err)
 		}
 	})
@@ -94,10 +108,22 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	if err != nil || created {
 		t.Fatalf("duplicate snapshot created=%t, err=%v", created, err)
 	}
+	updatedRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, IntentID: secondIntentID, Port: 8443, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil || updatedRisk.ID != risk.ID {
+		t.Fatalf("refresh endpoint risk=%+v err=%v", updatedRisk, err)
+	}
+	delayedObservation := input
+	delayedObservation.Features = []byte(`{"status":201}`)
+	if created, err := d.CreateTaskTargetHoneypotFeatureSnapshot(delayedObservation); err != nil || !created {
+		t.Fatalf("snapshot for earlier same-asset intent created=%t, err=%v", created, err)
+	}
 	wrongIntent := input
-	wrongIntent.IntentID++
+	wrongIntent.IntentID = otherIntentID
 	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(wrongIntent); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
-		t.Fatalf("mismatched intent was not rejected: %v", err)
+		t.Fatalf("intent anchored to another asset was not rejected: %v", err)
 	}
 	wrongTask := input
 	wrongTask.TaskID++
