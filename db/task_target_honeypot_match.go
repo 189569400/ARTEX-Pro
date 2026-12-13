@@ -85,9 +85,15 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 		port                int
 		scheme              string
 		applicationProtocol string
+		assetPriority       int
+	}
+	type candidateEndpoint struct {
+		host   string
+		port   int
+		scheme string
 	}
 	candidates := make([]candidate, 0)
-	seen := make(map[string]struct{})
+	seen := make(map[candidateEndpoint]int)
 	add := func(asset anchoredAsset, port int, scheme, serviceType, serviceName string) {
 		if asset.id <= 0 || !portPolicy.Allows(port) || (scheme != "http" && scheme != "https" && scheme != "tcp") {
 			return
@@ -125,14 +131,36 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 				return
 			}
 		}
-		key := fmt.Sprintf("%d:%d:%s", asset.id, port, scheme)
-		if _, exists := seen[key]; exists {
+		host := targetHoneypotAssetHostKey(asset.rawURL, asset.domain, asset.ip)
+		if host == "" {
+			host = fmt.Sprintf("asset:%d", asset.id)
+		}
+		key := candidateEndpoint{host: host, port: port, scheme: scheme}
+		priority := 1
+		switch asset.typ {
+		case "service":
+			priority = 2
+		case "endpoint":
+			priority = 3
+		}
+		if strings.TrimSpace(asset.rawURL) != "" {
+			priority++
+		}
+		if index, exists := seen[key]; exists {
+			if priority > candidates[index].assetPriority {
+				candidates[index] = candidate{
+					assetID: asset.id, port: port, scheme: scheme,
+					applicationProtocol: targetHoneypotApplicationProtocol(serviceType, serviceName),
+					assetPriority:       priority,
+				}
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(candidates)
 		candidates = append(candidates, candidate{
 			assetID: asset.id, port: port, scheme: scheme,
 			applicationProtocol: targetHoneypotApplicationProtocol(serviceType, serviceName),
+			assetPriority:       priority,
 		})
 	}
 	addURL := func(asset anchoredAsset, rawURL string, serviceType, serviceName string) {
