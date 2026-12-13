@@ -1597,6 +1597,7 @@ func writeTaskTargetHoneypotError(w http.ResponseWriter, err error) {
 	case errors.Is(err, db.ErrTaskTargetHoneypotNotFound):
 		writeErr(w, http.StatusNotFound, "目标资产风险记录不存在")
 	default:
+		log.Printf("[target-honeypot] risk write failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "目标资产风险操作失败")
 	}
 }
