@@ -181,7 +181,10 @@ func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 	if _, err := m.pg.QueueTaskArchive(taskID); err != nil {
 		t.Fatalf("已停止的任务无法进入归档队列：%v", err)
 	}
-	plain, err := m.CreateTask("无沙箱任务停止验证", "合成任务", nil, 0, 0)
+	plainAntiHoneypotEnabled := false
+	plain, err := m.CreateTaskWithOptions("无沙箱任务停止验证", "合成任务", db.TaskCreateOptions{
+		AntiHoneypotEnabledOverride: &plainAntiHoneypotEnabled,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

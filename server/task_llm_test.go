@@ -799,8 +799,10 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	antiHoneypotEnabled := false
 	task, err := m.CreateTaskWithOptions("quota fallback", "resume intent", db.TaskCreateOptions{
-		LLMProfileIDs: []int64{profileID},
+		LLMProfileIDs:               []int64{profileID},
+		AntiHoneypotEnabledOverride: &antiHoneypotEnabled,
 	})
 	if err != nil {
 		_ = m.pg.DeleteProfile(profileID)
