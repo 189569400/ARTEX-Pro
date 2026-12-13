@@ -95,6 +95,17 @@ type TaskTargetHoneypotReviewedCase struct {
 	CreatedAt        time.Time
 }
 
+const (
+	TaskTargetHoneypotOperatorReviewConfirmed     = "confirmed_honeypot"
+	TaskTargetHoneypotOperatorReviewFalsePositive = "false_positive"
+	TaskTargetHoneypotOperatorReviewInconclusive  = "inconclusive"
+)
+
+type TaskTargetHoneypotOperatorReview struct {
+	Verdict    string    `json:"verdict"`
+	ReviewedAt time.Time `json:"reviewed_at"`
+}
+
 type TaskTargetHoneypotLLMAssessmentResult struct {
 	Assessment              string
 	Confidence              string
@@ -611,6 +622,74 @@ func (d *DB) LatestTaskTargetHoneypotLLMAssessments(taskID int64, riskIDs []int6
 	return out, rows.Err()
 }
 
+// RecordTaskTargetHoneypotOperatorReview appends an endpoint-scoped human label
+// without changing the current risk status or any task-local access rule.
+func (d *DB) RecordTaskTargetHoneypotOperatorReview(taskID, riskID int64, verdict string) (*TaskTargetHoneypotOperatorReview, error) {
+	if taskID <= 0 || riskID <= 0 || !validTaskTargetHoneypotOperatorReview(verdict) {
+		return nil, fmt.Errorf("%w: invalid operator review", ErrTaskTargetHoneypotInvalid)
+	}
+	review := &TaskTargetHoneypotOperatorReview{}
+	err := d.QueryRow(`
+		INSERT INTO task_target_honeypot_operator_reviews(task_id, asset_id, target_port, target_scheme, verdict)
+		SELECT risk.task_id, risk.asset_id, risk.target_port, risk.target_scheme, $3
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		WHERE risk.task_id=$1 AND risk.id=$2
+		  AND risk.target_port BETWEEN 1 AND 65535
+		  AND risk.target_scheme IN ('http','https','tcp')
+		RETURNING verdict, reviewed_at`, taskID, riskID, verdict).Scan(&review.Verdict, &review.ReviewedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: task endpoint not found", ErrTaskTargetHoneypotNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return review, nil
+}
+
+func validTaskTargetHoneypotOperatorReview(verdict string) bool {
+	switch verdict {
+	case TaskTargetHoneypotOperatorReviewConfirmed, TaskTargetHoneypotOperatorReviewFalsePositive,
+		TaskTargetHoneypotOperatorReviewInconclusive:
+		return true
+	default:
+		return false
+	}
+}
+
+// LatestTaskTargetHoneypotOperatorReviews returns the latest exact-endpoint
+// label for every risk on the requested page.
+func (d *DB) LatestTaskTargetHoneypotOperatorReviews(taskID int64, riskIDs []int64) (map[int64]TaskTargetHoneypotOperatorReview, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("%w: invalid task id", ErrTaskTargetHoneypotInvalid)
+	}
+	reviews := make(map[int64]TaskTargetHoneypotOperatorReview)
+	if len(riskIDs) == 0 {
+		return reviews, nil
+	}
+	rows, err := d.Query(`
+		SELECT DISTINCT ON (risk.id) risk.id, review.verdict, review.reviewed_at
+		FROM task_target_honeypots risk
+		JOIN task_target_honeypot_operator_reviews review
+		  ON review.task_id=risk.task_id AND review.asset_id=risk.asset_id
+		 AND review.target_port=risk.target_port AND review.target_scheme=risk.target_scheme
+		WHERE risk.task_id=$1 AND risk.id=ANY($2)
+		ORDER BY risk.id, review.reviewed_at DESC, review.id DESC`, taskID, riskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var riskID int64
+		var review TaskTargetHoneypotOperatorReview
+		if err := rows.Scan(&riskID, &review.Verdict, &review.ReviewedAt); err != nil {
+			return nil, err
+		}
+		reviews[riskID] = review
+	}
+	return reviews, rows.Err()
+}
+
 // ReviewedTaskTargetHoneypotCases returns bounded, human-reviewed examples from
 // this local control-plane database. Raw inputs stay inside the assessment
 // pipeline and callers must reduce them before building a new model prompt.
@@ -619,9 +698,45 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 		return nil, fmt.Errorf("%w: invalid reviewed honeypot case query", ErrTaskTargetHoneypotInvalid)
 	}
 	rows, err := d.Query(`
-		WITH reviewed AS (
-			SELECT DISTINCT ON (assessment.risk_id)
-				assessment.risk_id, assessment.task_id, assessment.state, assessment.assessment_input, assessment.created_at, assessment.id
+		WITH latest_operator_review AS (
+			SELECT DISTINCT ON (review.task_id, review.asset_id, review.target_port, review.target_scheme)
+				review.id, review.task_id, review.asset_id, review.target_port, review.target_scheme,
+				review.verdict, review.reviewed_at
+			FROM task_target_honeypot_operator_reviews review
+			JOIN tasks task ON task.id=review.task_id AND task.deleted_at IS NULL
+			WHERE review.task_id<>$1
+			ORDER BY review.task_id, review.asset_id, review.target_port, review.target_scheme,
+				review.reviewed_at DESC, review.id DESC
+		), operator_reviewed AS (
+			SELECT endpoint.id AS risk_id, review.task_id, review.asset_id, review.target_port, review.target_scheme,
+				CASE review.verdict
+					WHEN 'confirmed_honeypot' THEN 'accepted'
+					ELSE 'rejected'
+				END AS state,
+				COALESCE(assessment.assessment_input, '') AS assessment_input,
+				review.reviewed_at AS created_at, review.id
+			FROM latest_operator_review review
+			JOIN LATERAL (
+				SELECT risk.id
+				FROM task_target_honeypots risk
+				WHERE risk.task_id=review.task_id AND risk.asset_id=review.asset_id
+				  AND risk.target_port=review.target_port AND risk.target_scheme=review.target_scheme
+				ORDER BY risk.updated_at DESC, risk.id DESC LIMIT 1
+			) endpoint ON TRUE
+			LEFT JOIN LATERAL (
+				SELECT assessment.assessment_input
+				FROM task_target_honeypot_llm_assessments assessment
+				JOIN task_target_honeypots risk ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
+				WHERE assessment.task_id=review.task_id AND risk.asset_id=review.asset_id
+				  AND risk.target_port=review.target_port AND risk.target_scheme=review.target_scheme
+				  AND octet_length(assessment.assessment_input) <= 262144
+				ORDER BY assessment.created_at DESC, assessment.id DESC LIMIT 1
+			) assessment ON TRUE
+			WHERE review.verdict IN ('confirmed_honeypot','false_positive')
+		), legacy_reviewed AS (
+			SELECT DISTINCT ON (risk.task_id, risk.asset_id, risk.target_port, risk.target_scheme)
+				assessment.risk_id, assessment.task_id, risk.asset_id, risk.target_port, risk.target_scheme,
+				assessment.state, assessment.assessment_input, assessment.created_at, assessment.id
 			FROM task_target_honeypot_llm_assessments assessment
 			JOIN tasks task ON task.id=assessment.task_id AND task.deleted_at IS NULL
 			JOIN task_target_honeypots risk ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
@@ -629,7 +744,17 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 			  AND ((assessment.state='accepted' AND risk.status='isolated') OR
 			       (assessment.state='rejected' AND risk.status='resolved'))
 			  AND octet_length(assessment.assessment_input) <= 262144
-			ORDER BY assessment.risk_id, assessment.created_at DESC, assessment.id DESC
+			  AND NOT EXISTS (
+				SELECT 1 FROM latest_operator_review review
+				WHERE review.task_id=risk.task_id AND review.asset_id=risk.asset_id
+				  AND review.target_port=risk.target_port AND review.target_scheme=risk.target_scheme
+			  )
+			ORDER BY risk.task_id, risk.asset_id, risk.target_port, risk.target_scheme,
+				assessment.created_at DESC, assessment.id DESC
+		), reviewed AS (
+			SELECT * FROM operator_reviewed
+			UNION ALL
+			SELECT * FROM legacy_reviewed
 		)
 		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
 			COALESCE((
@@ -637,8 +762,9 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 				FROM (
 					SELECT feature.id, feature.features
 					FROM task_target_honeypot_feature_snapshots feature
-					WHERE feature.task_id=reviewed.task_id
-					  AND feature.risk_id=reviewed.risk_id
+					JOIN task_target_honeypots risk ON risk.id=feature.risk_id AND risk.task_id=feature.task_id
+					WHERE feature.task_id=reviewed.task_id AND risk.asset_id=reviewed.asset_id
+					  AND risk.target_port=reviewed.target_port AND risk.target_scheme=reviewed.target_scheme
 					  AND feature.feature_version IN ('v1','v2','v3','v4')
 					ORDER BY feature.id DESC
 					LIMIT 8

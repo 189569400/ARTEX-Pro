@@ -440,6 +440,15 @@ export const api = {
     post<{ assessment: TaskTargetHoneypotLLMAssessment }>(
       `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/retry-assessment`,
     ),
+  reviewTaskTargetHoneypot: (
+    id: string,
+    riskID: number,
+    verdict: "confirmed_honeypot" | "false_positive" | "inconclusive",
+  ) =>
+    post<{ verdict: typeof verdict; reviewed_at: string }>(
+      `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/operator-review`,
+      { verdict },
+    ),
   isolateTaskTargetHoneypot: (id: string, riskID: number) =>
     post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
   resolveTaskTargetHoneypot: (id: string, riskID: number) =>

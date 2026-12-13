@@ -612,6 +612,12 @@ const HONEYPOT_FILTERS = {
   unmapped_records: "端点归属不明记录",
 } satisfies Record<TaskTargetHoneypotFilter, string>;
 
+const OPERATOR_REVIEW_OPTIONS = [
+  { verdict: "confirmed_honeypot", label: "确认蜜罐" },
+  { verdict: "false_positive", label: "标记为正常服务" },
+  { verdict: "inconclusive", label: "证据不足" },
+] as const;
+
 const HONEYPOT_STATUS_FILTERS = ["candidates", "suspicious", "avoided", "isolated", "resolved"] as const;
 
 const HONEYPOT_TOKEN_METRICS = [
@@ -687,6 +693,7 @@ function TaskTargetHoneypotsCard({
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [resolveRisk, setResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [operatorReviewRisk, setOperatorReviewRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
   React.useEffect(() => setCurrentRisks(risks), [risks]);
@@ -794,6 +801,28 @@ function TaskTargetHoneypotsCard({
       await onRefresh(showHandled);
     } catch (reason) {
       toast.error(`重试失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const saveOperatorReview = async (verdict: (typeof OPERATOR_REVIEW_OPTIONS)[number]["verdict"]) => {
+    if (!operatorReviewRisk || operatorReviewRisk.port == null || operatorReviewRisk.scheme === "unknown") return;
+    const risk = operatorReviewRisk;
+    setBusyRiskID(risk.id);
+    try {
+      const operatorReview = await api.reviewTaskTargetHoneypot(taskId, risk.id, verdict);
+      setCurrentRisks((items) =>
+        items.map((item) =>
+          item.asset_id === risk.asset_id && item.port === risk.port && item.scheme === risk.scheme
+            ? { ...item, operator_review: operatorReview }
+            : item,
+        ),
+      );
+      toast.success("人工判定已保存，供后续任务跨端口学习；当前任务和端点规则保持原状态");
+      setOperatorReviewRisk(null);
+    } catch (reason) {
+      toast.error(`保存人工判定失败：${reason instanceof Error ? reason.message : String(reason)}`);
     } finally {
       setBusyRiskID(null);
     }
@@ -960,6 +989,15 @@ function TaskTargetHoneypotsCard({
                           <span className="text-foreground">模型评估：</span>处理中
                         </p>
                       )}
+                      {risk.operator_review && (
+                        <p>
+                          <span className="text-foreground">人工学习标签：</span>
+                          {OPERATOR_REVIEW_OPTIONS.find((option) => option.verdict === risk.operator_review?.verdict)?.label ??
+                            "已标记"}
+                          {" · "}
+                          {securityEventTime(risk.operator_review.reviewed_at)}
+                        </p>
+                      )}
                       {risk.application_protocol ? (
                         <p>
                           <span className="text-foreground">应用协议：</span>
@@ -1032,6 +1070,14 @@ function TaskTargetHoneypotsCard({
                       ))}
                     {!legacy && (
                       <>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => setOperatorReviewRisk(risk)}
+                        >
+                          {risk.operator_review ? "修改学习反馈" : "学习反馈"}
+                        </Button>
                         {enabled && (risk.status === "suspected" || risk.status === "avoided") && (
                           <Button
                             size="sm"
@@ -1151,6 +1197,38 @@ function TaskTargetHoneypotsCard({
               {busyRiskID != null ? "隔离中" : "确认隔离"}
             </AlertDialogAction>
           </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(operatorReviewRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setOperatorReviewRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>标注端点判定</AlertDialogTitle>
+            <AlertDialogDescription>
+              {operatorReviewRisk
+                ? `${operatorReviewRisk.asset_label || "目标服务"} · ${operatorReviewRisk.port}/${operatorReviewRisk.scheme}。人工标签用于后续任务跨端口学习；保存后当前线索状态、任务运行状态和端点访问规则保持原值。`
+                : "人工标签用于后续任务的蜜罐识别学习。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" disabled={busyRiskID != null} onClick={() => setOperatorReviewRisk(null)}>
+              取消
+            </Button>
+            {OPERATOR_REVIEW_OPTIONS.map((option) => (
+              <Button
+                key={option.verdict}
+                disabled={busyRiskID != null}
+                onClick={() => void saveOperatorReview(option.verdict)}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+          <p className="text-muted-foreground text-right text-xs" role="status" aria-live="polite">
+            {busyRiskID === operatorReviewRisk?.id ? "正在保存人工判定…" : ""}
+          </p>
         </AlertDialogContent>
       </AlertDialog>
       <AlertDialog

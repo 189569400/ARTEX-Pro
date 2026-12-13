@@ -200,4 +200,117 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 2`) {
 		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
 	}
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
+		t.Fatal(err)
+	}
+	items, err = d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil || len(items) != 1 || items[0].State != TaskTargetHoneypotLLMAssessmentRejected {
+		t.Fatalf("manual endpoint label did not override legacy isolate feedback: cases=%+v err=%v", items, err)
+	}
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewInconclusive); err != nil {
+		t.Fatal(err)
+	}
+	items, err = d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("latest inconclusive label did not suppress older legacy feedback: cases=%+v err=%v", items, err)
+	}
+}
+
+func TestTaskTargetHoneypotOperatorReviewIsEndpointScopedAndTrainsWithoutAssessmentInput(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	trainingTask, err := d.CreateTaskWithOptions("人工蜜罐判定反馈测试", "验证独立学习标签", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetTask, err := d.CreateTaskWithOptions("跨任务蜜罐判定测试", "验证排除当前任务", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("operator-review-honeypot-%d.example.test", time.Now().UnixNano())
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: trainingTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(trainingTask.ExplorationID).AddIntent(map[string]any{"description": "观察目标服务"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id IN ($1,$2)`, trainingTask.ID, targetTask.ID); err != nil {
+			t.Errorf("delete fixture tasks: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: trainingTask.ID, AssetID: assetID, IntentID: intentID, Port: 9200, Scheme: "http",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: trainingTask.ID, RiskID: risk.ID, IntentID: intentID, FeatureVersion: "v1",
+		Features: []byte(`{"schema_version":1,"endpoint":{"scheme":"http"},"http":{"response_status":200}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, risk.ID, TaskTargetHoneypotOperatorReviewConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	updatedRisk, err := d.TaskTargetHoneypotByID(trainingTask.ID, risk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedRisk.Status != TaskTargetHoneypotStatusSuspected || updatedRisk.BlockRuleID != nil {
+		t.Fatalf("manual learning label changed live risk or access rule: status=%q rule=%v", updatedRisk.Status, updatedRisk.BlockRuleID)
+	}
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(targetTask.ID, risk.ID, TaskTargetHoneypotOperatorReviewConfirmed); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
+		t.Fatalf("cross-task risk review was not rejected: %v", err)
+	}
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, risk.ID, "maybe"); !errors.Is(err, ErrTaskTargetHoneypotInvalid) {
+		t.Fatalf("unknown verdict was not rejected: %v", err)
+	}
+
+	latest, err := d.LatestTaskTargetHoneypotOperatorReviews(trainingTask.ID, []int64{risk.ID})
+	if err != nil || latest[risk.ID].Verdict != TaskTargetHoneypotOperatorReviewConfirmed {
+		t.Fatalf("latest endpoint review=%+v err=%v", latest, err)
+	}
+	items, err := d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].RiskID != risk.ID || items[0].State != TaskTargetHoneypotLLMAssessmentAccepted {
+		t.Fatalf("manual label without a successful model assessment was not returned: %+v", items)
+	}
+	if len(items[0].AssessmentInput) != 0 || !strings.Contains(string(items[0].FeatureSnapshots), `"response_status": 200`) {
+		t.Fatalf("manual training example did not use normalized endpoint features: %+v", items[0])
+	}
+	if currentTaskItems, err := d.ReviewedTaskTargetHoneypotCases(trainingTask.ID, 24); err != nil || len(currentTaskItems) != 0 {
+		t.Fatalf("same-task training case was not excluded: cases=%+v err=%v", currentTaskItems, err)
+	}
+
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, risk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
+		t.Fatal(err)
+	}
+	items, err = d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil || len(items) != 1 || items[0].State != TaskTargetHoneypotLLMAssessmentRejected {
+		t.Fatalf("latest false-positive label did not replace earlier endpoint label: cases=%+v err=%v", items, err)
+	}
+	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, risk.ID, TaskTargetHoneypotOperatorReviewInconclusive); err != nil {
+		t.Fatal(err)
+	}
+	items, err = d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("latest inconclusive label should suppress older training labels: cases=%+v err=%v", items, err)
+	}
 }

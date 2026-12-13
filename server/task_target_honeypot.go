@@ -29,12 +29,17 @@ type taskTargetHoneypotReq struct {
 	Confidence string `json:"confidence"`
 }
 
+type taskTargetHoneypotOperatorReviewReq struct {
+	Verdict string `json:"verdict"`
+}
+
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel             string                              `json:"asset_label"`
-	ReviewAudit            *db.TaskTargetHoneypotReviewAudit   `json:"review_audit,omitempty"`
-	LLMAssessment          *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
-	LLMAssessmentRetryable bool                                `json:"llm_assessment_retryable"`
+	AssetLabel             string                               `json:"asset_label"`
+	ReviewAudit            *db.TaskTargetHoneypotReviewAudit    `json:"review_audit,omitempty"`
+	OperatorReview         *db.TaskTargetHoneypotOperatorReview `json:"operator_review,omitempty"`
+	LLMAssessment          *db.TaskTargetHoneypotLLMAssessment  `json:"llm_assessment,omitempty"`
+	LLMAssessmentRetryable bool                                 `json:"llm_assessment_retryable"`
 }
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
@@ -1838,6 +1843,12 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		writeTaskTargetHoneypotReadError(w, err, "评估记录")
 		return
 	}
+	operatorReviews, err := pg.LatestTaskTargetHoneypotOperatorReviews(taskID, riskIDs)
+	if err != nil {
+		log.Printf("[target-honeypot] task %d operator review lookup failed: %v", taskID, err)
+		writeTaskTargetHoneypotReadError(w, err, "人工判定")
+		return
+	}
 	assetLabels := make(map[int64]string, len(assets))
 	for _, asset := range assets {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
@@ -1861,6 +1872,9 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 			item.ReviewAudit = &audit
 		}
 		item.LLMAssessment = assessments[risk.ID]
+		if operatorReview, ok := operatorReviews[risk.ID]; ok {
+			item.OperatorReview = &operatorReview
+		}
 		item.LLMAssessmentRetryable = targetHoneypotLLMAssessmentRetryable(task.AntiHoneypotEnabled, risk, item.LLMAssessment)
 		items = append(items, item)
 	}
@@ -2006,6 +2020,31 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 		"blocked_intents":  []int64{},
 		"stopping_intents": []int64{},
 	})
+}
+
+// reviewTaskTargetHoneypot stores a separate operator label for future
+// cross-task learning. It deliberately leaves the live risk and access policy untouched.
+func (s *Server) reviewTaskTargetHoneypot(w http.ResponseWriter, r *http.Request) {
+	_, taskID, pg, ok := s.targetHoneypotTask(w, r)
+	if !ok {
+		return
+	}
+	riskID, ok := pathInt(r, "riskID")
+	if !ok || riskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "风险记录 id 无效")
+		return
+	}
+	var req taskTargetHoneypotOperatorReviewReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	review, err := pg.RecordTaskTargetHoneypotOperatorReview(taskID, riskID, req.Verdict)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, review)
 }
 
 // isolateTaskTargetHoneypot confirms the operator review and persists an exact

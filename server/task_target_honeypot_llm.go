@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v40"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v41"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                              = 4 * time.Minute
@@ -1601,8 +1601,19 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 	ranked := make([]rankedCase, 0, len(cases))
 	for index, reviewed := range cases {
 		var previous targetHoneypotLLMSummary
-		if len(reviewed.AssessmentInput) == 0 || json.Unmarshal(reviewed.AssessmentInput, &previous) != nil {
-			continue
+		if len(reviewed.AssessmentInput) > 0 {
+			if err := json.Unmarshal(reviewed.AssessmentInput, &previous); err != nil {
+				previous = targetHoneypotLLMSummary{}
+			}
+		}
+		if previous.TransportProtocol == "" && previous.ApplicationProtocol == "" && previous.ServiceType == "" &&
+			previous.ServiceName == "" && previous.PageTitle == "" && previous.ResponseStatus == 0 &&
+			previous.ResponseBody == "" && previous.TCPResponse == "" {
+			var hasFeatures bool
+			previous, hasFeatures = targetHoneypotReviewedSummaryFromFeatures(reviewed.FeatureSnapshots)
+			if !hasFeatures {
+				continue
+			}
 		}
 		label := "normal"
 		if reviewed.State == db.TaskTargetHoneypotLLMAssessmentAccepted {
@@ -1651,6 +1662,31 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 		}
 	}
 	return result
+}
+
+func targetHoneypotReviewedSummaryFromFeatures(snapshotsJSON []byte) (targetHoneypotLLMSummary, bool) {
+	if len(snapshotsJSON) == 0 || len(snapshotsJSON) > targetHoneypotReviewedFeatureBytes {
+		return targetHoneypotLLMSummary{}, false
+	}
+	var snapshots []json.RawMessage
+	if err := json.Unmarshal(snapshotsJSON, &snapshots); err != nil || len(snapshots) == 0 || len(snapshots) > targetHoneypotReviewedFeatureLimit {
+		return targetHoneypotLLMSummary{}, false
+	}
+	for _, raw := range snapshots {
+		var features targetHoneypotFeatureVector
+		if len(raw) == 0 || len(raw) > targetHoneypotFeatureSnapshotBytes || json.Unmarshal(raw, &features) != nil ||
+			features.SchemaVersion < 1 || features.SchemaVersion > targetHoneypotFeatureSchemaVersion {
+			continue
+		}
+		if features.Endpoint.Scheme == "" && features.Endpoint.ApplicationProtocol == "" {
+			continue
+		}
+		return targetHoneypotLLMSummary{
+			TransportProtocol:   targetHoneypotLLMText(features.Endpoint.Scheme, 16),
+			ApplicationProtocol: targetHoneypotLLMText(features.Endpoint.ApplicationProtocol, 32),
+		}, true
+	}
+	return targetHoneypotLLMSummary{}, false
 }
 
 func targetHoneypotReviewedHeaders(headers map[string][]string) map[string][]string {

@@ -143,6 +143,18 @@ func TestTargetHoneypotFeatureSnapshotAcceptsBoundedUnlistedProtocol(t *testing.
 	}
 }
 
+func TestTargetHoneypotReviewedSummaryUsesFeaturesWithoutAssessmentInput(t *testing.T) {
+	t.Parallel()
+	snapshots := []byte(`[{"schema_version":4,"source":"worker","signal":"deception_fingerprint","confidence":"high","endpoint":{"port":9200,"scheme":"tcp","application_protocol":"redis"},"tcp":{"response_sha256":"fixture-fingerprint"}}]`)
+	got, ok := targetHoneypotReviewedSummaryFromFeatures(snapshots)
+	if !ok || got.TransportProtocol != "tcp" || got.ApplicationProtocol != "redis" {
+		t.Fatalf("feature-only reviewed summary=%+v available=%t", got, ok)
+	}
+	if got.Port != 0 || got.Confidence != "" || len(got.SignalIDs) != 0 || got.TCPResponse != "" {
+		t.Fatalf("feature-only example exposed endpoint or classifier labels: %+v", got)
+	}
+}
+
 func TestTargetHoneypotFeatureHeaderNamesAreSortedAndBounded(t *testing.T) {
 	t.Parallel()
 	got := targetHoneypotFeatureHeaderNames(map[string]string{

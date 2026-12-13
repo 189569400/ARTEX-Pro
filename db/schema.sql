@@ -1775,6 +1775,19 @@ CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_task
 CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_risk
     ON task_target_honeypot_feature_snapshots(risk_id, created_at DESC);
 
+-- 人工蜜罐判定单独作为跨任务学习标签保存，不修改当前线索状态或任务拦截规则。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_operator_reviews (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    target_port     INTEGER NOT NULL CHECK (target_port BETWEEN 1 AND 65535),
+    target_scheme   TEXT NOT NULL CHECK (target_scheme IN ('http','https','tcp')),
+    verdict         TEXT NOT NULL CHECK (verdict IN ('confirmed_honeypot','false_positive','inconclusive')),
+    reviewed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_operator_reviews_endpoint
+    ON task_target_honeypot_operator_reviews(task_id, asset_id, target_port, target_scheme, reviewed_at DESC, id DESC);
+
 -- =====================================================================
 -- M. 漏洞 IM 推送
 --

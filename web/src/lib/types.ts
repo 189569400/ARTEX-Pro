@@ -204,6 +204,10 @@ export interface TaskTargetHoneypot {
     verification_intent_id: number;
     reviewed_at: string;
   };
+  operator_review?: {
+    verdict: "confirmed_honeypot" | "false_positive" | "inconclusive";
+    reviewed_at: string;
+  };
   llm_assessment?: TaskTargetHoneypotLLMAssessment;
   llm_assessment_retryable?: boolean;
 }
