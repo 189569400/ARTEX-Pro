@@ -54,6 +54,38 @@ func TestTargetHoneypotRelatedEndpointBehaviorComparesCompatibleHTTPExchanges(t 
 	}
 }
 
+func TestTargetHoneypotRelatedEndpointBehaviorComparesServerHeaderAcrossPaths(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "http", HTTPExchangeAvailable: true,
+		TargetURL: "http://lab.invalid/current", RequestMethod: "GET", ResponseStatus: 200,
+		ResponseHeaders: map[string][]string{"Server": {"LabRuntime/1.0"}},
+	}
+	related := []targetHoneypotRelatedEndpointObservation{
+		{
+			RiskID: 1, Port: 8080, Scheme: "http",
+			Observation: targetHoneypotPriorObservation{
+				TransportProtocol: "http", RequestPath: "/login", RequestMethod: "GET", HTTPStatus: 200,
+				ResponseHeaders: map[string][]string{"server": {"labruntime/1.0"}},
+			},
+		},
+		{
+			RiskID: 2, Port: 8081, Scheme: "http",
+			Observation: targetHoneypotPriorObservation{
+				TransportProtocol: "http", RequestPath: "/admin", RequestMethod: "GET", HTTPStatus: 200,
+				ResponseHeaders: map[string][]string{"Server": {"OtherServer/1.0"}},
+			},
+		},
+	}
+
+	behavior, err := targetHoneypotRelatedEndpointBehaviorForSummary(summary, related)
+	if err != nil {
+		t.Fatalf("compare Server headers across related HTTP endpoints: %v", err)
+	}
+	if behavior == nil || behavior.ComparedHTTPServerHeaderCount != 2 || behavior.MatchingHTTPServerHeaderCount != 1 {
+		t.Fatalf("unexpected Server header comparison: %+v", behavior)
+	}
+}
+
 func TestTargetHoneypotRelatedEndpointBehaviorSkipsTruncatedHTTPBodyMatch(t *testing.T) {
 	body := "partial response"
 	summary := targetHoneypotLLMSummary{
@@ -178,5 +210,25 @@ func TestValidateTargetHoneypotLLMSummaryRejectsImpossibleRelatedBehaviorCounts(
 	}
 	if err := validateTargetHoneypotLLMSummary(summary); err == nil {
 		t.Fatal("accepted matching count greater than compared count")
+	}
+}
+
+func TestValidateTargetHoneypotLLMSummaryRejectsImpossibleServerHeaderCounts(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "tcp", Port: 6379,
+		SignalIDs: []string{"target_honeypot:service_observation"}, Confidence: "low", SignalHitCount: 1,
+		RuleVersion: targetHoneypotLLMRuleVersion,
+		RelatedEndpointObservations: []targetHoneypotRelatedEndpointObservation{{
+			RiskID: 1, Port: 8080, Scheme: "http",
+			Observation: targetHoneypotPriorObservation{
+				AssessmentID: 2, ObservedAt: time.Now(), TransportProtocol: "http",
+			},
+		}},
+		RelatedEndpointBehavior: &targetHoneypotRelatedEndpointBehavior{
+			ComparedHTTPServerHeaderCount: 2, MatchingHTTPServerHeaderCount: 1,
+		},
+	}
+	if err := validateTargetHoneypotLLMSummary(summary); err == nil {
+		t.Fatal("accepted more compared Server headers than related endpoints")
 	}
 }

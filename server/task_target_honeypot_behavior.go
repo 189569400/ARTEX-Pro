@@ -13,6 +13,27 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 		return nil, nil
 	}
 	behavior := &targetHoneypotRelatedEndpointBehavior{}
+	currentServerHeaderValues := targetHoneypotHeaderValueSet(summary.ResponseHeaders, "server")
+	if summary.HTTPExchangeAvailable && (summary.TransportProtocol == "http" || summary.TransportProtocol == "https") &&
+		len(currentServerHeaderValues) > 0 {
+		for _, endpoint := range related {
+			observation := endpoint.Observation
+			if observation.TransportProtocol != "http" && observation.TransportProtocol != "https" {
+				continue
+			}
+			peerValues := targetHoneypotHeaderValueSet(observation.ResponseHeaders, "server")
+			if len(peerValues) == 0 {
+				continue
+			}
+			behavior.ComparedHTTPServerHeaderCount++
+			for value := range currentServerHeaderValues {
+				if _, matched := peerValues[value]; matched {
+					behavior.MatchingHTTPServerHeaderCount++
+					break
+				}
+			}
+		}
+	}
 
 	currentMethod := strings.ToUpper(strings.TrimSpace(summary.RequestMethod))
 	currentPath := targetHoneypotPriorRequestPath(summary.TargetURL)
@@ -102,10 +123,26 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 		}
 	}
 
-	if behavior.ComparedHTTPExchangeCount+behavior.ComparedTCPProbeCount+behavior.ComparedTLSCertificateCount == 0 {
+	if behavior.ComparedHTTPExchangeCount+behavior.ComparedHTTPServerHeaderCount+behavior.ComparedTCPProbeCount+behavior.ComparedTLSCertificateCount == 0 {
 		return nil, nil
 	}
 	return behavior, nil
+}
+
+func targetHoneypotHeaderValueSet(headers map[string][]string, headerName string) map[string]struct{} {
+	values := make(map[string]struct{})
+	for name, rawValues := range headers {
+		if !strings.EqualFold(strings.TrimSpace(name), headerName) {
+			continue
+		}
+		for _, rawValue := range rawValues {
+			value := strings.ToLower(strings.TrimSpace(rawValue))
+			if value != "" && len(value) <= 256 {
+				values[value] = struct{}{}
+			}
+		}
+	}
+	return values
 }
 
 func targetHoneypotStringSlicesOverlap(left, right []string) bool {
