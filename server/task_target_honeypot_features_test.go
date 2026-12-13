@@ -108,6 +108,52 @@ func TestTargetHoneypotFeatureSnapshotKeepsReusableFeaturesWithoutRawEvidence(t 
 	}
 }
 
+func TestTargetHoneypotEvidenceWithAssetAddsReusableScopedFeatures(t *testing.T) {
+	t.Parallel()
+	statusCode := 200
+	contentLength := int64(1536)
+	asset := &db.Asset{
+		ID: 9, Type: "service", URL: "https://user:password@private.example/",
+		IP: "192.0.2.44", ServiceType: "web", ServiceName: "private-service",
+		PageTitle: "private title", FaviconMMH3: "1234567890",
+		Technologies: []string{"private technology"},
+		OpenPorts:    []map[string]any{{"port": 8443, "service": "https"}},
+		StatusCode:   &statusCode, ContentLength: &contentLength,
+	}
+	original := &targetHoneypotAssessmentEvidence{HTTPProbeAttempted: true}
+	enriched := targetHoneypotEvidenceWithAsset(original, asset)
+	if enriched == original || original.Asset != nil || !enriched.HTTPProbeAttempted {
+		t.Fatalf("asset enrichment must copy the evidence without mutating its caller: original=%+v enriched=%+v", original, enriched)
+	}
+
+	signal := agent.TargetHoneypotSignal{
+		TaskID: 41, IntentID: 72, AssetID: asset.ID, Port: 8443, Scheme: "https",
+		Signal: "service_observation", Confidence: "low",
+	}
+	encoded, err := targetHoneypotFeatureSnapshot("worker", signal, enriched)
+	if err != nil {
+		t.Fatalf("create enriched feature snapshot: %v", err)
+	}
+	var snapshot targetHoneypotFeatureVector
+	if err := json.Unmarshal(encoded, &snapshot); err != nil {
+		t.Fatalf("decode enriched feature snapshot: %v", err)
+	}
+	if snapshot.Asset == nil || snapshot.Asset.AssetTypeSHA256 != targetHoneypotFeatureStringHash("service") ||
+		snapshot.Asset.ServiceTypeSHA256 != targetHoneypotFeatureStringHash("web") ||
+		snapshot.Asset.ServiceNameSHA256 != targetHoneypotFeatureStringHash("private-service") ||
+		snapshot.Asset.PageTitleSHA256 != targetHoneypotFeatureStringHash("private title") ||
+		snapshot.Asset.FaviconMMH3 != "1234567890" || len(snapshot.Asset.TechnologiesSHA256) != 1 ||
+		snapshot.Asset.OpenServiceCount != 1 || snapshot.Asset.ObservedHTTPStatus != statusCode ||
+		snapshot.Asset.ObservedHTTPContentLen != contentLength {
+		t.Fatalf("reusable asset features missing: %+v", snapshot.Asset)
+	}
+	for _, raw := range []string{"private.example", "user", "password", "192.0.2.44", "private-service", "private title", "private technology"} {
+		if strings.Contains(string(encoded), raw) {
+			t.Errorf("feature snapshot contains raw asset value %q", raw)
+		}
+	}
+}
+
 func TestTargetHoneypotFeatureSnapshotAcceptsBoundedUnlistedProtocol(t *testing.T) {
 	t.Parallel()
 	signal := agent.TargetHoneypotSignal{

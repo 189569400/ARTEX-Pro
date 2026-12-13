@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,83 @@ func TestTaskTargetHoneypotReadErrorIncludesReadStage(t *testing.T) {
 	}
 	if strings.Contains(response.Body.String(), "database unavailable") {
 		t.Fatalf("response leaked internal error: %s", response.Body.String())
+	}
+}
+
+func TestPersistTargetHoneypotFeatureSnapshotAddsTaskScopedAssetContext(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("蜜罐资产特征快照", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusCode := 200
+	contentLength := int64(1536)
+	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "https://127.0.0.1:9446", IP: "127.0.0.1", TaskID: taskID,
+		PageTitle: "private fixture title", Technologies: []string{"private fixture technology"},
+		StatusCode: &statusCode, ContentLength: &contentLength,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID) })
+	otherAssetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "https://127.0.0.1:9447", IP: "127.0.0.1", TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM assets WHERE id=$1`, otherAssetID) })
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "scoped snapshot fixture"}, 1, []int64{assetID, otherAssetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := 9446
+	risk, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, IntentID: intentID, Port: port, Scheme: "https",
+		Source: "worker", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := agent.TargetHoneypotSignal{
+		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: port, Scheme: "https",
+		Signal: "service_observation", Confidence: "low",
+	}
+	server := &Server{m: m}
+	wrongAssetSignal := signal
+	wrongAssetSignal.AssetID = otherAssetID
+	if err := server.persistTargetHoneypotFeatureSnapshot(taskID, risk.ID, "worker", wrongAssetSignal, nil); !errors.Is(err, db.ErrTaskTargetHoneypotInvalid) {
+		t.Fatalf("snapshot must reject an asset that differs from its risk record: %v", err)
+	}
+	if err := server.persistTargetHoneypotFeatureSnapshot(taskID, risk.ID, "worker", signal, nil); err != nil {
+		t.Fatalf("persist task-scoped feature snapshot: %v", err)
+	}
+
+	var raw []byte
+	if err := m.pg.QueryRow(`
+		SELECT features FROM task_target_honeypot_feature_snapshots
+		WHERE task_id=$1 AND risk_id=$2 ORDER BY id DESC LIMIT 1`, taskID, risk.ID).Scan(&raw); err != nil {
+		t.Fatalf("read persisted feature snapshot: %v", err)
+	}
+	var snapshot targetHoneypotFeatureVector
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatalf("decode persisted feature snapshot: %v", err)
+	}
+	if snapshot.Asset == nil || snapshot.Asset.PageTitleSHA256 != targetHoneypotFeatureStringHash("private fixture title") ||
+		len(snapshot.Asset.TechnologiesSHA256) != 1 || snapshot.Asset.ObservedHTTPStatus != statusCode ||
+		snapshot.Asset.ObservedHTTPContentLen != contentLength {
+		t.Fatalf("persisted snapshot is missing task asset features: %+v", snapshot.Asset)
 	}
 }
 

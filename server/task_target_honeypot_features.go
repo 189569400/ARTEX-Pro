@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"mime"
 	"net/url"
 	"sort"
@@ -539,6 +540,20 @@ func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSig
 		}
 	}
 	return json.Marshal(snapshot)
+}
+
+func targetHoneypotEvidenceWithAsset(evidence *targetHoneypotAssessmentEvidence, asset *db.Asset) *targetHoneypotAssessmentEvidence {
+	if asset == nil || (evidence != nil && evidence.Asset != nil) {
+		return evidence
+	}
+	if evidence == nil {
+		evidence = &targetHoneypotAssessmentEvidence{}
+	} else {
+		copy := *evidence
+		evidence = &copy
+	}
+	evidence.Asset = targetHoneypotAssetContextFromAsset(asset)
+	return evidence
 }
 
 func validTargetHoneypotFeatureLabel(value string, allowed ...string) bool {
@@ -1100,7 +1115,26 @@ func (s *Server) persistTargetHoneypotFeatureSnapshot(taskID, riskID int64, sour
 	if signal.TaskID != taskID {
 		return db.ErrTaskTargetHoneypotInvalid
 	}
-	features, err := targetHoneypotFeatureSnapshot(source, signal, evidence)
+	risk, err := s.m.pg.TaskTargetHoneypotByID(taskID, riskID)
+	if err != nil {
+		return err
+	}
+	if risk.AssetID != signal.AssetID {
+		return db.ErrTaskTargetHoneypotInvalid
+	}
+	featureEvidence := evidence
+	if evidence == nil || evidence.Asset == nil {
+		assets, assetErr := s.m.Assets().GetByIDsInScope(taskID, []int64{risk.AssetID})
+		switch {
+		case assetErr != nil:
+			log.Printf("[target-honeypot] task %d risk %d 读取任务范围资产特征失败: %v", taskID, riskID, assetErr)
+		case len(assets) == 1 && assets[0] != nil && assets[0].ID == risk.AssetID:
+			featureEvidence = targetHoneypotEvidenceWithAsset(evidence, assets[0])
+		default:
+			log.Printf("[target-honeypot] task %d risk %d 任务范围内缺少资产特征 (asset_count=%d)", taskID, riskID, len(assets))
+		}
+	}
+	features, err := targetHoneypotFeatureSnapshot(source, signal, featureEvidence)
 	if err != nil {
 		return err
 	}
