@@ -216,6 +216,71 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}
 }
 
+func TestReviewedTaskTargetHoneypotCasesInterleavesReviewedLabels(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	trainingTask, err := d.CreateTaskWithOptions("复核标签交错测试", "确保不同判定都进入案例候选池", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetTask, err := d.CreateTaskWithOptions("复核标签交错目标", "排除当前任务", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("reviewed-honeypot-labels-%d.example.test", time.Now().UnixNano())
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: trainingTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(trainingTask.ExplorationID).AddIntent(map[string]any{"description": "复核服务"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id IN ($1,$2)`, trainingTask.ID, targetTask.ID); err != nil {
+			t.Errorf("delete fixture tasks: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+
+	for index := 0; index < 6; index++ {
+		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: trainingTask.ID, AssetID: assetID, IntentID: intentID, Port: 8000 + index, Scheme: "http",
+			Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+		})
+		if err != nil {
+			t.Fatalf("create reviewed endpoint %d: %v", index, err)
+		}
+		verdict := TaskTargetHoneypotOperatorReviewConfirmed
+		if index%2 == 1 {
+			verdict = TaskTargetHoneypotOperatorReviewFalsePositive
+		}
+		if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, risk.ID, verdict); err != nil {
+			t.Fatalf("review endpoint %d: %v", index, err)
+		}
+	}
+
+	items, err := d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 6 {
+		t.Fatalf("returned %d reviewed cases, want 6", len(items))
+	}
+	for index := 1; index < len(items); index++ {
+		if items[index].State == items[index-1].State {
+			t.Fatalf("review labels were not interleaved at positions %d and %d: %+v", index-1, index, items)
+		}
+	}
+}
+
 func TestTaskTargetHoneypotOperatorReviewIsEndpointScopedAndTrainsWithoutAssessmentInput(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {

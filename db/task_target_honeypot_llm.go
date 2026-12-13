@@ -755,6 +755,13 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 			SELECT * FROM operator_reviewed
 			UNION ALL
 			SELECT * FROM legacy_reviewed
+		), reviewed_ranked AS (
+			SELECT reviewed.*,
+				ROW_NUMBER() OVER (
+					PARTITION BY reviewed.state
+					ORDER BY reviewed.created_at DESC, reviewed.id DESC
+				) AS label_rank
+			FROM reviewed
 		)
 		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
 			COALESCE((
@@ -770,8 +777,8 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 					LIMIT 8
 				) snapshot
 			), '[]'::jsonb) AS feature_snapshots
-		FROM reviewed
-		ORDER BY reviewed.created_at DESC, reviewed.id DESC
+		FROM reviewed_ranked reviewed
+		ORDER BY reviewed.label_rank, reviewed.created_at DESC, reviewed.id DESC
 		LIMIT $2`, excludeTaskID, limit)
 	if err != nil {
 		return nil, err
