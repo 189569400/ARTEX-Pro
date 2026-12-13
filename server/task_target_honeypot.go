@@ -90,27 +90,28 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 }
 
 type targetHoneypotAssessmentEvidence struct {
-	TargetURL               string
-	RequestMethod           string
-	RequestHeaders          map[string]string
-	RequestBody             string
-	ResponseStatus          int
-	ResponseHeaders         map[string][]string
-	ResponseBody            []byte
-	ResponseBodyTruncated   bool
-	HTTPProbeAttempted      bool
-	HTTPProbeFailed         bool
-	HTTPAllowInvalidTLSCert bool
-	TCPProbeAvailable       bool
-	TCPProbeKind            string
-	TCPProbeResponse        []byte
-	TCPProbeTruncated       bool
-	TCPProbeError           string
-	TCPProbeTLS             *targetHoneypotTLSObservation
-	Asset                   *targetHoneypotAssetContext
-	RelatedServices         []targetHoneypotLLMRelatedService
-	RelatedFacts            []targetHoneypotLLMRelatedFact
-	RelatedActivity         []targetHoneypotLLMRelatedActivity
+	TargetURL                 string
+	RequestMethod             string
+	RequestHeaders            map[string]string
+	RequestBody               string
+	ResponseStatus            int
+	ResponseHeaders           map[string][]string
+	ResponseBody              []byte
+	ResponseBodyTruncated     bool
+	HTTPProbeAttempted        bool
+	HTTPProbeFailed           bool
+	HTTPAllowInvalidTLSCert   bool
+	TCPProbeAvailable         bool
+	TCPProbeKind              string
+	TCPApplicationRequestSent *bool
+	TCPProbeResponse          []byte
+	TCPProbeTruncated         bool
+	TCPProbeError             string
+	TCPProbeTLS               *targetHoneypotTLSObservation
+	Asset                     *targetHoneypotAssetContext
+	RelatedServices           []targetHoneypotLLMRelatedService
+	RelatedFacts              []targetHoneypotLLMRelatedFact
+	RelatedActivity           []targetHoneypotLLMRelatedActivity
 }
 
 type targetHoneypotFactLock struct {
@@ -1229,6 +1230,7 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 		if detection.TCPProbe != nil {
 			evidence.TCPProbeAvailable = true
 			evidence.TCPProbeKind = detection.TCPProbe.Kind
+			evidence.TCPApplicationRequestSent = detection.TCPProbe.ApplicationRequestSent
 			evidence.TCPProbeResponse = append([]byte(nil), detection.TCPProbe.Data...)
 			evidence.TCPProbeTruncated = detection.TCPProbe.Truncated
 			evidence.TCPProbeError = detection.TCPProbe.Error
@@ -1290,7 +1292,7 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		}
 		evidence := &targetHoneypotAssessmentEvidence{
 			TCPProbeAvailable: detection.ProbeKind != "" || len(detection.Response) > 0 || detection.TLS != nil,
-			TCPProbeKind:      detection.ProbeKind,
+			TCPProbeKind:      detection.ProbeKind, TCPApplicationRequestSent: detection.ApplicationRequestSent,
 			TCPProbeResponse:  append([]byte(nil), detection.Response...),
 			TCPProbeTruncated: detection.Truncated, TCPProbeError: detection.ProbeError,
 			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,

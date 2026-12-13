@@ -911,7 +911,8 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 		TaskID: taskID, IntentID: intentID, RiskID: target.RiskID,
 		Host: target.Host, Port: target.Port, Scheme: target.Scheme,
 		ApplicationProtocol: target.ApplicationProtocol,
-		ProbeKind:           response.Kind, Response: response.Data, Truncated: response.Truncated,
+		ProbeKind:           response.Kind, ApplicationRequestSent: response.ApplicationRequestSent,
+		Response: response.Data, Truncated: response.Truncated,
 		ProbeError: response.Error, TLS: response.TLS,
 	}
 	result := map[string]any{

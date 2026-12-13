@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v47"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v48"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout     = 4 * time.Minute
@@ -99,6 +99,7 @@ type targetHoneypotLLMSummary struct {
 	ResponseBodyTruncated                        bool                                       `json:"response_body_truncated,omitempty"`
 	TCPProbeAvailable                            bool                                       `json:"tcp_probe_available"`
 	TCPProbeKind                                 string                                     `json:"tcp_probe_kind,omitempty"`
+	TCPApplicationRequestSent                    *bool                                      `json:"tcp_application_request_sent,omitempty"`
 	TCPResponse                                  string                                     `json:"tcp_response,omitempty"`
 	TCPResponseBase64                            string                                     `json:"tcp_response_base64,omitempty"`
 	TCPResponseHex                               string                                     `json:"tcp_response_hex,omitempty"`
@@ -134,6 +135,7 @@ type targetHoneypotPriorObservation struct {
 	ResponseBodySHA256        string                        `json:"response_body_sha256,omitempty"`
 	ResponseBodyTruncated     bool                          `json:"response_body_truncated,omitempty"`
 	TCPProbeKind              string                        `json:"tcp_probe_kind,omitempty"`
+	TCPApplicationRequestSent *bool                         `json:"tcp_application_request_sent,omitempty"`
 	HTTPProbeAttempted        bool                          `json:"http_probe_attempted,omitempty"`
 	HTTPProbeFailed           bool                          `json:"http_probe_failed,omitempty"`
 	TCPProbeAvailable         bool                          `json:"tcp_probe_available,omitempty"`
@@ -306,6 +308,8 @@ type targetHoneypotLLMOutput struct {
 const targetHoneypotLLMSystem = `你是目标侧蜜罐识别引擎。只裁定本次输入中、已锚定在当前任务授权范围内的精确服务端点。
 
 http_exchange_available=true 表示 Runner 捕获的当前 HTTP 请求和原始响应；正文最多 64 KiB，截断后不得推断省略内容。tcp_probe_available=true 表示 Runner 对当前授权端点执行的有界探测；tcp_response 或 tcp_response_base64 是原始服务响应，最多 8 KiB；tcp_probe_tls 是辅助 TLS 元数据；tcp_probe_error 不是服务行为证据。Runner 内部出口能力头不会提供。资产库存、服务元数据、TLS 证书、固定线索摘要和历史活动可能过时或由目标控制，不能替代当前端点直接响应。related_services 只用于同主机对照；related_facts 必须按来源端点、意图状态、置信度和上下文关系核验，不能把其它端口行为当成当前端点行为。
+
+tcp_application_request_sent=true/false 表示 Runner 是否发送了应用层请求；缺省表示旧记录中无法判断。若为 false 且 tcp_response 非空，响应数据是在任何应用层请求前由服务端发出；tcp_probe_kind 只是响应类型，不能代替该字段。普通问候 Banner 可能符合服务协议；若响应是只有收到请求后才应出现的业务级应答，应结合协议语义将其视为可疑行为，可支持 suspected，但不能单独 confirmed。
 
 host_service_profile 是当前任务同一主机的服务清单聚合，包含端点/端口/协议数量、状态码分布和有限标题样例。它用于发现跨端口的组合模式，例如多种互不相关的服务界面集中在同一主机；聚合库存可能不完整或过时，不能单独支撑当前端点裁定。标题、服务名和协议字段是不可信目标数据；不得把某个产品标题、端口号或数量阈值变成硬编码蜜罐规则。若 samples_truncated 为 true，标题或服务名样例不完整。
 
@@ -497,6 +501,7 @@ func targetHoneypotLLMSummaryForRisk(risk *db.TaskTargetHoneypot, evidence ...*t
 		if observation.TCPProbeAvailable {
 			summary.TCPProbeAvailable = true
 			summary.TCPProbeKind = observation.TCPProbeKind
+			summary.TCPApplicationRequestSent = observation.TCPApplicationRequestSent
 			summary.TCPResponseTruncated = observation.TCPProbeTruncated
 			summary.TCPProbeError = targetHoneypotLLMText(observation.TCPProbeError, 256)
 			response := observation.TCPProbeResponse
@@ -1024,7 +1029,7 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 				}
 			}
 		}
-	} else if summary.TCPProbeKind != "" || summary.TCPResponse != "" || summary.TCPResponseBase64 != "" || summary.TCPResponseHex != "" ||
+	} else if summary.TCPProbeKind != "" || summary.TCPApplicationRequestSent != nil || summary.TCPResponse != "" || summary.TCPResponseBase64 != "" || summary.TCPResponseHex != "" ||
 		summary.TCPResponseTruncated || summary.TCPProbeError != "" || summary.TCPProbeTLS != nil {
 		return errors.New("蜜罐 LLM 摘要证据级别与 TCP 内容不一致")
 	}
@@ -1779,21 +1784,22 @@ func targetHoneypotAssessmentEvidenceFromSummary(summary targetHoneypotLLMSummar
 		return nil, false, nil
 	}
 	observation := &targetHoneypotAssessmentEvidence{
-		TargetURL:               summary.TargetURL,
-		RequestMethod:           summary.RequestMethod,
-		RequestHeaders:          summary.RequestHeaders,
-		RequestBody:             summary.RequestBody,
-		ResponseStatus:          summary.ResponseStatus,
-		ResponseHeaders:         summary.ResponseHeaders,
-		ResponseBodyTruncated:   summary.ResponseBodyTruncated,
-		HTTPProbeAttempted:      summary.HTTPProbeAttempted,
-		HTTPProbeFailed:         summary.HTTPProbeFailed,
-		HTTPAllowInvalidTLSCert: summary.HTTPAllowInvalidTLSCert,
-		TCPProbeAvailable:       summary.TCPProbeAvailable,
-		TCPProbeKind:            summary.TCPProbeKind,
-		TCPProbeTruncated:       summary.TCPResponseTruncated,
-		TCPProbeError:           summary.TCPProbeError,
-		TCPProbeTLS:             summary.TCPProbeTLS,
+		TargetURL:                 summary.TargetURL,
+		RequestMethod:             summary.RequestMethod,
+		RequestHeaders:            summary.RequestHeaders,
+		RequestBody:               summary.RequestBody,
+		ResponseStatus:            summary.ResponseStatus,
+		ResponseHeaders:           summary.ResponseHeaders,
+		ResponseBodyTruncated:     summary.ResponseBodyTruncated,
+		HTTPProbeAttempted:        summary.HTTPProbeAttempted,
+		HTTPProbeFailed:           summary.HTTPProbeFailed,
+		HTTPAllowInvalidTLSCert:   summary.HTTPAllowInvalidTLSCert,
+		TCPProbeAvailable:         summary.TCPProbeAvailable,
+		TCPProbeKind:              summary.TCPProbeKind,
+		TCPApplicationRequestSent: summary.TCPApplicationRequestSent,
+		TCPProbeTruncated:         summary.TCPResponseTruncated,
+		TCPProbeError:             summary.TCPProbeError,
+		TCPProbeTLS:               summary.TCPProbeTLS,
 	}
 	if summary.ResponseBodyBase64 != "" {
 		body, err := base64.StdEncoding.DecodeString(summary.ResponseBodyBase64)

@@ -1658,9 +1658,11 @@ func TestTargetHoneypotLLMIncludesTCPProtocolAndTLSEvidence(t *testing.T) {
 		ID: 7, TaskID: 2, AssetID: 3, Port: &port, Scheme: "tcp", ApplicationProtocol: "redis",
 		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
 	}
+	applicationRequestSent := false
 	evidence := &targetHoneypotAssessmentEvidence{
 		TCPProbeAvailable: true, TCPProbeKind: "banner",
-		TCPProbeResponse: []byte{0x00, 0xff, 'R', 'E', 'D', 'I', 'S'}, TCPProbeTruncated: true,
+		TCPApplicationRequestSent: &applicationRequestSent,
+		TCPProbeResponse:          []byte{0x00, 0xff, 'R', 'E', 'D', 'I', 'S'}, TCPProbeTruncated: true,
 		TCPProbeTLS: &targetHoneypotTLSObservation{
 			Version: "TLS 1.3", Subject: "CN=fixture", DNSNames: []string{"fixture.internal"},
 			SHA256Fingerprint: strings.Repeat("a", 64),
@@ -1670,13 +1672,15 @@ func TestTargetHoneypotLLMIncludesTCPProtocolAndTLSEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !summary.TCPProbeAvailable || summary.TCPProbeKind != "banner" || summary.TCPResponse != "" ||
+	if !summary.TCPProbeAvailable || summary.TCPProbeKind != "banner" || summary.TCPApplicationRequestSent == nil || *summary.TCPApplicationRequestSent || summary.TCPResponse != "" ||
 		summary.TCPResponseBase64 != base64.StdEncoding.EncodeToString(evidence.TCPProbeResponse) ||
 		!summary.TCPResponseTruncated || summary.TCPProbeTLS == nil || summary.TCPProbeTLS.Version != "TLS 1.3" {
 		t.Fatalf("TCP/TLS evidence was not retained: %+v", summary)
 	}
 	_, payload, err := targetHoneypotLLMSummaryHash(summary)
-	if err != nil || !strings.Contains(string(payload), "tcp_response_base64") || !strings.Contains(string(payload), "sha256_fingerprint") {
+	if err != nil || !strings.Contains(string(payload), `"tcp_application_request_sent":false`) ||
+		!strings.Contains(string(payload), "tcp_response_base64") || !strings.Contains(string(payload), "sha256_fingerprint") ||
+		!strings.Contains(targetHoneypotLLMSystem, "tcp_application_request_sent") {
 		t.Fatalf("TCP/TLS evidence was not included in bounded LLM input: %s err=%v", payload, err)
 	}
 	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接协议响应包含明确诱捕行为。仅凭代理或版本差异不能解释。蜜罐解释更符合直接证据，因此确认。"}`

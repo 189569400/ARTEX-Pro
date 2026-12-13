@@ -126,6 +126,9 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
+			if value == "task_port_scope" {
+				value = "scope"
+			}
 			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "target_induced_external" || value == "honeypot_rule" {
 				event.Category = value
 			}
@@ -596,7 +599,7 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 			strpos('沙箱出口', %[1]s) > 0 OR
 			strpos('任务出口', %[1]s) > 0 OR
 			strpos(lower(CASE
-				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
+					WHEN strpos(detail, 'category=scope') > 0 OR strpos(detail, 'category=task_port_scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'

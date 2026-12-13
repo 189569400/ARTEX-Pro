@@ -114,6 +114,7 @@ type TargetHoneypotTCPDetection struct {
 	Scheme                  string
 	ApplicationProtocol     string
 	ProbeKind               string
+	ApplicationRequestSent  *bool
 	Response                []byte
 	Truncated               bool
 	ProbeError              string

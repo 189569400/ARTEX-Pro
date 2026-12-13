@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v4"
-	targetHoneypotFeatureSchemaVersion    = 4
+	targetHoneypotFeatureVersion          = "v5"
+	targetHoneypotFeatureSchemaVersion    = 5
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
 	targetHoneypotFeatureListLimit        = 64
@@ -76,16 +76,17 @@ type targetHoneypotHTTPFeatureSnapshot struct {
 }
 
 type targetHoneypotTCPFeatureSnapshot struct {
-	Available        bool   `json:"available"`
-	ProbeKind        string `json:"probe_kind,omitempty"`
-	ResponseBytes    int    `json:"response_bytes"`
-	ResponseSHA256   string `json:"response_sha256,omitempty"`
-	ResponseHashFull bool   `json:"response_hash_is_complete"`
-	Failed           bool   `json:"failed"`
-	TLSVersion       string `json:"tls_version,omitempty"`
-	TLSCipherSuite   string `json:"tls_cipher_suite,omitempty"`
-	TLSALPN          string `json:"tls_alpn,omitempty"`
-	TLSCertSHA256    string `json:"tls_certificate_sha256,omitempty"`
+	Available              bool   `json:"available"`
+	ProbeKind              string `json:"probe_kind,omitempty"`
+	ApplicationRequestSent *bool  `json:"application_request_sent,omitempty"`
+	ResponseBytes          int    `json:"response_bytes"`
+	ResponseSHA256         string `json:"response_sha256,omitempty"`
+	ResponseHashFull       bool   `json:"response_hash_is_complete"`
+	Failed                 bool   `json:"failed"`
+	TLSVersion             string `json:"tls_version,omitempty"`
+	TLSCipherSuite         string `json:"tls_cipher_suite,omitempty"`
+	TLSALPN                string `json:"tls_alpn,omitempty"`
+	TLSCertSHA256          string `json:"tls_certificate_sha256,omitempty"`
 }
 
 type targetHoneypotAssetFeatureSnapshot struct {
@@ -189,7 +190,9 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 		add(targetHoneypotFeatureStringListsOverlap(left.AuthChallengeSchemes, right.AuthChallengeSchemes), "http.auth_challenge_match", 1)
 	}
 	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
-		add(left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
+		requestContextMatches := left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
+			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent
+		add(requestContextMatches && left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
 		add(left.ProbeKind != "" && left.ProbeKind == right.ProbeKind, "tcp.probe_kind_match", 1)
 		add(left.TLSVersion != "" && left.TLSVersion == right.TLSVersion, "tls.version_match", 1)
 		add(left.TLSCipherSuite != "" && left.TLSCipherSuite == right.TLSCipherSuite, "tls.cipher_suite_match", 1)
@@ -802,7 +805,8 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 	}
 	features := &targetHoneypotTCPFeatureSnapshot{
 		Available: evidence.TCPProbeAvailable, ProbeKind: targetHoneypotFeatureSafeToken(evidence.TCPProbeKind, 64),
-		ResponseBytes: len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
+		ApplicationRequestSent: evidence.TCPApplicationRequestSent,
+		ResponseBytes:          len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
 		Failed: evidence.TCPProbeError != "",
 	}
 	if len(evidence.TCPProbeResponse) > 0 {

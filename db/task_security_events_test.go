@@ -54,6 +54,18 @@ func TestPopulateTaskEgressEventFieldsForTargetInducedCollection(t *testing.T) {
 	}
 }
 
+func TestPopulateTaskEgressEventFieldsForTaskPortScope(t *testing.T) {
+	event := &TaskSecurityEvent{
+		Source:    "sandbox_egress",
+		EventType: "sandbox_egress_denied",
+		Detail:    "category=task_port_scope/host=192.168.10.205/port=9212",
+	}
+	populateSandboxEgressEventFields(event)
+	if event.Category != "scope" || event.TargetHost != "192.168.10.205" || event.TargetPort != 9212 {
+		t.Fatalf("parsed task port scope denial = %+v", event)
+	}
+}
+
 func TestSanitizeEgressTargetPath(t *testing.T) {
 	tests := []struct {
 		name  string

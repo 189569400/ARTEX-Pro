@@ -82,11 +82,34 @@ func TestProbeApplicationProtocolSendsRedisPingAndCapturesReply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	response := probeApplicationProtocol(ctx, client, "fixture.invalid", "redis", time.Second)
-	if response.IsError || string(response.Data) != "+PONG\r\n" {
+	if response.IsError || string(response.Data) != "+PONG\r\n" || response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent {
 		t.Fatalf("Redis probe response=%+v", response)
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatalf("Redis fixture failed: %v", err)
+	}
+}
+
+func TestRunTCPProbeMarksUnsolicitedBannerAsBeforeApplicationRequest(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		_, err := server.Write([]byte("+PONG\r\n"))
+		serverDone <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	response := runTCPProbeConnection(ctx, client, ProbeRequest{
+		Host: "fixture.invalid", Port: 6379, ApplicationProtocol: "redis", Kind: "auto", TimeoutMS: 3000,
+	})
+	if response.IsError || string(response.Data) != "+PONG\r\n" || response.ApplicationRequestSent == nil || *response.ApplicationRequestSent {
+		t.Fatalf("unsolicited Redis-like response=%+v", response)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server banner write failed: %v", err)
 	}
 }
 

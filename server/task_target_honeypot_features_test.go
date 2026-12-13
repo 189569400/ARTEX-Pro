@@ -379,7 +379,25 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 		t.Fatalf("legacy v3 snapshot was not reused: kinds=%v score=%d", kinds, score)
 	}
 
+	baseSnapshot.SchemaVersion = 4
+	legacyV4Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, legacyV4Snapshot); score != scoreSamePort || !reflect.DeepEqual(kinds, kindsSamePort) {
+		t.Fatalf("legacy v4 snapshot was not reused: kinds=%v score=%d", kinds, score)
+	}
+
 	baseSnapshot.SchemaVersion = 5
+	legacyV5Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, legacyV5Snapshot); score != scoreSamePort || !reflect.DeepEqual(kinds, kindsSamePort) {
+		t.Fatalf("legacy v5 snapshot was not reused: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 6
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -481,6 +499,28 @@ func TestTargetHoneypotCookieShapeIsWeakAndNotAnAnchor(t *testing.T) {
 	if score != 1 || !containsTestString(kinds, "http.set_cookie_shape_match") ||
 		targetHoneypotReviewedFeatureHasAnchor(kinds) {
 		t.Fatalf("cookie shape must remain weak and non-anchor: kinds=%v score=%d", kinds, score)
+	}
+}
+
+func TestTargetHoneypotTCPResponseMatchRequiresSameRequestContext(t *testing.T) {
+	t.Parallel()
+	requestSent := true
+	unsolicited := false
+	var unknown *bool
+	makeVector := func(sent *bool) targetHoneypotFeatureVector {
+		return targetHoneypotFeatureVector{TCP: &targetHoneypotTCPFeatureSnapshot{
+			Available: true, ApplicationRequestSent: sent, ResponseBytes: 6,
+			ResponseSHA256: targetHoneypotFeatureStringHash("PONG\r\n"), ResponseHashFull: true,
+		}}
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited), makeVector(&requestSent)); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("response contexts with different request state matched: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited), makeVector(&unsolicited)); !containsTestString(kinds, "tcp.response_fingerprint_match") || score < 5 {
+		t.Fatalf("same unsolicited response context did not match: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown), makeVector(&unsolicited)); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("legacy unknown request context matched a known context: kinds=%v score=%d", kinds, score)
 	}
 }
 
