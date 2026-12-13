@@ -14,7 +14,10 @@ import (
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
-const maxRunnerRequestBytes = 1 << 20
+const (
+	maxRunnerRequestBytes  = 1 << 20
+	maxRunnerResponseBytes = 32 << 20
+)
 
 // TaskRunnerResolver maps a verified task ID to its disposable Runner. The
 // Supervisor owns this mapping; callers cannot nominate an arbitrary endpoint.
@@ -224,9 +227,25 @@ func (s *Server) forward(w http.ResponseWriter, original *http.Request, endpoint
 		return
 	}
 	defer resp.Body.Close()
+	if resp.ContentLength > maxRunnerResponseBytes {
+		http.Error(w, "task Runner response exceeds the Supervisor limit", http.StatusBadGateway)
+		return
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerResponseBytes+1))
+	if err != nil {
+		log.Printf("[sandbox] Runner response read failed for %s: %v", original.URL.Path, err)
+		http.Error(w, "task Runner response is unavailable", http.StatusBadGateway)
+		return
+	}
+	if len(responseBody) > maxRunnerResponseBytes {
+		http.Error(w, "task Runner response exceeds the Supervisor limit", http.StatusBadGateway)
+		return
+	}
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxRunnerRequestBytes))
+	if _, err := w.Write(responseBody); err != nil {
+		log.Printf("[sandbox] Runner response forwarding failed for %s: %v", original.URL.Path, err)
+	}
 }

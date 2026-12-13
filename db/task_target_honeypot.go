@@ -1229,7 +1229,8 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 	if err := validateTaskTargetHoneypotIntentAsset(d, input); err != nil {
 		return nil, false, err
 	}
-	if input.IntentID <= 0 || input.Source != "worker" || input.Signal != "service_observation" || input.Confidence != "low" {
+	if input.IntentID <= 0 || (input.Source != "worker" && input.Source != "detector") ||
+		input.Signal != "service_observation" || input.Confidence != "low" {
 		return nil, false, fmt.Errorf("%w: invalid service observation candidate", ErrTaskTargetHoneypotInvalid)
 	}
 	applicationProtocol := input.ApplicationProtocol

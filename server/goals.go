@@ -30,9 +30,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seed(t, seedText)
+	seedAssetID := s.seed(t, seedText)
 	if seedFirstIntent {
-		s.seedFirstIntent(t)
+		s.seedFirstIntent(t, seedAssetID)
 	}
 	s.engine.decInflight(t.ID)
 	if t.windowSnapshot().waitingToStart(time.Now()) {

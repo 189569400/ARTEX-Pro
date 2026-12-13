@@ -205,6 +205,49 @@ func TestSandboxGatewayIsCompatibleWithRunnerClient(t *testing.T) {
 	}
 }
 
+func TestSandboxGatewayForwardsLargeRunnerHTTPResponse(t *testing.T) {
+	evidenceBody := bytes.Repeat([]byte("evidence"), maxRunnerRequestBytes/len("evidence")+1)
+	want := runner.HTTPResponse{
+		Status: 200,
+		Body:   string(evidenceBody),
+		HoneypotEvidence: &runner.HoneypotEvidence{
+			Status: 200,
+			Body:   evidenceBody,
+		},
+	}
+	responseBody, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(responseBody)
+	}))
+	t.Cleanup(backend.Close)
+	resolver := &fakeResolver{endpoint: backend.URL}
+	signer, gateway := newSandboxServer(t, resolver)
+	gatewayHTTP := httptest.NewServer(gateway)
+	t.Cleanup(gatewayHTTP.Close)
+	client, err := runner.NewClient(gatewayHTTP.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := client.HTTP(context.Background(), 42, 9, runner.HTTPRequest{
+		Method: http.MethodGet,
+		URL:    "http://example.invalid/",
+	})
+	if err != nil {
+		t.Fatalf("Runner HTTP response was truncated by the Sandbox gateway: %v", err)
+	}
+	if got.HoneypotEvidence == nil {
+		t.Fatal("Runner HTTP response lost honeypot evidence")
+	}
+	if got.Body != want.Body || !bytes.Equal(got.HoneypotEvidence.Body, evidenceBody) {
+		t.Fatalf("Runner HTTP response was truncated: body_len=%d evidence_len=%d", len(got.Body), len(got.HoneypotEvidence.Body))
+	}
+}
+
 func TestSandboxServerRejectsInvalidOrMismatchedCapability(t *testing.T) {
 	resolver := &fakeResolver{endpoint: "http://127.0.0.1:1"}
 	_, gateway := newSandboxServer(t, resolver)

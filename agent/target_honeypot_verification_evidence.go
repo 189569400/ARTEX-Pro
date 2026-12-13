@@ -12,6 +12,7 @@ import (
 const (
 	maxTargetHoneypotVerificationEvidenceInput  = 32 << 20
 	maxTargetHoneypotVerificationEvidenceOutput = 24 << 10
+	maxTargetHoneypotVerificationRelatedFacts   = 8
 )
 
 type targetHoneypotVerificationAssessment struct {
@@ -48,7 +49,20 @@ type targetHoneypotVerificationAssessment struct {
 	RelatedEndpointBehavior              *targetHoneypotVerificationBehavior         `json:"related_endpoint_behavior"`
 	RelatedEndpointObservations          []targetHoneypotVerificationRelatedEndpoint `json:"related_endpoint_observations"`
 	RelatedEndpointObservationsTruncated bool                                        `json:"related_endpoint_observations_truncated"`
+	RelatedFacts                         []targetHoneypotVerificationFact            `json:"related_facts,omitempty"`
+	RelatedFactsTruncated                bool                                        `json:"related_facts_truncated,omitempty"`
 	HostServiceProfile                   *targetHoneypotVerificationHostProfile      `json:"host_service_profile"`
+}
+
+type targetHoneypotVerificationFact struct {
+	FactID          int64  `json:"fact_id"`
+	IntentID        int64  `json:"intent_id"`
+	IntentState     string `json:"intent_state,omitempty"`
+	Port            int    `json:"port"`
+	Scheme          string `json:"scheme"`
+	ContextRelation string `json:"context_relation"`
+	Confidence      string `json:"confidence,omitempty"`
+	Summary         string `json:"summary"`
 }
 
 type targetHoneypotVerificationTLS struct {
@@ -163,6 +177,9 @@ func compactTargetHoneypotVerificationEvidence(raw []byte, riskID int64) ([]byte
 		related.ServiceName = limitVerificationText(related.ServiceName, 256)
 		compactVerificationObservation(&related.Observation, true)
 	}
+	assessment.RelatedFacts, assessment.RelatedFactsTruncated = compactTargetHoneypotVerificationFacts(
+		assessment.RelatedFacts, assessment.Port, assessment.TransportProtocol,
+	)
 	if assessment.HostServiceProfile != nil {
 		profile := assessment.HostServiceProfile
 		profile.ProtocolCounts = compactVerificationCounts(profile.ProtocolCounts, 8)
@@ -182,6 +199,30 @@ func compactTargetHoneypotVerificationEvidence(raw []byte, riskID int64) ([]byte
 		return nil, fmt.Errorf("蜜罐核验证据超过提示词上限")
 	}
 	return encoded, nil
+}
+
+func compactTargetHoneypotVerificationFacts(facts []targetHoneypotVerificationFact, port int, scheme string) ([]targetHoneypotVerificationFact, bool) {
+	compacted := make([]targetHoneypotVerificationFact, 0, min(len(facts), maxTargetHoneypotVerificationRelatedFacts))
+	truncated := false
+	for _, fact := range facts {
+		if fact.FactID <= 0 || fact.IntentID <= 0 || fact.Port != port || fact.Scheme != scheme || fact.ContextRelation != "same_endpoint_port" {
+			continue
+		}
+		fact.Summary = limitVerificationText(fact.Summary, 512)
+		if strings.TrimSpace(fact.Summary) == "" {
+			continue
+		}
+		fact.IntentState = limitVerificationText(fact.IntentState, 32)
+		if fact.Confidence != "observed" && fact.Confidence != "inferred" {
+			fact.Confidence = ""
+		}
+		if len(compacted) == maxTargetHoneypotVerificationRelatedFacts {
+			truncated = true
+			continue
+		}
+		compacted = append(compacted, fact)
+	}
+	return compacted, truncated
 }
 
 func compactVerificationHeaders(headers map[string][]string) map[string][]string {

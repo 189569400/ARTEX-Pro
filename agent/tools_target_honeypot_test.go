@@ -248,6 +248,99 @@ func TestCompactTargetHoneypotVerificationEvidenceKeepsBoundedDirectEvidence(t *
 	}
 }
 
+func TestCompactTargetHoneypotVerificationEvidenceKeepsOnlyExactEndpointFacts(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"transport_protocol":   "http",
+		"application_protocol": "http",
+		"port":                 9209,
+		"related_facts": []map[string]any{
+			{
+				"fact_id": 5355, "intent_id": 3327, "intent_state": "done", "port": 9209,
+				"scheme": "http", "context_relation": "same_endpoint_port", "confidence": "observed",
+				"summary": "三次响应正文一致，但缓存响应头发生变化，摘要长度与正文不符",
+				"detail":  "sensitive-detail", "evidence": "raw-command-secret", "asset_url": "http://other-host.invalid/",
+			},
+			{
+				"fact_id": 5356, "intent_id": 3328, "intent_state": "done", "port": 9223,
+				"scheme": "http", "context_relation": "same_endpoint_port", "confidence": "observed",
+				"summary": "other-port-fact",
+			},
+			{
+				"fact_id": 5357, "intent_id": 3329, "intent_state": "done", "port": 9209,
+				"scheme": "https", "context_relation": "same_endpoint_port", "confidence": "observed",
+				"summary": "other-scheme-fact",
+			},
+			{
+				"fact_id": 5358, "intent_id": 3330, "intent_state": "done", "port": 9209,
+				"scheme": "http", "context_relation": "same_host_service", "confidence": "observed",
+				"summary": "other-relation-fact",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compact, err := compactTargetHoneypotVerificationEvidence(raw, 39)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Evidence targetHoneypotVerificationAssessment `json:"evidence"`
+	}
+	if err := json.Unmarshal(compact, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Evidence.RelatedFacts) != 1 {
+		t.Fatalf("related fact count=%d, want 1: %+v", len(result.Evidence.RelatedFacts), result.Evidence.RelatedFacts)
+	}
+	fact := result.Evidence.RelatedFacts[0]
+	if fact.FactID != 5355 || fact.IntentID != 3327 || fact.IntentState != "done" || fact.Port != 9209 ||
+		fact.Scheme != "http" || fact.ContextRelation != "same_endpoint_port" || fact.Confidence != "observed" ||
+		!strings.Contains(fact.Summary, "缓存响应头") {
+		t.Fatalf("exact endpoint fact provenance or summary lost: %+v", fact)
+	}
+	for _, forbidden := range []string{"other-port-fact", "other-scheme-fact", "other-relation-fact", "sensitive-detail", "raw-command-secret", "other-host.invalid", "asset_url"} {
+		if strings.Contains(string(compact), forbidden) {
+			t.Errorf("compacted evidence retained %q", forbidden)
+		}
+	}
+}
+
+func TestCompactTargetHoneypotVerificationEvidenceCapsExactEndpointFacts(t *testing.T) {
+	facts := make([]map[string]any, maxTargetHoneypotVerificationRelatedFacts+2)
+	for i := range facts {
+		facts[i] = map[string]any{
+			"fact_id": i + 1, "intent_id": i + 100, "port": 8080, "scheme": "http",
+			"context_relation": "same_endpoint_port", "confidence": "observed",
+			"summary": strings.Repeat("endpoint evidence ", 64),
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"transport_protocol": "http", "application_protocol": "http", "port": 8080,
+		"related_facts": facts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := compactTargetHoneypotVerificationEvidence(raw, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Evidence targetHoneypotVerificationAssessment `json:"evidence"`
+	}
+	if err := json.Unmarshal(compact, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Evidence.RelatedFacts) != maxTargetHoneypotVerificationRelatedFacts || !result.Evidence.RelatedFactsTruncated {
+		t.Fatalf("related facts count=%d truncated=%v", len(result.Evidence.RelatedFacts), result.Evidence.RelatedFactsTruncated)
+	}
+	if len(compact) > maxTargetHoneypotVerificationEvidenceOutput {
+		t.Fatalf("compact evidence size=%d, limit=%d", len(compact), maxTargetHoneypotVerificationEvidenceOutput)
+	}
+}
+
 func TestCompactTargetHoneypotVerificationEvidenceCapsObservationHistory(t *testing.T) {
 	largeText := strings.Repeat("evidence", 512)
 	headers := make(map[string][]string, 24)

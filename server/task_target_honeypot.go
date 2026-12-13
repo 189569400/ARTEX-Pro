@@ -652,6 +652,24 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
 		Source: source, Signal: signal.Signal, Confidence: confidence,
 	}
+	if signal.Signal == "service_observation" && confidence == "low" && (source == "worker" || source == "detector") {
+		risk, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(input)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, err
+		}
+		if risk == nil {
+			return agent.TargetHoneypotReportResult{}, errors.New("服务观察未生成蜜罐探测候选")
+		}
+		if created {
+			task.Notify()
+		}
+		featureSignal := targetHoneypotFeatureSignalForRisk(signal, risk)
+		if err := s.persistTargetHoneypotFeatureSnapshot(taskID, risk.ID, source, featureSignal, evidence); err != nil {
+			log.Printf("[target-honeypot-features] task %d risk %d 保存特征快照失败: %v", taskID, risk.ID, err)
+		}
+		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
+		return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
+	}
 	if preserveHighConfidence && source == "detector" && confidence == "high" {
 		result, err := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "high_confidence_"+signal.Signal)
 		if err != nil {

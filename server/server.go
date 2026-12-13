@@ -2133,16 +2133,16 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
-func (s *Server) seed(t *Task, text string) {
+func (s *Server) seed(t *Task, text string) int64 {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
 		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, text)
-		return
+		return 0
 	}
 	// P0-1 guard: never treat the configured LLM gateway as a target.
 	if gw := s.llmHost(); gw != "" && host == gw {
 		log.Printf("[seed] task %s: 目标 %q 是 LLM 网关，拒绝作为渗透目标", t.ID, host)
-		return
+		return 0
 	}
 
 	u := scheme + "://" + host
@@ -2174,6 +2174,7 @@ func (s *Server) seed(t *Task, text string) {
 	// 不在这里 Notify:首轮是否触发统一由 engine.Run 的 HasActiveIntent 决定(种子意图任务
 	// 跳过首轮)。seed 早于 Run 执行,若在此 Notify 会 buffered 到通道、被 plannerLoop 启动时
 	// 消费掉而绕过 Run 的门控 → 种子任务仍误触发首轮。
+	return rootID
 }
 
 // seedFirstIntent writes ONE open intent (summary = 描述+目标) into the task's
@@ -2181,17 +2182,22 @@ func (s *Server) seed(t *Task, text string) {
 // waiting a planner round. Mirrors a planner top-level intent: it links from the
 // origin fact (RelDerivedFrom) so it still traces back to a fact node. Best-effort —
 // a failure just falls back to the normal planner-driven flow.
-func (s *Server) seedFirstIntent(t *Task) {
+func (s *Server) seedFirstIntent(t *Task, seedAssetID int64) int64 {
 	summary := fmt.Sprintf("完成任务目标：%s（任务：%s）", t.Goal, t.Description)
-	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
+	var anchors []int64
+	if seedAssetID > 0 {
+		anchors = []int64{seedAssetID}
+	}
+	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, anchors, "seed")
 	if err != nil {
 		log.Printf("[seed] task %s: 下发种子意图失败: %v", t.ID, err)
-		return
+		return 0
 	}
 	if origin, _ := t.Store.OriginFactID(); origin > 0 {
 		_ = t.Store.Link(origin, db.RelDerivedFrom, id)
 	}
 	log.Printf("[seed] task %s: 已下发种子意图 #%d", t.ID, id)
+	return id
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {

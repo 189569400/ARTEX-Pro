@@ -75,8 +75,14 @@ func TestEnsureTargetHoneypotDirectVerificationWaitsForSavedAssessment(t *testin
 		t.Fatalf("verification after assessment=(%d, %v), err=%v", id, created, err)
 	}
 	intent, err := exploration.GetNode(id)
-	if err != nil || intent == nil || !strings.Contains(string(intent.Payload), fmt.Sprintf(`"target_honeypot_risk_id":%d`, risk.ID)) {
+	if err != nil || intent == nil {
 		t.Fatalf("verification intent is not bound to risk %d: intent=%+v err=%v", risk.ID, intent, err)
+	}
+	var payload struct {
+		RiskID int64 `json:"target_honeypot_risk_id"`
+	}
+	if err := json.Unmarshal(intent.Payload, &payload); err != nil || payload.RiskID != risk.ID {
+		t.Fatalf("verification intent risk id=%d, want %d (decode err=%v)", payload.RiskID, risk.ID, err)
 	}
 }
 

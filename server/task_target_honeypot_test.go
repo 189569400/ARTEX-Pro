@@ -331,6 +331,72 @@ func TestTargetHoneypotReporterKeepsClueSuspectedUntilParentReview(t *testing.T)
 	}
 }
 
+func TestTargetHoneypotRunnerObservationDoesNotDowngradeReportedSignal(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	defer m.Close()
+	previousAntiHoneypotEnabled := m.AntiHoneypotEnabled()
+	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := m.PG().SetBool(settingAntiHoneypotEnabled, previousAntiHoneypotEnabled); err != nil {
+			t.Errorf("恢复系统蜜罐策略失败: %v", err)
+		}
+	}()
+	antiHoneypotEnabled := true
+	task, err := m.CreateTaskWithOptions("蜜罐信号保留", "验证普通 Runner 观察不覆盖已有强线索", db.TaskCreateOptions{
+		AntiHoneypotEnabledOverride: &antiHoneypotEnabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true}); err != nil {
+			t.Errorf("删除测试任务失败: %v", err)
+		}
+	}()
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := m.Assets().UpsertIP(db.UpsertIPReq{
+		IP: "192.0.2.211", OpenPorts: []db.PortService{{Port: 9209, Service: "http"}}, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "观察已授权服务"}, 5, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m}
+	strongReport, err := s.targetHoneypotSignalReporter(task)(agent.TargetHoneypotSignal{
+		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9209, Scheme: "http",
+		Signal: "interaction_trap", Confidence: "medium",
+	})
+	if err != nil || strongReport.RiskID <= 0 {
+		t.Fatalf("记录行为线索=%+v err=%v", strongReport, err)
+	}
+	observation, err := s.recordTargetHoneypotSignal(task, taskID, "detector", true, agent.TargetHoneypotSignal{
+		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9209, Scheme: "http",
+		Signal: "service_observation", Confidence: "low",
+	}, &targetHoneypotAssessmentEvidence{TargetURL: "http://192.0.2.211:9209/"})
+	if err != nil || observation.RiskID != strongReport.RiskID {
+		t.Fatalf("登记 Runner 普通观察=%+v err=%v", observation, err)
+	}
+	risks, err := m.PG().ListTaskTargetHoneypots(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(risks) != 1 || risks[0].ID != strongReport.RiskID || risks[0].Signal != "interaction_trap" ||
+		risks[0].Confidence != "medium" || risks[0].Source != "worker" || risks[0].IntentID == nil || *risks[0].IntentID != intentID {
+		t.Fatalf("普通 Runner 观察覆盖了已有线索: %+v", risks)
+	}
+}
+
 func TestTargetHoneypotReviewRequiresFactFromCompletedChild(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

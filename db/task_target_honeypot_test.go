@@ -1119,7 +1119,7 @@ func TestTargetHoneypotIntentAcceptsSameTaskAssetOnAnchoredHost(t *testing.T) {
 
 	candidate := TaskTargetHoneypotInput{
 		TaskID: task.ID, AssetID: sameHostAssetID, IntentID: intentID, Port: 9200, Scheme: "http",
-		ApplicationProtocol: "http", Source: "worker", Signal: "service_observation", Confidence: "low",
+		Source: "worker", Signal: "service_observation", Confidence: "low",
 	}
 	if risk, created, err := d.RecordTaskTargetHoneypotCandidate(candidate); err != nil || !created || risk == nil {
 		t.Fatalf("same-host task asset candidate=(%+v, created=%v), err=%v", risk, created, err)
