@@ -174,6 +174,11 @@ func taskPortLists(text string, markers []string, intersect bool) (map[int]struc
 			start := markerStart + len(lowerMarker)
 			rawList, end := taskPortListAfter(text, start)
 			if rawList == "" || !strings.ContainsAny(rawList, "0123456789") {
+				if clauseList, clauseEnd, ok := taskPortListInScopeClause(text, start); ok {
+					rawList, end = clauseList, clauseEnd
+				}
+			}
+			if rawList == "" || !strings.ContainsAny(rawList, "0123456789") {
 				if taskPortMarkerHasListSyntax(text, start) {
 					found = true
 					return nil, true, fmt.Errorf("explicit task port scope is missing a valid port list")
@@ -277,6 +282,23 @@ func taskPortListAfter(text string, start int) (string, int) {
 		break
 	}
 	return strings.TrimSpace(text[listStart:i]), i
+}
+
+func taskPortListInScopeClause(text string, start int) (string, int, bool) {
+	for i := start; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == '。' || r == '.' || r == '\n' || r == '\r' {
+			return "", start, false
+		}
+		if r == ':' || r == '：' {
+			rawList, end := taskPortListAfter(text, i+size)
+			if strings.ContainsAny(rawList, "0123456789") {
+				return rawList, end, true
+			}
+		}
+		i += size
+	}
+	return "", start, false
 }
 
 func parseTaskPortList(raw string) (map[int]struct{}, error) {

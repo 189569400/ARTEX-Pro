@@ -60,6 +60,33 @@ func TestParseTaskPortPolicyTargetTCPPortScope(t *testing.T) {
 	}
 }
 
+func TestParseTaskPortPolicyFindsListAfterScopedPortDescription(t *testing.T) {
+	const ports = "80,135,139,445,1433,3389,4433,4434,6379,7001,7003,7879,8080,8081,8082,8291,8989,9000,9080,9081,9082,9083,9084,9085,9090,9091,9092,9093,9094,9095,9096,9098,9099,9190,9191,9192,9193,9194,9195,9196,9197,9198,9199,9200,9201,9202,9203,9204,9205,9206,9207,9208,9209,9210,9211,9213,9214,9215,9217,9218,9219,9220,9221,9222,9223,9224,9225,9226,9291,9292,9293,9294,9295,9296,9297,9298,9299,9301,9302,9303,9304,10000,18001,18002,18003,18004,18005,18006,18080,18791,62311"
+	description := "仅在用户授权的蜜罐靶场 192.168.10.205 上开展本任务。"
+	goal := "对以下 91 个 TCP 端口逐一进行服务识别和有限只读行为观察：" + ports + "。禁止访问其他主机。"
+
+	policy, err := parseTaskPortPolicy(description, goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !policy.Explicit() {
+		t.Fatal("explicit port scope was not recognized")
+	}
+	if len(policy.allowed) != 91 {
+		t.Fatalf("expected 91 authorized ports, got %d", len(policy.allowed))
+	}
+	for _, port := range []int{80, 9291, 10000, 18791, 62311} {
+		if !policy.Allows(port) {
+			t.Errorf("listed target port %d was denied", port)
+		}
+	}
+	for _, port := range []int{22, 2121, 2181, 3000, 3306, 5432, 5433, 5672, 5673, 5984, 6380, 6381, 7004, 8084, 8085, 8086, 8089, 8500, 8888, 8889, 9001, 11211, 15672, 15673, 27017, 27018} {
+		if policy.Allows(port) {
+			t.Errorf("unlisted target port %d was allowed", port)
+		}
+	}
+}
+
 func TestParseTaskPortPolicyIgnoresNegatedAllowMarkers(t *testing.T) {
 	for name, goal := range map[string]string{
 		"chinese": "授权端口：80,443。对每个授权端口逐项观察。禁止访问未授权端口和未授权 TCP 端口。",
