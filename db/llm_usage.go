@@ -88,6 +88,18 @@ FROM llm_usage WHERE COALESCE(task_id,'')=$1`, taskID).Scan(&total)
 	return total, err
 }
 
+// TaskLLMTokenUsage returns the per-task token breakdown from the same ledger as
+// TaskLLMTokenTotal. Cache tokens are subsets of input tokens and are not billable
+// additions to the total.
+func (d *DB) TaskLLMTokenUsage(taskID string) (TokenUsage, error) {
+	var usage TokenUsage
+	err := d.QueryRow(`SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+	COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage WHERE COALESCE(task_id,'')=$1`, taskID).Scan(
+		&usage.InputTokens, &usage.OutputTokens, &usage.CacheReadTokens, &usage.CacheWriteTokens)
+	return usage, err
+}
+
 // TokenByModel aggregates a task's LLM token usage grouped by model, most-used
 // first, from the always-on llm_usage ledger. taskID is the task registry id.
 // Accurate even with per-agent model bindings, pool rotation/failover, and

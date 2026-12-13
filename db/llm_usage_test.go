@@ -45,4 +45,11 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 	if total != 27 {
 		t.Fatalf("unexpected token total: got %d, want 27", total)
 	}
+	usage, err := d.TaskLLMTokenUsage(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.InputTokens != 19 || usage.OutputTokens != 8 || usage.CacheReadTokens != 14 || usage.CacheWriteTokens != 2 {
+		t.Fatalf("unexpected token breakdown: %+v", usage)
+	}
 }

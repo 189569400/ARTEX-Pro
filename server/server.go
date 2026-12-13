@@ -2202,6 +2202,14 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		if pg := s.m.PG(); pg != nil {
+			usage, usageErr := pg.TaskLLMTokenUsage(t.ID)
+			if usageErr != nil {
+				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
+			} else {
+				dto.Tokens = tokenTotalDTO(usage)
+			}
+		}
 		if dto.Status == "paused" || db.IsTaskStopState(dto.Status) {
 			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
 			if metricErr != nil {
