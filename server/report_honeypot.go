@@ -347,6 +347,9 @@ func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTarget
 		return "蜜罐规避或隔离已生效"
 	}
 	if assessment != nil && assessment.State == "failed" {
+		if assessment.FailureClass == db.TaskTargetHoneypotLLMFailureInterrupted {
+			return "ARTEX 进程中断时评估尚未完成；结果不代表正常服务，可重试"
+		}
 		if risk.Signal == "service_observation" && risk.ProbeStatus == "failed" {
 			return "服务采集与蜜罐评估均失败；不能据此判断正常服务或蜜罐"
 		}

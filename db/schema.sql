@@ -1688,7 +1688,7 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     state                    TEXT NOT NULL DEFAULT 'shadow' CHECK (state IN ('shadow','displayed','accepted','rejected','expired','failed')),
     attempt                  INTEGER NOT NULL DEFAULT 1,
     latency_ms               INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms BETWEEN 0 AND 300000),
-    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed')),
+    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed','interrupted')),
     failure_reason_code      TEXT NOT NULL DEFAULT '' CHECK (failure_reason_code IN ('','empty_or_oversized','invalid_json','ambiguous_json','invalid_fields','invalid_enums','invalid_signal_references','inconsistent_decision','insufficient_direct_evidence','unclassified_output')),
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -1726,7 +1726,7 @@ ALTER TABLE task_target_honeypot_llm_assessments
     DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_failure_class_check;
 ALTER TABLE task_target_honeypot_llm_assessments
     ADD CONSTRAINT task_target_honeypot_llm_assessments_failure_class_check
-    CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed'));
+    CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed','interrupted'));
 ALTER TABLE task_target_honeypot_llm_assessments
     ADD COLUMN IF NOT EXISTS failure_reason_code TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypot_llm_assessments

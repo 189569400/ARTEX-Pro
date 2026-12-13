@@ -16,6 +16,7 @@ const (
 	TaskTargetHoneypotLLMAssessmentRejected    = "rejected"
 	TaskTargetHoneypotLLMAssessmentExpired     = "expired"
 	TaskTargetHoneypotLLMAssessmentFailed      = "failed"
+	TaskTargetHoneypotLLMFailureInterrupted    = "interrupted"
 	MaxTaskTargetHoneypotLLMAssessmentAttempts = 3
 	MaxTaskTargetHoneypotLLMLatencyMS          = 300000
 )
@@ -550,6 +551,18 @@ func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, 
 	return d.FailTaskTargetHoneypotLLMAssessmentWithReason(id, failureClass, "", latencyMS)
 }
 
+// FailInterruptedTaskTargetHoneypotLLMAssessments converts process-bound calls
+// left in shadow state by a previous server process into retryable failures.
+func (d *DB) FailInterruptedTaskTargetHoneypotLLMAssessments() (int64, error) {
+	result, err := d.Exec(`UPDATE task_target_honeypot_llm_assessments
+		SET state='failed', failure_class=$1, failure_reason_code='', latency_ms=0, updated_at=NOW()
+		WHERE state='shadow'`, TaskTargetHoneypotLLMFailureInterrupted)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 func (d *DB) FailTaskTargetHoneypotLLMAssessmentWithReason(id int64, failureClass, failureReasonCode string, latencyMS int) error {
 	failureClass = strings.TrimSpace(failureClass)
 	failureReasonCode = strings.TrimSpace(failureReasonCode)
@@ -557,7 +570,7 @@ func (d *DB) FailTaskTargetHoneypotLLMAssessmentWithReason(id int64, failureClas
 		return fmt.Errorf("%w: invalid LLM assessment failure", ErrTaskTargetHoneypotInvalid)
 	}
 	switch failureClass {
-	case "provider_unavailable", "timeout", "provider_error", "invalid_output", "verdict_action_failed":
+	case "provider_unavailable", "timeout", "provider_error", "invalid_output", "verdict_action_failed", TaskTargetHoneypotLLMFailureInterrupted:
 	default:
 		return fmt.Errorf("%w: invalid LLM assessment failure class", ErrTaskTargetHoneypotInvalid)
 	}

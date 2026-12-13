@@ -444,6 +444,72 @@ func TestRetryFailedTaskTargetHoneypotLLMAssessmentPreservesAttemptsAndCapsRetri
 	}
 }
 
+func TestFailInterruptedTaskTargetHoneypotLLMAssessmentsMakesPendingRowsRetryable(t *testing.T) {
+	d, err := Open(isolatedTestDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := d.Assets()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("中断评估恢复", "恢复进程退出时尚未完成的模型评估", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-interrupted-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8443, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat("a", 64),
+		RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v1",
+		AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+	})
+	if err != nil || !created || assessment == nil || assessment.State != TaskTargetHoneypotLLMAssessmentShadow {
+		t.Fatalf("create pending assessment=(%+v, %v), err=%v", assessment, created, err)
+	}
+
+	updated, err := d.FailInterruptedTaskTargetHoneypotLLMAssessments()
+	if err != nil || updated != 1 {
+		t.Fatalf("recovered rows=%d err=%v; want 1", updated, err)
+	}
+	latest, err := d.LatestTaskTargetHoneypotLLMAssessments(task.ID, []int64{risk.ID})
+	if err != nil || latest[risk.ID] == nil || latest[risk.ID].State != TaskTargetHoneypotLLMAssessmentFailed ||
+		latest[risk.ID].FailureClass != TaskTargetHoneypotLLMFailureInterrupted || latest[risk.ID].Attempt != 1 {
+		t.Fatalf("recovered assessment=%+v err=%v", latest[risk.ID], err)
+	}
+	if updated, err := d.FailInterruptedTaskTargetHoneypotLLMAssessments(); err != nil || updated != 0 {
+		t.Fatalf("second recovery rows=%d err=%v; want 0", updated, err)
+	}
+	if _, retryable, err := d.RetryFailedTaskTargetHoneypotLLMAssessment(latest[risk.ID].ID, TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat("a", 64),
+		RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v1",
+		AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+	}); err != nil || !retryable {
+		t.Fatalf("recovered assessment retryable=%v err=%v", retryable, err)
+	}
+}
+
 func TestSuspectedTargetHoneypotsReachBoundedVerification(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {

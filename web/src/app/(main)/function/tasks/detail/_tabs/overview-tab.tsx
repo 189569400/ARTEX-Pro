@@ -488,6 +488,8 @@ function targetHoneypotAssessmentLabel(risk: TaskTargetHoneypot): string | null 
 
 function targetHoneypotAssessmentFailureLabel(risk: TaskTargetHoneypot): string {
   switch (risk.llm_assessment?.failure_class) {
+    case "interrupted":
+      return "进程中断，可重试";
     case "provider_unavailable":
       return "模型供应商不可用";
     case "timeout":

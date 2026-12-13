@@ -111,6 +111,10 @@ func TestTargetHoneypotReasonSeparatesFailedLLMAssessment(t *testing.T) {
 	if got, want := targetHoneypotReason(risk, assessment), "服务响应已采集，但蜜罐评估失败；不能据此判断正常服务或蜜罐"; got != want {
 		t.Fatalf("reason=%q, want %q", got, want)
 	}
+	assessment.FailureClass = db.TaskTargetHoneypotLLMFailureInterrupted
+	if got, want := targetHoneypotReason(risk, assessment), "ARTEX 进程中断时评估尚未完成；结果不代表正常服务，可重试"; got != want {
+		t.Fatalf("interrupted reason=%q, want %q", got, want)
+	}
 }
 
 func TestTargetHoneypotReasonMatchesHighConfidenceObservation(t *testing.T) {

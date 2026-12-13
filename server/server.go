@@ -316,6 +316,13 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 		s.Close()
 		return s
 	}
+	if m.pg != nil {
+		if recovered, recoverErr := m.pg.FailInterruptedTaskTargetHoneypotLLMAssessments(); recoverErr != nil {
+			log.Printf("[target-honeypot-llm] 恢复中断评估失败: %v", recoverErr)
+		} else if recovered > 0 {
+			log.Printf("[target-honeypot-llm] 将 %d 条未完成评估标记为进程中断，可在任务中重试", recovered)
+		}
+	}
 	s.llmHealth = newLLMHealthRegistry(m.pg, s.goBackground)
 	seedInstalledSkillVisibility(m.pg, skillDir)
 	s.initSideQuestions()
