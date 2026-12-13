@@ -154,7 +154,7 @@ services:
       - -sandbox-public-key
       - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub
       - -sandbox-image
-      - ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+      - ${ARTEX_SANDBOX_RUNNER_IMAGE:-${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}}
       - -sandbox-task-network-pool
       - ${ARTEX_SANDBOX_TASK_NETWORK_POOL:?请设置 ARTEX_SANDBOX_TASK_NETWORK_POOL}
       - -sandbox-egress-container

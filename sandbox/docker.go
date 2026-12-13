@@ -41,6 +41,8 @@ const (
 )
 
 var dockerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var dockerImageDigest = regexp.MustCompile(`^\S+@sha256:[a-f0-9]{64}$`)
+var dockerImageID = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 // Config is deployment-owned, not task-controlled. Image must be pinned by
 // digest so a task can never cause the Supervisor to execute a mutable image.
@@ -172,8 +174,9 @@ func (c Config) validate() error {
 	if !dockerName.MatchString(c.Instance) {
 		return fmt.Errorf("sandbox Supervisor instance name is invalid")
 	}
-	if !strings.Contains(strings.TrimSpace(c.Image), "@sha256:") {
-		return fmt.Errorf("sandbox image must be pinned by digest")
+	image := strings.TrimSpace(c.Image)
+	if !dockerImageDigest.MatchString(image) && !dockerImageID.MatchString(image) {
+		return fmt.Errorf("sandbox image must be pinned by digest or immutable image ID")
 	}
 	if strings.TrimSpace(c.TaskNetworkPool) == "" && !dockerName.MatchString(c.Network) {
 		return fmt.Errorf("sandbox network name is invalid")

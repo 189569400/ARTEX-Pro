@@ -25,7 +25,7 @@ chmod 600 .env
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 ```
 
-此本地开发组合不启动 Sandbox。需要测试反蜜罐沙箱时，按下方 Sandbox 配置说明运行 `scripts/deploy.sh`；不要用本地开发组合替代完整隔离部署，否则 Supervisor 与 egress 会被 Compose 视为孤儿服务。
+此本地开发组合不启动 Sandbox。需要测试反蜜罐沙箱时，按下方 Sandbox 配置说明运行 `scripts/deploy.sh up --local`。该模式从当前工作树构建 ARTEX、egress、Supervisor 和任务 Runner 共用镜像，并检查证书与沙箱就绪状态；启动前要求没有活动 Runner。
 
 `ARTEX_DATA_DIR` 是实例的文件数据根目录，默认是项目下的 `data/`，保存流量、任务与聊天文件、认证和加密材料。不同 ARTEX 实例必须配置不同目录；PostgreSQL 则由 Compose 项目名隔离在 `pgdata` 命名卷中。如果从同一 checkout 启动多个实例，还要给每个实例设置唯一的 `COMPOSE_PROJECT_NAME`，否则它们会共用 PostgreSQL 卷。启用 Sandbox 的多实例还需为每个实例配置独立容器名、宿主机状态目录和不重叠网络。迁移或完整备份时要同时保存该目录和对应的 PostgreSQL 卷。只重建 PostgreSQL 卷不会清除流量、工作区或任务文件。使用 Sandbox 时，`.env.sandbox` 的 `ARTEX_SANDBOX_DATA_HOST_DIR` 必须指向同一个绝对目录。
 
@@ -56,7 +56,7 @@ scripts/deploy.sh
 
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
-部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。`scripts/deploy.sh doctor` 可查看当前运行状态；本地开发镜像覆盖配置需要在启动和诊断命令中都加 `--local`。
+部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。`scripts/deploy.sh doctor` 可查看当前运行状态；本地镜像模式在启动和诊断命令中都加 `--local`，并让 ARTEX、egress、Supervisor 与任务 Runner 使用同一工作树构建结果。生产模式继续使用固定 digest。
 
 沙箱部署使用控制网络的固定地址解析内部服务名，原有 mTLS 继续校验服务身份。Docker 恢复后，常驻容器按重启策略启动，Supervisor 清理遗留 Runner 并重新检查依赖。创建隔离任务时，控制面会为临时连接故障或 Supervisor 尚未就绪等待最多 30 秒。只有就绪检查通过才会创建任务。Docker 停机期间沙箱无法执行，已经中断的 Runner 命令需要按任务状态处理。
 

@@ -41,6 +41,10 @@ if [[ $use_local == 1 && -z ${ARTEX_VERSION:-} ]]; then
   ARTEX_VERSION=$(git -C "$root_dir" describe --tags --always --dirty)
   export ARTEX_VERSION
 fi
+if [[ $use_local == 1 ]]; then
+  ARTEX_SANDBOX_IMAGE="artex-pro-dev:${ARTEX_VERSION:-local}"
+  export ARTEX_SANDBOX_IMAGE
+fi
 
 for required in docker; do
   command -v "$required" >/dev/null 2>&1 || {
@@ -83,7 +87,6 @@ compose=(
   -f "$root_dir/docker-compose.yml"
   -f "$root_dir/docker-compose.sandbox.yml"
 )
-pinned_compose=("${compose[@]}")
 if [[ $use_local == 1 ]]; then
   compose+=(-f "$root_dir/docker-compose.local.yml")
 fi
@@ -166,11 +169,14 @@ verify_sandbox_tls_privileged() {
 "${compose[@]}" config --quiet
 
 image_compose=("${compose[@]}")
-if [[ $use_local == 1 ]]; then
-  image_compose=("${pinned_compose[@]}")
-fi
 images=$("${image_compose[@]}" config --images)
-if ! grep -Eq '@sha256:[[:xdigit:]]{64}$' <<<"$images"; then
+if [[ $use_local == 1 ]]; then
+  local_image_count=$(grep -Fxc -- "$ARTEX_SANDBOX_IMAGE" <<<"$images" || true)
+  if [[ $local_image_count -lt 3 ]]; then
+    echo "本地 Sandbox 部署未将 ARTEX、egress 与 Supervisor 指向同一工作树镜像。" >&2
+    exit 1
+  fi
+elif ! grep -Eq '@sha256:[[:xdigit:]]{64}$' <<<"$images"; then
   echo "ARTEX_SANDBOX_IMAGE 必须是带 sha256 Digest 的发布镜像，不能使用占位符或标签。" >&2
   exit 1
 fi
@@ -294,6 +300,15 @@ case "$action" in
         ARTEX_BUILD_VERSION="$ARTEX_VERSION" \
         "$root_dir/build.sh" --target "linux/$build_arch" --no-compress
       "${compose[@]}" build artex
+      if ! ARTEX_SANDBOX_RUNNER_IMAGE=$(docker image inspect --format '{{.Id}}' "$ARTEX_SANDBOX_IMAGE"); then
+        echo '无法取得本地 Runner 镜像不可变 ID。' >&2
+        exit 1
+      fi
+      if [[ ! $ARTEX_SANDBOX_RUNNER_IMAGE =~ ^sha256:[[:xdigit:]]{64}$ ]]; then
+        echo '本地 Runner 镜像 ID 格式无效。' >&2
+        exit 1
+      fi
+      export ARTEX_SANDBOX_RUNNER_IMAGE
     fi
     if (( sandbox_tls_changed )); then
       require_no_active_runners || exit 1

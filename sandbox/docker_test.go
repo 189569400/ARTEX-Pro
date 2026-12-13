@@ -173,6 +173,14 @@ func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorAcceptsImmutableLocalImageID(t *testing.T) {
+	cfg := testConfig()
+	cfg.Image = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := newTestDockerSupervisor(t, cfg, &fakeCommandRunner{}); err != nil {
+		t.Fatalf("immutable local image ID was rejected: %v", err)
+	}
+}
+
 func TestDockerSupervisorSnapshotsSkillsReadOnlyPerTask(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "skills-source")
@@ -858,6 +866,7 @@ func TestDockerSupervisorRejectsUnsafeConfigAndTaskID(t *testing.T) {
 		mutate func(*Config)
 	}{
 		{name: "mutable image", mutate: func(c *Config) { c.Image = "registry.example/artex:0.3.20" }},
+		{name: "malformed image ID", mutate: func(c *Config) { c.Image = "sha256:latest" }},
 		{name: "missing instance", mutate: func(c *Config) { c.Instance = "" }},
 		{name: "missing egress proxy", mutate: func(c *Config) { c.EgressProxyURL = "" }},
 		{name: "missing traffic proxy CA", mutate: func(c *Config) { c.EgressProxyCAPath = "" }},
