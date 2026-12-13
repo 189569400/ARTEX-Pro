@@ -1987,6 +1987,26 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotLLMOutputToolRequiresCompleteAssessment(t *testing.T) {
+	schema := targetHoneypotLLMOutputTool().InputSchema
+	required, ok := schema["required"].([]any)
+	if !ok {
+		t.Fatalf("required fields have type %T", schema["required"])
+	}
+	want := []string{
+		"assessment", "confidence", "supporting_signal_ids", "counter_signal_ids",
+		"recommended_verification", "reason_code", "adversarial_analysis",
+	}
+	if len(required) != len(want) {
+		t.Fatalf("required fields=%v want %v", required, want)
+	}
+	for i, field := range want {
+		if required[i] != field {
+			t.Fatalf("required fields=%v want %v", required, want)
+		}
+	}
+}
+
 func TestRequestTargetHoneypotLLMOutputPreservesFailureReasonAfterRetry(t *testing.T) {
 	summary := targetHoneypotLLMSummary{
 		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
