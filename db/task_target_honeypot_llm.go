@@ -87,6 +87,7 @@ type TaskTargetHoneypotRelatedAssessmentHistoryItem struct {
 
 const maxTaskTargetHoneypotLLMAssessmentHistoryLimit = 32
 const maxTaskTargetHoneypotRelatedAssessmentAssetIDs = 265
+const maxTaskTargetHoneypotReviewedCasesPerTask = 8
 
 type TaskTargetHoneypotReviewedCase struct {
 	RiskID           int64
@@ -703,9 +704,9 @@ func (d *DB) LatestTaskTargetHoneypotOperatorReviews(taskID int64, riskIDs []int
 	return reviews, rows.Err()
 }
 
-// ReviewedTaskTargetHoneypotCases returns bounded, human-reviewed examples from
-// this local control-plane database. Raw inputs stay inside the assessment
-// pipeline and callers must reduce them before building a new model prompt.
+// ReviewedTaskTargetHoneypotCases returns bounded, task-diverse human-reviewed
+// examples from this local control-plane database. Raw inputs stay inside the
+// assessment pipeline and callers must reduce them before building a new prompt.
 func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]TaskTargetHoneypotReviewedCase, error) {
 	if excludeTaskID <= 0 || limit <= 0 || limit > 32 {
 		return nil, fmt.Errorf("%w: invalid reviewed honeypot case query", ErrTaskTargetHoneypotInvalid)
@@ -771,10 +772,18 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 		), reviewed_ranked AS (
 			SELECT reviewed.*,
 				ROW_NUMBER() OVER (
-					PARTITION BY reviewed.state
+					PARTITION BY reviewed.state, reviewed.task_id
 					ORDER BY reviewed.created_at DESC, reviewed.id DESC
-				) AS label_rank
+				) AS task_label_rank
 			FROM reviewed
+		), reviewed_diverse AS (
+			SELECT reviewed_ranked.*,
+				ROW_NUMBER() OVER (
+					PARTITION BY reviewed_ranked.state
+					ORDER BY reviewed_ranked.task_label_rank, reviewed_ranked.created_at DESC, reviewed_ranked.id DESC
+				) AS label_rank
+			FROM reviewed_ranked
+			WHERE task_label_rank <= $3
 		)
 		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
 			COALESCE((
@@ -790,9 +799,9 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 					LIMIT 8
 				) snapshot
 			), '[]'::jsonb) AS feature_snapshots
-		FROM reviewed_ranked reviewed
+		FROM reviewed_diverse reviewed
 		ORDER BY reviewed.label_rank, reviewed.created_at DESC, reviewed.id DESC
-		LIMIT $2`, excludeTaskID, limit)
+		LIMIT $2`, excludeTaskID, limit, maxTaskTargetHoneypotReviewedCasesPerTask)
 	if err != nil {
 		return nil, err
 	}

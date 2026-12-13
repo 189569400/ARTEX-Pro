@@ -314,6 +314,106 @@ func TestReviewedTaskTargetHoneypotCasesInterleavesReviewedLabels(t *testing.T) 
 	}
 }
 
+func TestReviewedTaskTargetHoneypotCasesCapsSamplesPerTask(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	targetTask, err := d.CreateTaskWithOptions("跨任务取样目标", "确保单个任务不会占满学习样本", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(targetTask.ID); err != nil {
+			t.Errorf("delete target task: %v", err)
+		}
+	})
+
+	const taskCount = 3
+	const endpointsPerTask = 10
+	taskForRisk := make(map[int64]int64, taskCount*endpointsPerTask)
+	assetIDs := make([]int64, 0, taskCount)
+	for taskIndex := 0; taskIndex < taskCount; taskIndex++ {
+		trainingTask, err := d.CreateTaskWithOptions(
+			fmt.Sprintf("学习样本来源 %d", taskIndex), "每个来源都包含多个已确认端点", TaskCreateOptions{},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trainingTaskID := trainingTask.ID
+		t.Cleanup(func() {
+			if err := d.DeleteTask(trainingTaskID); err != nil {
+				t.Errorf("delete training task %d: %v", trainingTaskID, err)
+			}
+		})
+
+		assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{
+			Domain: fmt.Sprintf("reviewed-diversity-%d-%d.example.test", time.Now().UnixNano(), taskIndex),
+			TaskID: trainingTask.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assetIDs = append(assetIDs, assetID)
+		intentID, err := d.Exploration(trainingTask.ExplorationID).AddIntent(
+			map[string]any{"description": "复核多个服务端点"}, 1, []int64{assetID}, "test",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for endpointIndex := 0; endpointIndex < endpointsPerTask; endpointIndex++ {
+			risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+				TaskID: trainingTask.ID, AssetID: assetID, IntentID: intentID,
+				Port: 8400 + endpointIndex, Scheme: "http", Source: "worker",
+				Signal: "inconsistent_service", Confidence: "medium",
+			})
+			if err != nil {
+				t.Fatalf("create task %d endpoint %d: %v", taskIndex, endpointIndex, err)
+			}
+			if _, err := d.RecordTaskTargetHoneypotOperatorReview(
+				trainingTask.ID, risk.ID, TaskTargetHoneypotOperatorReviewConfirmed,
+			); err != nil {
+				t.Fatalf("review task %d endpoint %d: %v", taskIndex, endpointIndex, err)
+			}
+			taskForRisk[risk.ID] = trainingTask.ID
+		}
+	}
+	t.Cleanup(func() {
+		for _, assetID := range assetIDs {
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+				t.Errorf("delete training asset %d: %v", assetID, err)
+			}
+		}
+	})
+
+	items, err := d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != taskCount*maxTaskTargetHoneypotReviewedCasesPerTask {
+		t.Fatalf("returned %d cases, want %d task-diverse cases", len(items), taskCount*maxTaskTargetHoneypotReviewedCasesPerTask)
+	}
+	counts := make(map[int64]int, taskCount)
+	for _, item := range items {
+		trainingTaskID, ok := taskForRisk[item.RiskID]
+		if !ok {
+			t.Fatalf("returned unrelated risk %d", item.RiskID)
+		}
+		counts[trainingTaskID]++
+	}
+	if len(counts) != taskCount {
+		t.Fatalf("returned cases from %d tasks, want %d: %+v", len(counts), taskCount, counts)
+	}
+	for taskID, count := range counts {
+		if count != maxTaskTargetHoneypotReviewedCasesPerTask {
+			t.Fatalf("task %d contributed %d cases, want cap %d: %+v", taskID, count, maxTaskTargetHoneypotReviewedCasesPerTask, counts)
+		}
+	}
+}
+
 func TestTaskTargetHoneypotOperatorReviewIsEndpointScopedAndTrainsWithoutAssessmentInput(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {
