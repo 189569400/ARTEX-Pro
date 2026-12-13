@@ -919,6 +919,14 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 		Response: response.Data, Truncated: response.Truncated,
 		ProbeError: response.Error, TLS: response.TLS,
 	}
+	probeFailed := response.IsError || response.Error != "" || response.IntegrityEvent != nil
+	connectedWithoutTLSResponse := response.Kind == "tls" && response.IsError &&
+		response.Error == "TLS 握手未完成" && response.IntegrityEvent == nil
+	if connectedWithoutTLSResponse {
+		// The Runner completed the target TCP connection; a failed TLS handshake
+		// is a useful no-response observation, not a Runner collection failure.
+		probeFailed = false
+	}
 	result := map[string]any{
 		"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
 		"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
@@ -969,6 +977,10 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 				} else if httpErr != nil || httpResponse.IsError {
 					detection.HTTPProbeFailed = true
 					result["http_probe_error"] = "HTTP 只读试探未取得响应"
+					if httpErr != nil || httpResponse.IntegrityEvent != nil ||
+						!connectedWithoutTLSResponse || httpResponse.Error != "HTTP 请求失败" {
+						probeFailed = true
+					}
 				}
 			}
 		}
@@ -982,7 +994,7 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 	if len(response.Data) > 0 || response.TLS != nil || detection.HTTPStatus > 0 ||
 		len(detection.HTTPBody) > 0 || len(detection.HTTPHeaders) > 0 {
 		observationStatus = "observed"
-	} else if response.Error != "" || detection.HTTPProbeFailed {
+	} else if probeFailed {
 		observationStatus = "failed"
 	}
 	result["observation_status"] = observationStatus

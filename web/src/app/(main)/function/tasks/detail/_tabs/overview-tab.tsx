@@ -43,7 +43,7 @@ import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import { TARGET_HONEYPOT_SIGNAL_LABELS } from "@/lib/target-honeypot-labels";
 import type {
@@ -1424,7 +1424,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setTargetHoneypotTokenUsage(response.tokenUsage);
       } catch (reason) {
         if (!controller.signal.aborted) {
-          toast.error(`蜜罐记录加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
+          const message = reason instanceof Error ? reason.message : String(reason);
+          const request = reason instanceof ApiRequestError
+            ? `（${reason.method} ${reason.path}，HTTP ${reason.status}）`
+            : "";
+          toast.error(`蜜罐记录加载失败：${message}${request}`);
         }
       } finally {
         if (!controller.signal.aborted) setTargetHoneypotsLoading(false);

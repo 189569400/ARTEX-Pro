@@ -145,6 +145,41 @@ func TestWorkerReportsFailedHTTPSFallbackWithoutTreatingItAsEvidence(t *testing.
 	}
 }
 
+func TestWorkerClassifiesTargetConnectionCloseAsNoResponse(t *testing.T) {
+	httpProbe := &targetHoneypotHTTPProbeFake{response: runnerpkg.HTTPResponse{IsError: true, Error: "HTTP 请求失败"}}
+	worker := &Worker{}
+	result, err := worker.probeTargetHoneypotService(context.Background(), 71, 9, WorkerCommandRun{},
+		db.TaskTargetHoneypotProbeTarget{RiskID: 42, AssetID: 13, Host: "192.0.2.10", Port: 8088, Scheme: "tcp"},
+		httpProbe, true, targetHoneypotTCPProbeFake{response: runnerpkg.ProbeResponse{
+			Kind: "tls", IsError: true, Error: "TLS 握手未完成",
+		}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["observation_status"] != "no_response" {
+		t.Fatalf("target connection-close status=%v, want no_response", result["observation_status"])
+	}
+}
+
+func TestWorkerKeepsRunnerIntegrityFailureAsFailedObservation(t *testing.T) {
+	httpProbe := &targetHoneypotHTTPProbeFake{response: runnerpkg.HTTPResponse{
+		IsError: true, Error: "HTTP 请求失败",
+		IntegrityEvent: &runnerpkg.IntegrityEvent{Type: "runner_workspace_symlink"},
+	}}
+	worker := &Worker{}
+	result, err := worker.probeTargetHoneypotService(context.Background(), 71, 9, WorkerCommandRun{},
+		db.TaskTargetHoneypotProbeTarget{RiskID: 42, AssetID: 13, Host: "192.0.2.10", Port: 8088, Scheme: "tcp"},
+		httpProbe, true, targetHoneypotTCPProbeFake{response: runnerpkg.ProbeResponse{
+			Kind: "tls", IsError: true, Error: "TLS 握手未完成",
+		}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["observation_status"] != "failed" {
+		t.Fatalf("Runner integrity status=%v, want failed", result["observation_status"])
+	}
+}
+
 func TestWorkerCombinesHTTPSExchangeWithTLSObservation(t *testing.T) {
 	httpProbe := &targetHoneypotHTTPProbeFake{response: runnerpkg.HTTPResponse{
 		Status: 200, Body: "<title>service</title>",

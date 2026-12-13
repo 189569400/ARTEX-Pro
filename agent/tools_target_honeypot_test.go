@@ -512,6 +512,26 @@ func TestRunTargetHoneypotServiceProbesTreatsFailedObservationAsFailure(t *testi
 	}
 }
 
+func TestRunTargetHoneypotServiceProbesTreatsNoResponseAsCompletedObservation(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	probeCalls := 0
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, _ db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probeCalls++
+		return map[string]any{"observation_status": "no_response"}, nil
+	})
+	targets := []db.TaskTargetHoneypotProbeTarget{{RiskID: 8, AssetID: 9, Host: "192.0.2.4", Port: 8081, Scheme: "http"}}
+
+	results, completed, failed := tools.runTargetHoneypotServiceProbes(context.Background(), targets)
+	if completed != 1 || failed != 0 || len(results) != 1 || results[0]["observation_status"] != "no_response" {
+		t.Fatalf("no-response observation=(%v, %d completed, %d failed), want one completed observation", results, completed, failed)
+	}
+
+	results, completed, failed = tools.runTargetHoneypotServiceProbes(context.Background(), targets)
+	if completed != 0 || failed != 0 || len(results) != 0 || probeCalls != 1 {
+		t.Fatalf("repeat no-response probe=(%v, %d completed, %d failed, %d calls), want cached result without retry", results, completed, failed, probeCalls)
+	}
+}
+
 func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *testing.T) {
 	tools := NewToolSet(nil, "worker")
 	tools.SetTaskID(12)

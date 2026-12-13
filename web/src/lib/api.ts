@@ -217,6 +217,20 @@ function hasFreshSettingsSnapshot(): boolean {
   return settingsSnapshot !== null && Date.now() - settingsSnapshotAt < SETTINGS_CACHE_TTL_MS;
 }
 
+export class ApiRequestError extends Error {
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+
+  constructor(message: string, method: string, path: string, status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.method = method;
+    this.path = path.split("?", 1)[0];
+    this.status = status;
+  }
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -248,7 +262,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    throw new ApiRequestError(message, init?.method ?? "GET", path, r.status);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
