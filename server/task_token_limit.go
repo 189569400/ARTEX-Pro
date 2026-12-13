@@ -10,11 +10,13 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/sidequestion"
 )
 
 var (
-	errTaskTokenLimitReached     = errors.New("任务 Token 上限已达到，任务已自动暂停")
-	errTaskTokenUsageUnavailable = errors.New("无法确认任务 Token 用量，任务已暂停")
+	errTaskTokenLimitReached       = errors.New("任务 Token 上限已达到，任务已自动暂停")
+	errTaskTokenUsageUnavailable   = errors.New("无法确认任务 Token 用量，任务已暂停")
+	errTaskTokenBudgetInsufficient = errors.New("剩余 Token 预算不足以容纳下一次请求，任务已自动暂停")
 )
 
 // Waiters retain the entry so one task cannot split across separate gates.
@@ -39,15 +41,28 @@ func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request 
 		return nil, err
 	}
 	if enabled {
-		capTaskLLMOutputTokens(request, remaining)
+		if !fitTaskLLMRequestToTokenBudget(request, remaining) {
+			used := task.TokenLimit - remaining
+			if used < 0 {
+				used = 0
+			}
+			s.pauseTaskForTokenLimit(task, "token_budget_insufficient", used)
+			release()
+			return nil, errTaskTokenBudgetInsufficient
+		}
 	}
 	return release, nil
 }
 
-func capTaskLLMOutputTokens(request *llm.CompletionRequest, remaining int64) {
+func fitTaskLLMRequestToTokenBudget(request *llm.CompletionRequest, remaining int64) bool {
 	if request == nil || remaining <= 0 {
-		return
+		return false
 	}
+	inputReserve := taskLLMInputTokenReserve(request)
+	if inputReserve >= remaining {
+		return false
+	}
+	remaining -= inputReserve
 	maxInt := int64(^uint(0) >> 1)
 	if remaining > maxInt {
 		remaining = maxInt
@@ -56,6 +71,26 @@ func capTaskLLMOutputTokens(request *llm.CompletionRequest, remaining int64) {
 	if request.MaxTokens <= 0 || request.MaxTokens > limit {
 		request.MaxTokens = limit
 	}
+	return request.MaxTokens > 0
+}
+
+func taskLLMInputTokenReserve(request *llm.CompletionRequest) int64 {
+	if request == nil {
+		return 0
+	}
+	estimated := int64(sidequestion.EstimateInputTokens(*request))
+	if estimated < 0 {
+		return int64(^uint64(0) >> 1)
+	}
+	margin := estimated / 4
+	if margin < 256 {
+		margin = 256
+	}
+	maxInt64 := int64(^uint64(0) >> 1)
+	if estimated > maxInt64-margin {
+		return maxInt64
+	}
+	return estimated + margin
 }
 
 func (s *Server) acquireTaskTokenGate(ctx context.Context, taskID string) (func(), error) {
@@ -183,6 +218,8 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	summary := "任务 Token 用量无法确认，已自动暂停。"
 	if errorKind == "token_limit_reached" {
 		summary = "任务已达到 Token 上限，已自动暂停。"
+	} else if errorKind == "token_budget_insufficient" {
+		summary = "Token 剩余额度不足以容纳下一次请求，任务已在发出请求前自动暂停。"
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary})
 	s.goBackground(s.reconcileConcurrency)

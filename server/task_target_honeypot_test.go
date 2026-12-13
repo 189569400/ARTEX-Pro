@@ -43,6 +43,9 @@ func TestPersistTargetHoneypotFeatureSnapshotAddsTaskScopedAssetContext(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.Assets().AddAgentScope(taskID, "ip", "127.0.0.1", "fixture authorization", "manual"); err != nil {
+		t.Fatalf("declare task asset scope: %v", err)
+	}
 	statusCode := 200
 	contentLength := int64(1536)
 	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{

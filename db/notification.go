@@ -356,6 +356,9 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	name := fmt.Sprintf("任务 #%d 达到 Token 上限后暂停", taskID)
 	if errorKind == "token_limit_reached" {
 		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，达到设置上限 %d，任务已自动暂停。", used, limit)
+	} else if errorKind == "token_budget_insufficient" {
+		name = fmt.Sprintf("任务 #%d 剩余 Token 预算不足以容纳下一次请求", taskID)
+		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，设置上限为 %d；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。", used, limit)
 	} else if errorKind == "token_usage_unavailable" {
 		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
 		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查用量记录后再继续。"
