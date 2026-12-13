@@ -485,6 +485,11 @@ type taskTargetHoneypotQueryer interface {
 	QueryRow(string, ...any) *sql.Row
 }
 
+type taskTargetHoneypotIntentQueryer interface {
+	taskTargetHoneypotQueryer
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 func taskTargetHoneypotApplicationProtocol(queryer taskTargetHoneypotQueryer, taskID, assetID int64) (string, error) {
 	var serviceType, serviceName string
 	err := queryer.QueryRow(`
@@ -623,6 +628,58 @@ func taskTargetHoneypotAssetHostKey(queryer interface {
 	return fmt.Sprintf("asset:%d", assetID), nil
 }
 
+func validateTaskTargetHoneypotIntentAsset(queryer taskTargetHoneypotIntentQueryer, input TaskTargetHoneypotInput) error {
+	if input.IntentID <= 0 {
+		return nil
+	}
+	hostKey, err := taskTargetHoneypotAssetHostKey(queryer, input.TaskID, input.AssetID)
+	if err != nil {
+		return err
+	}
+	anchored, err := taskTargetHoneypotIntentAnchorsHost(queryer, input.TaskID, input.IntentID, hostKey)
+	if err != nil {
+		return err
+	}
+	if !anchored {
+		return fmt.Errorf("%w: intent is not anchored to this task asset host", ErrTaskTargetHoneypotNotFound)
+	}
+	return nil
+}
+
+func taskTargetHoneypotIntentAnchorsHost(queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, taskID, intentID int64, hostKey string) (bool, error) {
+	rows, err := queryer.Query(`
+		SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM tasks task
+		JOIN exploration_nodes intent ON intent.exploration_id=task.exploration_id
+		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND intent.id=$2 AND intent.kind='intent'`, taskID, intentID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var assetID int64
+		var assetURL, domain, ip string
+		if err := rows.Scan(&assetID, &assetURL, &domain, &ip); err != nil {
+			return false, err
+		}
+		anchoredHost := targetHoneypotAssetHostKey(assetURL, domain, ip)
+		if anchoredHost == "" {
+			anchoredHost = fmt.Sprintf("asset:%d", assetID)
+		}
+		if anchoredHost == hostKey {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func targetHoneypotAssetHostKey(assetURL, domain, ip string) string {
 	if parsed, err := url.Parse(strings.TrimSpace(assetURL)); err == nil && parsed.Hostname() != "" {
 		if host := normalizeHoneypotTargetHost(parsed.Hostname()); host != "" {
@@ -724,13 +781,16 @@ func targetHoneypotEvidenceWeight(confidence string) int {
 	}
 }
 
-func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
+func recordTaskTargetHoneypot(queryer taskTargetHoneypotIntentQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	allowed, err := taskTargetPortAllowed(queryer, input.TaskID, input.Port)
 	if err != nil {
 		return nil, err
 	}
 	if !allowed {
 		return nil, fmt.Errorf("%w: service port is outside the task authorization scope", ErrTaskTargetHoneypotInvalid)
+	}
+	if err := validateTaskTargetHoneypotIntentAsset(queryer, input); err != nil {
+		return nil, err
 	}
 	applicationProtocol := input.ApplicationProtocol
 	if applicationProtocol == "" {
@@ -748,7 +808,6 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	  AND ($3=0 OR EXISTS (
 		SELECT 1
 		FROM exploration_nodes intent
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
 		WHERE intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
 		  ))
 		  AND ($4 <> 'planner' OR EXISTS (
@@ -1167,6 +1226,9 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 	if !allowed {
 		return nil, false, fmt.Errorf("%w: service port is outside the task authorization scope", ErrTaskTargetHoneypotInvalid)
 	}
+	if err := validateTaskTargetHoneypotIntentAsset(d, input); err != nil {
+		return nil, false, err
+	}
 	if input.IntentID <= 0 || input.Source != "worker" || input.Signal != "service_observation" || input.Confidence != "low" {
 		return nil, false, fmt.Errorf("%w: invalid service observation candidate", ErrTaskTargetHoneypotInvalid)
 	}
@@ -1185,7 +1247,6 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND EXISTS (
 			SELECT 1 FROM exploration_nodes intent
-			JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
 			WHERE intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
 		  )
 		ON CONFLICT (task_id, asset_id, target_port, target_scheme) DO NOTHING

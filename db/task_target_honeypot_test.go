@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1065,6 +1066,85 @@ func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidenc
 		Confidence: "medium", Status: TaskTargetHoneypotStatusSuspected, IntentID: &intentID,
 	}, input) {
 		t.Fatal("asset inventory must not count as an independent behavioral signal")
+	}
+}
+
+func TestTargetHoneypotIntentAcceptsSameTaskAssetOnAnchoredHost(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("同主机蜜罐线索登记", "同一授权主机的不同任务资产可提交线索", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := d.CreateTaskWithOptions("跨任务资产隔离", "确认资产不能跨任务提交", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-same-host-%d.example.com", time.Now().UnixNano())
+	otherDomain := fmt.Sprintf("artex-honeypot-other-host-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id IN ($1,$2)`, task.ID, otherTask.ID); err != nil {
+			t.Errorf("delete fixture tasks: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain IN ($1,$2)`, domain, otherDomain); err != nil {
+			t.Errorf("delete fixture assets: %v", err)
+		}
+	})
+
+	anchoredAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + domain + ":8989", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHostAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHostAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: otherDomain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + domain + ":8999", TaskID: otherTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "观察同一授权主机的多个端口"}, 5, []int64{anchoredAssetID}, "planner")
+	if err != nil {
+		t.Fatalf("create anchored intent: %v", err)
+	}
+
+	candidate := TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: sameHostAssetID, IntentID: intentID, Port: 9200, Scheme: "http",
+		ApplicationProtocol: "http", Source: "worker", Signal: "service_observation", Confidence: "low",
+	}
+	if risk, created, err := d.RecordTaskTargetHoneypotCandidate(candidate); err != nil || !created || risk == nil {
+		t.Fatalf("same-host task asset candidate=(%+v, created=%v), err=%v", risk, created, err)
+	}
+
+	signal := candidate
+	signal.Port = 9201
+	signal.Signal = "inconsistent_service"
+	signal.Confidence = "medium"
+	if risk, err := d.RecordTaskTargetHoneypot(signal); err != nil || risk == nil {
+		t.Fatalf("same-host task asset signal=(%+v), err=%v", risk, err)
+	}
+
+	wrongHost := signal
+	wrongHost.AssetID = otherHostAssetID
+	wrongHost.Port = 9202
+	if _, err := d.RecordTaskTargetHoneypot(wrongHost); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
+		t.Fatalf("different host must not pass the intent anchor check: %v", err)
+	}
+
+	foreignTaskAsset := signal
+	foreignTaskAsset.AssetID = foreignAssetID
+	foreignTaskAsset.Port = 9203
+	if _, err := d.RecordTaskTargetHoneypot(foreignTaskAsset); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
+		t.Fatalf("asset linked only to another task must remain rejected: %v", err)
 	}
 }
 

@@ -72,7 +72,7 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 // Worker never chooses or expands its scope.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	properties := map[string]any{
-		"asset_id":   idp("当前意图锚定的目标资产 id"),
+		"asset_id":   idp("当前任务中与当前意图锚点属于同一目标主机的资产 id；优先使用主机 IP/root_domain 资产，禁止使用其他任务的资产 id"),
 		"port":       intp("确认线索发生的目标服务端口"),
 		"scheme":     map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "目标服务协议"},
 		"signal":     map[string]any{"type": "string", "enum": []string{"deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service"}, "description": "固定线索分类"},
