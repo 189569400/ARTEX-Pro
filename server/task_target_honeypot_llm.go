@@ -26,12 +26,13 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v46"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v47"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
-	targetHoneypotLLMTimeout                              = 4 * time.Minute
-	targetHoneypotLLMConcurrency                          = 3
-	targetHoneypotLLMMaxOutputTokens                      = 2048
+	targetHoneypotLLMTimeout     = 4 * time.Minute
+	targetHoneypotLLMConcurrency = 3
+	// Reasoning can consume output tokens before the model emits its constrained verdict.
+	targetHoneypotLLMMaxOutputTokens                      = 4096
 	targetHoneypotLLMMaxInputBytes                        = 256 << 10
 	targetHoneypotLLMRequestBodyLimit                     = 64 << 10
 	targetHoneypotLLMResponseBodyLimit                    = 64 << 10
