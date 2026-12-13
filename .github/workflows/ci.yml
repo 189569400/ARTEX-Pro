@@ -74,6 +74,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      - run: npm run test:unit
+        working-directory: web
       - run: npm run build:static
         working-directory: web
       - run: npx tsc --noEmit --pretty false
