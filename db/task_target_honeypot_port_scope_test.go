@@ -41,6 +41,13 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 	if err != nil || created != 2 {
 		t.Fatalf("created=%d err=%v; want only two authorized probes", created, err)
 	}
+	candidatePage, candidateTotal, candidateAllTotal, err := d.ListTaskTargetHoneypotsFilteredPage(task.ID, nil, 0, 64, "active", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidatePage) != 2 || candidateTotal != 2 || candidateAllTotal != 2 {
+		t.Fatalf("unverified observations page=%d total=%d all=%d; want both authorized weak clues visible", len(candidatePage), candidateTotal, candidateAllTotal)
+	}
 
 	var legacyRiskID int64
 	if err := d.QueryRow(`

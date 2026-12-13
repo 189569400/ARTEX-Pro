@@ -1787,7 +1787,7 @@ func TestTargetHoneypotLLMOutputFailureReasonCodes(t *testing.T) {
 	}{
 		{name: "invalid JSON", text: "not-json", summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidJSON},
 		{name: "ambiguous JSON", text: valid + "\n" + changed("建议独立复核", "需要跨服务对照"), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonAmbiguousJSON},
-		{name: "invalid fields", text: changed(`,"counter_signal_ids":[]`, ""), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidFields},
+		{name: "invalid fields", text: changed(`,"confidence":"medium"`, ""), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidFields},
 		{name: "invalid enum", text: changed(`"assessment":"suspected"`, `"assessment":"unknown"`), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidEnums},
 		{name: "invalid signal reference", text: changed("target_honeypot:service_observation", "target_honeypot:unknown"), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences},
 		{name: "inconsistent decision", text: changed(`"recommended_verification":"independent_request"`, `"recommended_verification":"none"`), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInconsistentDecision},
@@ -1831,11 +1831,21 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 	if parsed, err := parseTargetHoneypotLLMOutput(extendedFields, summary); err != nil || parsed.Assessment != "inconclusive" {
 		t.Fatalf("valid assessment with harmless provider metadata rejected: assessment=%q err=%v", parsed.Assessment, err)
 	}
-	missingField := strings.Replace(valid, `,"counter_signal_ids":[]`, "", 1)
+	missingField := strings.Replace(valid, `,"confidence":"medium"`, "", 1)
 	if _, err := parseTargetHoneypotLLMOutput(missingField, summary); err == nil || !strings.Contains(err.Error(), "字段不完整") {
 		t.Fatalf("parse error should preserve the actionable field failure, got %v", err)
 	} else if feedback := targetHoneypotLLMFormatRetryFeedback(err).Text(); !strings.Contains(feedback, "全部规定字段") {
 		t.Fatalf("retry feedback should identify the missing field, got %q", feedback)
+	}
+	optionalFields := `{"assessment":"inconclusive","confidence":"medium","adversarial_analysis":"现有响应既可能来自模拟服务，也可能来自部分部署。输入没有足够的独立端点证据。当前结论保持证据不足。"}`
+	parsedOptional, err := parseTargetHoneypotLLMOutput(optionalFields, summary)
+	if err != nil || parsedOptional.RecommendedVerification != "independent_request" ||
+		parsedOptional.ReasonCode != "evidence_inconclusive" || parsedOptional.SupportingSignalIDs == nil || parsedOptional.CounterSignalIDs == nil {
+		t.Fatalf("omitted optional fields were not safely normalized: output=%+v err=%v", parsedOptional, err)
+	}
+	noSupport := strings.Replace(optionalFields, `"assessment":"inconclusive"`, `"assessment":"suspected"`, 1)
+	if _, err := parseTargetHoneypotLLMOutput(noSupport, summary); err == nil || !strings.Contains(err.Error(), "支持信号") {
+		t.Fatalf("suspected output without a cited signal was accepted: %v", err)
 	}
 	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互呈现明确诱捕行为。维护不完整或代理差异无法解释该行为。蜜罐解释胜出，因此确认。"}`
 	parsed, err := parseTargetHoneypotLLMOutput(confirmed, summary)

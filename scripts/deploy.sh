@@ -37,6 +37,10 @@ if [[ $# -gt 2 ]]; then
   usage >&2
   exit 2
 fi
+if [[ $use_local == 1 && -z ${ARTEX_VERSION:-} ]]; then
+  ARTEX_VERSION=$(git -C "$root_dir" describe --tags --always --dirty)
+  export ARTEX_VERSION
+fi
 
 for required in docker; do
   command -v "$required" >/dev/null 2>&1 || {
@@ -278,6 +282,19 @@ recover_sandbox() {
 case "$action" in
   up)
     ensure_sandbox_tls
+    if [[ $use_local == 1 ]]; then
+      require_no_active_runners || exit 1
+      build_arch=${docker_platform#linux/}
+      case "$build_arch" in
+        x86_64) build_arch=amd64 ;;
+        aarch64) build_arch=arm64 ;;
+      esac
+      # Dockerfile only copies dist; regenerate it so local deployment contains this worktree.
+      ARTEX_OUTPUT="$root_dir/dist/$build_arch/artex" \
+        ARTEX_BUILD_VERSION="$ARTEX_VERSION" \
+        "$root_dir/build.sh" --target "linux/$build_arch" --no-compress
+      "${compose[@]}" build artex
+    fi
     if (( sandbox_tls_changed )); then
       require_no_active_runners || exit 1
       up_command=("${compose[@]}" up -d --wait --wait-timeout 180 --force-recreate artex sandbox-egress sandbox-supervisor)
