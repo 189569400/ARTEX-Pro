@@ -155,13 +155,15 @@ func TestTargetHoneypotLLMPromptDoesNotUseTaskObjectiveAsEvidence(t *testing.T) 
 	}
 }
 
-func TestTargetHoneypotLLMPromptRequiresSuspicionForExplicitSelfDeclaration(t *testing.T) {
+func TestTargetHoneypotLLMPromptRequiresConfirmationForExplicitSelfDeclaration(t *testing.T) {
 	for _, phrase := range []string{
 		"本引擎不按内置产品名单、固定厂商字符串或单个协议模板定性",
-		"若当前服务的真实响应明确自称蜜罐或明确表明它是诱饵服务，至少输出 suspected、medium",
+		"在协议原生的 Server 头、服务 banner 或响应正文中明确自称蜜罐/诱饵",
+		"输出 confirmed_honeypot、high",
+		"仅在能从当前服务语义可靠确认其为蜜罐产品时使用此结论",
 	} {
 		if !strings.Contains(targetHoneypotLLMSystem, phrase) {
-			t.Errorf("honeypot assessment prompt omits self-declaration rule %q", phrase)
+			t.Errorf("honeypot assessment prompt omits direct self-identification rule %q", phrase)
 		}
 	}
 
@@ -175,13 +177,13 @@ func TestTargetHoneypotLLMPromptRequiresSuspicionForExplicitSelfDeclaration(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := `{"assessment":"suspected","confidence":"medium","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"suspicious_behavior","adversarial_analysis":"当前端点的直接响应明确自称是诱饵服务。输入中没有可验证的正常服务解释。该自述足以支持疑似判断，建议独立请求核验。"}`
+	response := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"当前端点的直接响应明确自称是诱饵服务。输入中没有可验证的正常服务解释。该自述足以支持高置信确认。"}`
 	output, err := parseTargetHoneypotLLMOutput(response, summary)
 	if err != nil {
-		t.Fatalf("explicit self-declaration should accept a medium-confidence suspected result: %v", err)
+		t.Fatalf("explicit self-declaration should accept a high-confidence confirmed result: %v", err)
 	}
-	if output.Assessment != "suspected" || output.Confidence != "medium" {
-		t.Fatalf("explicit self-declaration result=%s/%s, want suspected/medium", output.Assessment, output.Confidence)
+	if output.Assessment != "confirmed_honeypot" || output.Confidence != "high" {
+		t.Fatalf("explicit self-declaration result=%s/%s, want confirmed_honeypot/high", output.Assessment, output.Confidence)
 	}
 }
 
