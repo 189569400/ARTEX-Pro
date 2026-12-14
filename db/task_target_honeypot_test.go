@@ -1072,9 +1072,42 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 	createAssessment(relatedRisk.ID, "b", "http://"+domain+":9000/")
 	createAssessment(unrelatedRisk.ID, "c", "http://other-"+domain+":9000/")
 
-	history, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID}, 8)
-	if err != nil || len(history) != 1 || history[0].RiskID != relatedRisk.ID || history[0].Port != 9000 || history[0].Scheme != "http" || history[0].ServiceType != "http" {
+	otherPortAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + domain + ":9100/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPortRisk := createRisk(otherPortAssetID, 9100)
+	createAssessment(otherPortRisk.ID, "d", "http://"+domain+":9100/")
+
+	relatedAssetIDs := []int64{relatedAssetID, otherPortAssetID}
+	for index := 0; index < 40; index++ {
+		endpointURL := fmt.Sprintf("http://%s:9000/path-%d", domain, index)
+		endpointAssetID, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: endpointURL, Method: "GET", TaskID: task.ID})
+		if err != nil {
+			t.Fatalf("create same-port endpoint %d: %v", index, err)
+		}
+		endpointRisk := createRisk(endpointAssetID, 9000)
+		createAssessment(endpointRisk.ID, "e", endpointURL)
+		relatedAssetIDs = append(relatedAssetIDs, endpointAssetID)
+	}
+
+	history, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, relatedAssetIDs, 8)
+	if err != nil || len(history) != 2 {
 		t.Fatalf("same-host history=%+v err=%v", history, err)
+	}
+	seenEndpoints := map[string]struct{}{}
+	for _, item := range history {
+		key := fmt.Sprintf("%d/%s", item.Port, item.Scheme)
+		if _, exists := seenEndpoints[key]; exists {
+			t.Fatalf("duplicate same-host endpoint history was returned: %+v", history)
+		}
+		seenEndpoints[key] = struct{}{}
+	}
+	if _, exists := seenEndpoints["9000/http"]; !exists {
+		t.Fatalf("latest same-host endpoint history missing port 9000: %+v", history)
+	}
+	if _, exists := seenEndpoints["9100/http"]; !exists {
+		t.Fatalf("duplicate port histories crowded out port 9100: %+v", history)
 	}
 	if _, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID, relatedAssetID}, 8); err != nil {
 		t.Fatalf("duplicate same-host asset ids should be accepted: %v", err)

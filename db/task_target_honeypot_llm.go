@@ -349,7 +349,7 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 	}
 	rows, err := d.Query(`
 		WITH latest AS (
-			SELECT DISTINCT ON (risk.id)
+			SELECT DISTINCT ON (risk.target_port, risk.target_scheme)
 				risk.id AS risk_id, risk.target_port, risk.target_scheme,
 				COALESCE(asset.service_type,'') AS service_type,
 				COALESCE(asset.service_name,'') AS service_name,
@@ -364,7 +364,8 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 			  AND octet_length(assessment.assessment_input) <= 262144
 			  AND ((assessment.assessment_input::jsonb->>'http_exchange_available')='true'
 			       OR (assessment.assessment_input::jsonb->>'tcp_probe_available')='true')
-			ORDER BY risk.id, assessment.id DESC
+			ORDER BY risk.target_port, risk.target_scheme, assessment.created_at DESC,
+				assessment.id DESC, risk.id DESC
 		)
 		SELECT risk_id,target_port,target_scheme,service_type,service_name,assessment_id,created_at,assessment_input
 		FROM latest
