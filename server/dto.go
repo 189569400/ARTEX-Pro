@@ -48,7 +48,8 @@ type TaskDTO struct {
 	Paused              bool               `json:"paused"`
 	SandboxError        string             `json:"sandbox_lifecycle_error,omitempty"`
 	Queued              bool               `json:"queued"`
-	RunnerActive        bool               `json:"runner_active,omitempty"`
+	RunnerActive        bool               `json:"runner_active,omitempty"` // 容器仍保留；已暂停的容器也为 true
+	RunnerPaused        bool               `json:"runner_paused,omitempty"`
 	RunnerReleased      bool               `json:"runner_released,omitempty"`
 	Tokens              TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	TokenLimit          int64              `json:"token_limit"`

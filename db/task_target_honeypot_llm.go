@@ -125,11 +125,17 @@ type TaskTargetHoneypotLLMAssessmentResult struct {
 	Confidence              string
 	SupportingSignalIDs     []string
 	CounterSignalIDs        []string
+	DirectEvidenceQuotes    []TaskTargetHoneypotLLMDirectEvidenceQuote
 	RecommendedVerification string
 	ReasonCode              string
 	AdversarialAnalysis     string
 	ModelID                 string
 	LatencyMS               int
+}
+
+type TaskTargetHoneypotLLMDirectEvidenceQuote struct {
+	Source string
+	Quote  string
 }
 
 const taskTargetHoneypotLLMAssessmentCols = `id, risk_id, task_id,
@@ -504,6 +510,19 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 		return nil, nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	var assessmentInput string
+	if err := tx.QueryRow(`
+		SELECT assessment_input
+		FROM task_target_honeypot_llm_assessments
+		WHERE id=$1 AND state='shadow'
+		FOR UPDATE`, id).Scan(&assessmentInput); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrTaskTargetHoneypotNotFound
+	} else if err != nil {
+		return nil, nil, err
+	}
+	if err := validateTaskTargetHoneypotLLMDirectEvidenceQuotes(assessmentInput, result.Assessment, result.DirectEvidenceQuotes); err != nil {
+		return nil, nil, err
+	}
 	assessment, err := scanTaskTargetHoneypotLLMAssessment(tx.QueryRow(`
 		UPDATE task_target_honeypot_llm_assessments
 			SET assessment=$2, confidence=$3, supporting_signal_ids=$4::jsonb, counter_signal_ids=$5::jsonb,
@@ -527,6 +546,54 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 		return nil, nil, err
 	}
 	return assessment, isolation, nil
+}
+
+func validateTaskTargetHoneypotLLMDirectEvidenceQuotes(input, assessment string, quotes []TaskTargetHoneypotLLMDirectEvidenceQuote) error {
+	if len(quotes) > 1 || assessment == "confirmed_honeypot" && len(quotes) == 0 {
+		return fmt.Errorf("%w: confirmed honeypot requires one direct response quote", ErrTaskTargetHoneypotInvalid)
+	}
+	var evidence struct {
+		HTTPExchangeAvailable bool                `json:"http_exchange_available"`
+		ResponseBody          string              `json:"response_body"`
+		ResponseHeaders       map[string][]string `json:"response_headers"`
+		TCPProbeAvailable     bool                `json:"tcp_probe_available"`
+		TCPResponse           string              `json:"tcp_response"`
+	}
+	if err := json.Unmarshal([]byte(input), &evidence); err != nil {
+		return fmt.Errorf("%w: assessment input cannot verify direct response quote", ErrTaskTargetHoneypotInvalid)
+	}
+	for _, item := range quotes {
+		item.Source = strings.TrimSpace(item.Source)
+		item.Quote = strings.TrimSpace(item.Quote)
+		if strings.ContainsAny(item.Quote, "\r\n") || len([]rune(item.Quote)) < 8 || len([]rune(item.Quote)) > 128 {
+			return fmt.Errorf("%w: invalid direct response quote", ErrTaskTargetHoneypotInvalid)
+		}
+		matched := false
+		switch item.Source {
+		case "http_response_body":
+			matched = evidence.HTTPExchangeAvailable && strings.Contains(evidence.ResponseBody, item.Quote)
+		case "http_response_headers":
+			if evidence.HTTPExchangeAvailable {
+				for name, values := range evidence.ResponseHeaders {
+					for _, value := range values {
+						if strings.Contains(name+": "+value, item.Quote) {
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+			}
+		case "tcp_response":
+			matched = evidence.TCPProbeAvailable && strings.Contains(evidence.TCPResponse, item.Quote)
+		}
+		if !matched {
+			return fmt.Errorf("%w: direct response quote does not match assessment evidence", ErrTaskTargetHoneypotInvalid)
+		}
+	}
+	return nil
 }
 
 // applyTaskTargetHoneypotLLMVerdictTx keeps the model result and its exact endpoint

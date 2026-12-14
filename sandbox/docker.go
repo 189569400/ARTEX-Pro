@@ -331,9 +331,13 @@ func (s *DockerSupervisor) Start(ctx context.Context, taskID int64) (Sandbox, er
 	if s.endpoints[taskID] != "" || s.knownContainers[taskID] != "" {
 		return Sandbox{}, fmt.Errorf("task sandbox is already active")
 	}
+	startedAt := time.Now()
 	box, err := s.start(ctx, name, taskID, nil)
 	if err == nil {
 		s.knownContainers[taskID] = box.ContainerID
+		s.metrics[taskID] = &sandboxTaskMetric{metric: runner.SandboxTaskMetric{
+			TaskID: taskID, CreatedAt: startedAt, CreationMillis: time.Since(startedAt).Milliseconds(),
+		}, containerID: box.ContainerID}
 	}
 	return box, err
 }
@@ -441,22 +445,36 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	if err != nil {
 		return err
 	}
-	if !state.Running || state.Paused == paused {
+	if !state.Running {
+		return fmt.Errorf("task sandbox is not running")
+	}
+	if state.Paused == paused {
+		s.recordTaskRunnerPausedLocked(taskID, id, state.Paused)
 		return nil
 	}
 	action := "pause"
 	if !paused {
 		action = "unpause"
 	}
-	output, err := s.command.Run(opCtx, "docker", "container", action, id)
-	if err == nil {
-		return nil
-	}
+	output, commandErr := s.command.Run(opCtx, "docker", "container", action, id)
 	state, inspectErr := s.inspectTaskRunnerState(opCtx, id)
 	if inspectErr == nil && state.Running && state.Paused == paused {
+		s.recordTaskRunnerPausedLocked(taskID, id, state.Paused)
 		return nil
 	}
-	return fmt.Errorf("%s task sandbox: %w: %s", action, err, strings.TrimSpace(string(output)))
+	if commandErr != nil {
+		return fmt.Errorf("%s task sandbox: %w: %s", action, commandErr, strings.TrimSpace(string(output)))
+	}
+	if inspectErr != nil {
+		return fmt.Errorf("verify %s task sandbox: %w", action, inspectErr)
+	}
+	return fmt.Errorf("%s task sandbox did not reach the requested state", action)
+}
+
+func (s *DockerSupervisor) recordTaskRunnerPausedLocked(taskID int64, containerID string, paused bool) {
+	if entry := s.metrics[taskID]; entry != nil && entry.containerID == containerID && entry.metric.DestroyedAt == nil {
+		entry.metric.Paused = paused
+	}
 }
 
 func (s *DockerSupervisor) inspectTaskRunnerState(ctx context.Context, id string) (taskRunnerContainerState, error) {

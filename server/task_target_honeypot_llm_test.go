@@ -369,6 +369,7 @@ func TestTargetHoneypotLLMPromptRequiresConfirmationForExplicitSelfDeclaration(t
 		"本引擎不按内置产品名单、固定厂商字符串或单个协议模板定性",
 		"在协议原生的 Server 头、服务 banner 或响应正文中明确自称蜜罐/诱饵",
 		"输出 confirmed_honeypot、high",
+		"direct_evidence_quotes",
 		"仅在能从当前服务语义可靠确认其为蜜罐产品时使用此结论",
 	} {
 		if !strings.Contains(targetHoneypotLLMSystem, phrase) {
@@ -386,13 +387,51 @@ func TestTargetHoneypotLLMPromptRequiresConfirmationForExplicitSelfDeclaration(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"当前端点的直接响应明确自称是诱饵服务。输入中没有可验证的正常服务解释。该自述足以支持高置信确认。"}`
+	response := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"intentionally deployed honeypot"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"当前端点的直接响应明确自称是诱饵服务。输入中没有可验证的正常服务解释。该自述足以支持高置信确认。"}`
 	output, err := parseTargetHoneypotLLMOutput(response, summary)
 	if err != nil {
 		t.Fatalf("explicit self-declaration should accept a high-confidence confirmed result: %v", err)
 	}
 	if output.Assessment != "confirmed_honeypot" || output.Confidence != "high" {
 		t.Fatalf("explicit self-declaration result=%s/%s, want confirmed_honeypot/high", output.Assessment, output.Confidence)
+	}
+}
+
+func TestTargetHoneypotLLMConfirmedRequiresVerifiableDirectQuote(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		SignalIDs:             []string{"target_honeypot:service_observation"},
+		HTTPExchangeAvailable: true,
+		ResponseBody:          "This is an intentionally deployed decoy service.",
+		ResponseHeaders:       map[string][]string{"X-Service-Mode": {"synthetic response"}},
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"intentionally deployed decoy service"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"当前端点的正文明确将服务描述为诱饵。响应内容可能被目标控制，但引文位置和文字可直接复核。结论依据当前响应。"}`
+	output, err := parseTargetHoneypotLLMOutput(confirmed, summary)
+	if err != nil {
+		t.Fatalf("verifiable direct response quote rejected: %v", err)
+	}
+	if !strings.Contains(output.AdversarialAnalysis, "直接响应摘录（HTTP 响应正文）") ||
+		!strings.Contains(output.AdversarialAnalysis, "intentionally deployed decoy service") {
+		t.Fatalf("verified quote was not retained in the stored analysis: %q", output.AdversarialAnalysis)
+	}
+
+	for name, candidate := range map[string]string{
+		"missing quote":            strings.Replace(confirmed, `,"direct_evidence_quotes":[{"source":"http_response_body","quote":"intentionally deployed decoy service"}]`, "", 1),
+		"fabricated quote":         strings.Replace(confirmed, "intentionally deployed decoy service", "invented decoy response text", 1),
+		"wrong source":             strings.Replace(confirmed, `"source":"http_response_body"`, `"source":"tcp_response"`, 1),
+		"history cannot be quoted": strings.Replace(confirmed, `"source":"http_response_body"`, `"source":"http_response_headers"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseTargetHoneypotLLMOutput(candidate, summary); err == nil {
+				t.Fatal("unverifiable direct response quote was accepted")
+			}
+		})
+	}
+
+	headerQuote := strings.Replace(confirmed,
+		`"source":"http_response_body","quote":"intentionally deployed decoy service"`,
+		`"source":"http_response_headers","quote":"X-Service-Mode: synthetic response"`, 1)
+	if _, err := parseTargetHoneypotLLMOutput(headerQuote, summary); err != nil {
+		t.Fatalf("verifiable HTTP response header quote rejected: %v", err)
 	}
 }
 
@@ -841,7 +880,7 @@ func TestTargetHoneypotLLMInventoryContextAddsServiceMetadataWithoutPretendingIt
 	if !strings.Contains(string(payload), "view=fixture") || !strings.Contains(string(payload), "/login") {
 		t.Fatalf("asset URL path or query was omitted from summary: %s", payload)
 	}
-	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接响应包含明确诱捕行为。代理或版本差异无法解释该行为。正常解释不足，因此确认。"}`
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"fixture response"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接响应包含明确诱捕行为。代理或版本差异无法解释该行为。正常解释不足，因此确认。"}`
 	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
 		t.Fatal("inventory metadata alone must not produce a final honeypot verdict")
 	}
@@ -912,7 +951,7 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	if _, _, err := targetHoneypotLLMSummaryHash(foreignActivityScheme); err == nil {
 		t.Fatal("协议不匹配的历史活动不能进入当前端点的 LLM 输入")
 	}
-	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:inconsistent_service"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"已完成事实称服务行为与声明不一致。正常代理或部署解释需要结合直接响应验证。缺少本次服务响应，暂不确认。"}`
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:inconsistent_service"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"fixture route not found"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"已完成事实称服务行为与声明不一致。正常代理或部署解释需要结合直接响应验证。缺少本次服务响应，暂不确认。"}`
 	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
 		t.Fatal("历史事实不能绕过本次直接 HTTP/TCP 服务证据门槛")
 	}
@@ -2000,9 +2039,13 @@ func TestTargetHoneypotLLMIncludesTCPProtocolAndTLSEvidence(t *testing.T) {
 		!strings.Contains(targetHoneypotLLMSystem, "tcp_application_request_sent") {
 		t.Fatalf("TCP/TLS evidence was not included in bounded LLM input: %s err=%v", payload, err)
 	}
-	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接协议响应包含明确诱捕行为。仅凭代理或版本差异不能解释。蜜罐解释更符合直接证据，因此确认。"}`
-	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err != nil {
-		t.Fatalf("direct TCP evidence should be assessable: %v", err)
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"tcp_response","quote":"REDIS"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接协议响应包含明确诱捕行为。仅凭代理或版本差异不能解释。蜜罐解释更符合直接证据，因此确认。"}`
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
+		t.Fatal("binary TCP response cannot support a text quote for automatic confirmation")
+	}
+	suspected := `{"assessment":"suspected","confidence":"medium","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"suspicious_behavior","adversarial_analysis":"直接协议响应需要按应用协议解释。当前响应为二进制且无法逐字引用。保持疑似并等待独立核验。"}`
+	if _, err := parseTargetHoneypotLLMOutput(suspected, summary); err != nil {
+		t.Fatalf("binary TCP evidence should remain assessable as suspected: %v", err)
 	}
 }
 
@@ -2134,6 +2177,7 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
 		Confidence: "medium", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
 		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+		ResponseBody: "Direct endpoint response shows a suspicious behavior.",
 	}
 	valid := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"prioritize_independent_verification","adversarial_analysis":"该响应表现出可疑特征。正常代理或错误处理也可能产生相同结果。尚无独立请求证据，暂不裁定。"}`
 	if _, err := parseTargetHoneypotLLMOutput(valid, summary); err != nil {
@@ -2168,7 +2212,7 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 	if _, err := parseTargetHoneypotLLMOutput(noSupport, summary); err == nil || !strings.Contains(err.Error(), "支持信号") {
 		t.Fatalf("suspected output without a cited signal was accepted: %v", err)
 	}
-	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互呈现明确诱捕行为。维护不完整或代理差异无法解释该行为。蜜罐解释胜出，因此确认。"}`
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"suspicious behavior"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互呈现明确诱捕行为。维护不完整或代理差异无法解释该行为。蜜罐解释胜出，因此确认。"}`
 	parsed, err := parseTargetHoneypotLLMOutput(confirmed, summary)
 	if err != nil || parsed.Assessment != "confirmed_honeypot" || parsed.Confidence != "high" {
 		t.Fatalf("confirmed honeypot output=%+v err=%v", parsed, err)
@@ -2231,8 +2275,9 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
 		Confidence: "high", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
 		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+		ResponseBody: "Decoy behavior response from endpoint",
 	}
-	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互包含明确诱捕行为。认证、代理或版本差异无法解释它。蜜罐解释胜出，因此确认。"}`
+	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_response_body","quote":"Decoy behavior"}],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互包含明确诱捕行为。认证、代理或版本差异无法解释它。蜜罐解释胜出，因此确认。"}`
 	provider := &honeypotResponseSequenceProvider{
 		toolInputs: map[int][]byte{0: []byte(`{"assessment":"suspected"}`)},
 		responses:  []string{"", valid},
@@ -2241,25 +2286,29 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 11 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 13 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[0].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[0].System[4] != targetHoneypotLLMRelatedActivitySystem ||
 		provider.requests[0].System[5] != targetHoneypotLLMActivityEndpointSystem ||
 		provider.requests[0].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
 		provider.requests[0].System[7] != targetHoneypotLLMRelatedEndpointBehaviorSystem ||
-		provider.requests[0].System[8] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[0].System[9] != targetHoneypotLLMIPAssetSystem ||
-		provider.requests[0].System[10] != targetHoneypotLLMToolSystem ||
-		len(provider.requests[1].System) != 11 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[0].System[8] != targetHoneypotLLMTCPReadOutcomeSystem ||
+		provider.requests[0].System[9] != targetHoneypotLLMFeatureV12System ||
+		provider.requests[0].System[10] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[0].System[11] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[0].System[12] != targetHoneypotLLMToolSystem ||
+		len(provider.requests[1].System) != 13 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[1].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[1].System[4] != targetHoneypotLLMRelatedActivitySystem ||
 		provider.requests[1].System[5] != targetHoneypotLLMActivityEndpointSystem ||
 		provider.requests[1].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
 		provider.requests[1].System[7] != targetHoneypotLLMRelatedEndpointBehaviorSystem ||
-		provider.requests[1].System[8] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[1].System[9] != targetHoneypotLLMIPAssetSystem ||
-		provider.requests[1].System[10] != targetHoneypotLLMTextFormatRetrySystem ||
+		provider.requests[1].System[8] != targetHoneypotLLMTCPReadOutcomeSystem ||
+		provider.requests[1].System[9] != targetHoneypotLLMFeatureV12System ||
+		provider.requests[1].System[10] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[1].System[11] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[1].System[12] != targetHoneypotLLMTextFormatRetrySystem ||
 		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 0 ||
 		len(provider.requests[1].Messages) != 2 ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() ||
@@ -2316,7 +2365,7 @@ func TestTargetHoneypotLLMOutputToolRequiresCompleteAssessment(t *testing.T) {
 	}
 	want := []string{
 		"assessment", "confidence", "supporting_signal_ids", "counter_signal_ids",
-		"recommended_verification", "reason_code", "adversarial_analysis",
+		"direct_evidence_quotes", "recommended_verification", "reason_code", "adversarial_analysis",
 	}
 	if len(required) != len(want) {
 		t.Fatalf("required fields=%v want %v", required, want)

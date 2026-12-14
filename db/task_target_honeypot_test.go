@@ -220,7 +220,7 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		t.Fatal(err)
 	}
 
-	createRiskAndAssessment := func(port int, hashByte string) (*TaskTargetHoneypot, *TaskTargetHoneypotLLMAssessment) {
+	createRiskAndAssessment := func(port int, hashByte string, input ...string) (*TaskTargetHoneypot, *TaskTargetHoneypotLLMAssessment) {
 		t.Helper()
 		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
 			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "https",
@@ -229,10 +229,14 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		if err != nil {
 			t.Fatal(err)
 		}
+		assessmentInput := `{"signal_ids":["target_honeypot:inconsistent_service"]}`
+		if len(input) > 0 {
+			assessmentInput = input[0]
+		}
 		assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
 			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(hashByte, 64),
 			RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v3",
-			AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+			AssessmentInput: []byte(assessmentInput),
 		})
 		if err != nil || !created || assessment == nil {
 			t.Fatalf("create legacy assessment=(%+v, %v), err=%v", assessment, created, err)
@@ -257,7 +261,8 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		return risk, retry
 	}
 
-	confirmedRisk, confirmedAssessment := createRiskAndAssessment(8443, "a")
+	confirmedRisk, confirmedAssessment := createRiskAndAssessment(8443, "a",
+		`{"http_exchange_available":true,"response_body":"This endpoint is an intentionally deployed honeypot service."}`)
 	otherService, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
 		TaskID: task.ID, AssetID: assetID, Port: 9443, Scheme: "https",
 		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
@@ -265,11 +270,23 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, isolation, err := d.CompleteTaskTargetHoneypotLLMAssessment(confirmedAssessment.ID, TaskTargetHoneypotLLMAssessmentResult{
+	confirmedResult := TaskTargetHoneypotLLMAssessmentResult{
 		Assessment: "confirmed_honeypot", Confidence: "high",
 		SupportingSignalIDs:     []string{"target_honeypot:inconsistent_service"},
+		DirectEvidenceQuotes:    []TaskTargetHoneypotLLMDirectEvidenceQuote{{Source: "http_response_body", Quote: "intentionally deployed honeypot"}},
 		RecommendedVerification: "none", ReasonCode: "confirmed_honeypot_evidence",
-	})
+	}
+	missingQuote := confirmedResult
+	missingQuote.DirectEvidenceQuotes = nil
+	if _, _, err := d.CompleteTaskTargetHoneypotLLMAssessment(confirmedAssessment.ID, missingQuote); err == nil {
+		t.Fatal("confirmed result without a direct quote was accepted")
+	}
+	fabricatedQuote := confirmedResult
+	fabricatedQuote.DirectEvidenceQuotes = []TaskTargetHoneypotLLMDirectEvidenceQuote{{Source: "http_response_body", Quote: "an invented honeypot declaration"}}
+	if _, _, err := d.CompleteTaskTargetHoneypotLLMAssessment(confirmedAssessment.ID, fabricatedQuote); err == nil {
+		t.Fatal("confirmed result with a fabricated quote was accepted")
+	}
+	_, isolation, err := d.CompleteTaskTargetHoneypotLLMAssessment(confirmedAssessment.ID, confirmedResult)
 	if err != nil {
 		t.Fatalf("complete confirmed assessment: %v", err)
 	}

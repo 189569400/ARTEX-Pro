@@ -17,18 +17,23 @@ const taskRunnerCloseTimeout = 5 * time.Second
 type taskRunnerSnapshot struct {
 	observedAt            time.Time
 	active                map[int64]struct{}
+	paused                map[int64]struct{}
 	deploymentMemoryBytes *uint64
 }
 
 func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt time.Time) {
 	active := make(map[int64]struct{}, len(metrics.Tasks))
+	paused := make(map[int64]struct{}, len(metrics.Tasks))
 	for _, metric := range metrics.Tasks {
 		if metric.DestroyedAt == nil {
 			active[metric.TaskID] = struct{}{}
+			if metric.Paused {
+				paused[metric.TaskID] = struct{}{}
+			}
 		}
 	}
 	s.taskRunners.Store(&taskRunnerSnapshot{
-		observedAt: observedAt, active: active, deploymentMemoryBytes: metrics.DeploymentMemoryBytes,
+		observedAt: observedAt, active: active, paused: paused, deploymentMemoryBytes: metrics.DeploymentMemoryBytes,
 	})
 }
 
@@ -39,6 +44,19 @@ func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
 	}
 	_, ok := snapshot.active[taskID]
 	return ok
+}
+
+func (s *Server) taskRunnerFrozen(taskID int64, now time.Time) bool {
+	snapshot := s.taskRunners.Load()
+	if snapshot == nil || now.Sub(snapshot.observedAt) > 2*sandboxMetricsPollInterval {
+		return false
+	}
+	_, ok := snapshot.paused[taskID]
+	return ok
+}
+
+func taskRunnerPaused(status string, active, frozen bool, sandboxError string) bool {
+	return status == "paused" && active && frozen && sandboxError == ""
 }
 
 // closeTaskRunner releases a task-owned Runner synchronously so an operator can

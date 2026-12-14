@@ -503,8 +503,12 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	supervisor.metrics[42] = &sandboxTaskMetric{metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now()}, containerID: "runner-42-id"}
 	if err := supervisor.Pause(context.Background(), 42); err != nil {
 		t.Fatal(err)
+	}
+	if !supervisor.metrics[42].metric.Paused {
+		t.Fatal("successful pause was not reflected in sandbox metrics")
 	}
 	if err := supervisor.Pause(context.Background(), 42); err != nil {
 		t.Fatalf("repeated pause was not idempotent: %v", err)
@@ -512,15 +516,20 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 	if err := supervisor.Resume(context.Background(), 42); err != nil {
 		t.Fatal(err)
 	}
+	if supervisor.metrics[42].metric.Paused {
+		t.Fatal("successful resume remained marked as paused in sandbox metrics")
+	}
 	want := []commandCall{
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "pause", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "unpause", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 	}
 	if !reflect.DeepEqual(fake.calls, want) {
 		t.Fatalf("Docker lifecycle calls = %#v, want %#v", fake.calls, want)

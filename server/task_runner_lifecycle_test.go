@@ -22,16 +22,47 @@ func TestTaskRunnerActiveUsesLatestSupervisorSnapshot(t *testing.T) {
 	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{
 		{TaskID: 29},
 		{TaskID: 30, DestroyedAt: &now},
+		{TaskID: 31, Paused: true},
 	}}, now)
-	if !s.taskRunnerActive(29, now) || s.taskRunnerActive(30, now) || s.taskRunnerActive(31, now) {
+	if !s.taskRunnerActive(29, now) || s.taskRunnerActive(30, now) || !s.taskRunnerActive(31, now) || s.taskRunnerActive(32, now) {
 		t.Fatal("只有 Supervisor 仍在管理的任务 Runner 可以释放")
+	}
+	if !s.taskRunnerFrozen(31, now) || s.taskRunnerFrozen(29, now) || s.taskRunnerFrozen(30, now) {
+		t.Fatal("只有 Supervisor 确认已冻结的活动容器才标记为沙箱已冻结")
 	}
 	if s.taskRunnerActive(29, now.Add(3*sandboxMetricsPollInterval)) {
 		t.Fatal("过期快照无法确认 Runner 仍然存在")
 	}
+	if s.taskRunnerFrozen(31, now.Add(3*sandboxMetricsPollInterval)) {
+		t.Fatal("过期快照无法确认沙箱仍处于冻结状态")
+	}
 	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(time.Second))
 	if s.taskRunnerActive(29, now.Add(time.Second)) {
 		t.Fatal("Supervisor 返回空快照后应移除旧 Runner 状态")
+	}
+}
+
+func TestTaskRunnerPausedRequiresConfirmedLiveSandbox(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     string
+		active     bool
+		frozen     bool
+		sandboxErr string
+		want       bool
+	}{
+		{name: "paused sandbox is frozen and allocated", status: "paused", active: true, frozen: true, want: true},
+		{name: "paused sandbox is still executing", status: "paused", active: true, want: false},
+		{name: "no sandbox allocated", status: "paused", want: false},
+		{name: "freeze failed", status: "paused", active: true, frozen: true, sandboxErr: "pause failed", want: false},
+		{name: "running task", status: "running", active: true, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := taskRunnerPaused(tt.status, tt.active, tt.frozen, tt.sandboxErr); got != tt.want {
+				t.Fatalf("taskRunnerPaused() = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }
 

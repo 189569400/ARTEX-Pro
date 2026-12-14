@@ -328,7 +328,9 @@ function TaskDetailInner() {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
       if (!next) {
-        setTask((current) => (current?.id === id ? { ...current, runner_released: false } : current));
+        setTask((current) =>
+          current?.id === id ? { ...current, runner_paused: false, runner_released: false } : current,
+        );
       }
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
@@ -349,7 +351,14 @@ function TaskDetailInner() {
       setPaused(false);
       setTask((current) =>
         current?.id === id
-          ? { ...current, status: "stopped", paused: false, runner_active: false, runner_released: result.runner_released }
+          ? {
+              ...current,
+              status: "stopped",
+              paused: false,
+              runner_active: false,
+              runner_paused: false,
+              runner_released: result.runner_released,
+            }
           : current,
       );
       taskLoadInFlight.current = null;
@@ -484,6 +493,14 @@ function TaskDetailInner() {
           {task.runner_released && (
             <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
               执行环境已释放
+            </span>
+          )}
+          {task.runner_paused && (
+            <span
+              className="inline-flex items-center whitespace-nowrap rounded-md border border-border px-2 py-0.5 font-medium text-muted-foreground text-xs"
+              title="容器保留，进程已冻结；恢复任务后继续运行"
+            >
+              沙箱已冻结
             </span>
           )}
           {canArchive ? (

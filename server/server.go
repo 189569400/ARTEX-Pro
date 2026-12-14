@@ -1420,6 +1420,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		if dto.Status == "paused" {
+			if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+				now := time.Now()
+				dto.RunnerActive = s.taskRunnerActive(taskID, now)
+				dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
+			}
+		}
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric, hasMetrics := metrics[t.ExpID]
@@ -2291,6 +2298,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		dto.RunnerActive = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && s.taskRunnerActive(taskID, time.Now())
+		now := time.Now()
+		dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
 	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {

@@ -1262,6 +1262,15 @@ const TaskRow = React.memo(function TaskRow({
             dot
           />
         </span>
+        {task.runner_paused && (
+          <Badge
+            variant="outline"
+            className="ml-1 text-muted-foreground"
+            title="沙箱容器保留，进程已冻结；恢复任务后继续运行"
+          >
+            沙箱已冻结
+          </Badge>
+        )}
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
