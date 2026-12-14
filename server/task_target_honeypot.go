@@ -371,7 +371,7 @@ func (s *Server) reassessTargetHoneypotsAfterPlannerAnalysis(task *Task, taskID 
 		}
 		var relatedAssets []db.TargetHoneypotRelatedAsset
 		if host := targetHoneypotAssetHost(assets[0]); host != "" {
-			relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme)
+			relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme, assets[0].IP)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = fmt.Errorf("load Planner analysis endpoint context for candidate %d: %w", risk.ID, err)
@@ -531,7 +531,7 @@ func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, fac
 		var relatedAssets []db.TargetHoneypotRelatedAsset
 		if _, factAnchoredToCandidate := assetIDs[assets[0].ID]; !factAnchoredToCandidate {
 			if host := targetHoneypotAssetHost(assets[0]); host != "" {
-				relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme)
+				relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme, assets[0].IP)
 				if err != nil {
 					if firstErr == nil {
 						firstErr = fmt.Errorf("load related assets for candidate %d: %w", risk.ID, err)

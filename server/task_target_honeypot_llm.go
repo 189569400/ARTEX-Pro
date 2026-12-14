@@ -1573,13 +1573,16 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 		return
 	}
 	var relatedAssets []db.TargetHoneypotRelatedAsset
+	relatedAssetContextComplete := false
 	if risk.Port != nil && *risk.Port > 0 {
 		host := targetHoneypotAssetHost(assets[0])
 		if host != "" {
-			relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(risk.TaskID, host, *risk.Port, risk.Scheme)
+			relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(risk.TaskID, host, *risk.Port, risk.Scheme, assets[0].IP)
 			if err != nil {
 				log.Printf("[target-honeypot] task %d risk %d 读取同任务服务上下文失败: %v", risk.TaskID, risk.ID, err)
 				relatedAssets = nil
+			} else {
+				relatedAssetContextComplete = true
 			}
 		}
 	}
@@ -1642,9 +1645,12 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 		return
 	}
 	summary.HostServiceProfile = targetHoneypotHostServiceProfileFromAssets(assets[0], relatedAssets)
-	summary.ReviewedCases = targetHoneypotReviewedCases(
-		s.m.pg, task, summary, targetHoneypotReviewedCaseHostKeys(assets[0], relatedAssets)...,
-	)
+	reviewedCaseHostKeys, aliasesComplete := targetHoneypotReviewedCaseHostKeys(assets[0], relatedAssets)
+	if relatedAssetContextComplete && aliasesComplete {
+		summary.ReviewedCases = targetHoneypotReviewedCases(s.m.pg, task, summary, reviewedCaseHostKeys...)
+	} else {
+		log.Printf("[target-honeypot-llm] task=%d risk=%d 当前主机别名不完整，跳过跨任务复核样例", risk.TaskID, risk.ID)
+	}
 	if err := targetHoneypotFitRelatedFactsToInput(&summary); err != nil {
 		logTargetHoneypotLLMAssessmentFailure(risk.ID, "summary_invalid")
 		return
@@ -1752,30 +1758,61 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 	return result
 }
 
-func targetHoneypotReviewedCaseHostKeys(primary *db.Asset, related []db.TargetHoneypotRelatedAsset) []string {
+func targetHoneypotReviewedCaseHostKeys(primary *db.Asset, related []db.TargetHoneypotRelatedAsset) ([]string, bool) {
 	if primary == nil {
-		return nil
+		return nil, false
 	}
 	result := make([]string, 0, min(len(related)+len(primary.BoundDomains)+1, db.MaxTaskTargetHoneypotReviewedCaseHostKeys))
 	seen := make(map[string]struct{}, cap(result))
+	incomplete := false
+	primaryIP := strings.ToLower(strings.TrimSpace(primary.IP))
+	primaryIPContextFound := primaryIP == ""
 	add := func(host string) {
 		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-		if host == "" || len(host) > 253 || len(result) >= db.MaxTaskTargetHoneypotReviewedCaseHostKeys {
+		if host == "" {
+			return
+		}
+		if len(host) > 253 {
+			incomplete = true
 			return
 		}
 		if _, exists := seen[host]; exists {
 			return
 		}
+		if len(result) >= db.MaxTaskTargetHoneypotReviewedCaseHostKeys {
+			incomplete = true
+			return
+		}
 		seen[host] = struct{}{}
 		result = append(result, host)
 	}
-	for _, host := range targetHoneypotEndpointHosts(primary, related) {
-		add(host)
-	}
+	add(targetHoneypotAssetHost(primary))
+	add(primary.Domain)
+	add(primary.IP)
 	for _, host := range primary.BoundDomains {
 		add(host)
 	}
-	return result
+	for _, asset := range related {
+		if asset.Type == "ip" && strings.EqualFold(strings.TrimSpace(asset.IP), primaryIP) {
+			primaryIPContextFound = true
+		}
+		if asset.HostAliasesIncomplete {
+			incomplete = true
+		}
+		add(asset.Domain)
+		add(asset.IP)
+		add(targetHoneypotRelatedAssetHost(asset))
+		for _, host := range asset.BoundDomains {
+			add(host)
+		}
+	}
+	if !primaryIPContextFound {
+		incomplete = true
+	}
+	if incomplete || len(result) == 0 {
+		return nil, false
+	}
+	return result, true
 }
 
 func targetHoneypotReviewedSummaryFromFeatures(snapshotsJSON []byte) (targetHoneypotLLMSummary, bool) {

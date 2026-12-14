@@ -47,19 +47,51 @@ func TestTargetHoneypotEndpointHostsIncludesKnownAliases(t *testing.T) {
 
 func TestTargetHoneypotReviewedCaseHostKeysIncludesIPBoundDomains(t *testing.T) {
 	asset := &db.Asset{
-		Type: "ip", IP: "192.0.2.84",
-		BoundDomains: []string{"decoy.example.test", "DECOY-ALT.example.test."},
+		Type: "service", URL: "https://decoy.example.test:8443/health",
+		Domain: "inventory-alias.example.test", IP: "192.0.2.84",
 	}
+	related := []db.TargetHoneypotRelatedAsset{{
+		Type: "ip", IP: "192.0.2.84", BoundDomains: []string{"decoy.example.test", "DECOY-ALT.example.test."},
+	}}
 
-	hosts := targetHoneypotReviewedCaseHostKeys(asset, nil)
+	hosts, complete := targetHoneypotReviewedCaseHostKeys(asset, related)
+	if !complete {
+		t.Fatal("complete current-host aliases were reported incomplete")
+	}
 	got := make(map[string]bool, len(hosts))
 	for _, host := range hosts {
 		got[host] = true
 	}
-	for _, expected := range []string{"192.0.2.84", "decoy.example.test", "decoy-alt.example.test"} {
+	for _, expected := range []string{"192.0.2.84", "decoy.example.test", "inventory-alias.example.test", "decoy-alt.example.test"} {
 		if !got[expected] {
 			t.Fatalf("current IP bound-domain alias %q missing from %v", expected, hosts)
 		}
+	}
+}
+
+func TestTargetHoneypotReviewedCaseHostKeysFailClosedWhenAliasesAreIncomplete(t *testing.T) {
+	asset := &db.Asset{
+		Type: "service", URL: "https://decoy.example.test:8443/health",
+		Domain: "decoy.example.test", IP: "192.0.2.84",
+	}
+
+	for name, related := range map[string][]db.TargetHoneypotRelatedAsset{
+		"query truncated aliases":        {{Type: "ip", IP: "192.0.2.84", HostAliasesIncomplete: true}},
+		"primary IP aliases unavailable": nil,
+		"more than the filter limit": {{Type: "ip", IP: "192.0.2.84", BoundDomains: func() []string {
+			domains := make([]string, db.MaxTaskTargetHoneypotReviewedCaseHostKeys)
+			for i := range domains {
+				domains[i] = fmt.Sprintf("alias-%d.example.test", i)
+			}
+			return domains
+		}()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hosts, complete := targetHoneypotReviewedCaseHostKeys(asset, related)
+			if complete || len(hosts) != 0 {
+				t.Fatalf("incomplete alias set returned keys=%v complete=%v", hosts, complete)
+			}
+		})
 	}
 }
 
@@ -1264,7 +1296,7 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		ID: 1, TaskID: taskID, AssetID: ipID, Port: &port, Scheme: "http",
 		IntentID: &riskIntentID, Signal: "service_observation", Confidence: "low",
 	}
-	related, err := m.Assets().TargetHoneypotRelatedAssets(taskID, host, port, "http")
+	related, err := m.Assets().TargetHoneypotRelatedAssets(taskID, host, port, "http", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1321,7 +1353,7 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	if serviceByAsset[sshID].ServiceName != "ssh" {
 		t.Fatalf("SSH normal control metadata missing: %+v", serviceByAsset[sshID])
 	}
-	aliasRelated, err := m.Assets().TargetHoneypotRelatedAssets(taskID, aliasHost, 8080, "http")
+	aliasRelated, err := m.Assets().TargetHoneypotRelatedAssets(taskID, aliasHost, 8080, "http", host)
 	if err != nil {
 		t.Fatal(err)
 	}
