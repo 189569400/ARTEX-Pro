@@ -74,6 +74,13 @@ type TaskTargetHoneypotLLMAssessmentHistoryItem struct {
 	AssessmentInput []byte
 }
 
+type TaskTargetHoneypotLLMAssessmentRetryCandidate struct {
+	ID      int64
+	RiskID  int64
+	TaskID  int64
+	Attempt int
+}
+
 type TaskTargetHoneypotRelatedAssessmentHistoryItem struct {
 	RiskID       int64
 	Port         int
@@ -562,6 +569,49 @@ func (d *DB) FailInterruptedTaskTargetHoneypotLLMAssessments() (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+func (d *DB) InterruptedTaskTargetHoneypotLLMAssessmentCandidates(afterID int64, limit int) ([]TaskTargetHoneypotLLMAssessmentRetryCandidate, error) {
+	if afterID < 0 || limit < 1 || limit > 256 {
+		return nil, fmt.Errorf("%w: invalid interrupted LLM assessment query", ErrTaskTargetHoneypotInvalid)
+	}
+	rows, err := d.Query(`
+		SELECT assessment.id, assessment.risk_id, assessment.task_id, assessment.attempt
+		FROM task_target_honeypot_llm_assessments assessment
+		JOIN task_target_honeypots risk
+		  ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
+		JOIN tasks task ON task.id=assessment.task_id AND task.deleted_at IS NULL
+		WHERE assessment.id>$1
+		  AND assessment.state='failed'
+		  AND assessment.failure_class=$2
+		  AND risk.status='suspected'
+		  AND task.anti_honeypot_enabled=true
+		  AND task.paused=false
+		  AND task.queued=false
+		  AND assessment.id=(
+			SELECT latest.id FROM task_target_honeypot_llm_assessments latest
+			WHERE latest.risk_id=assessment.risk_id
+			ORDER BY latest.id DESC LIMIT 1
+		  )
+		ORDER BY assessment.id ASC
+		LIMIT $3`, afterID, TaskTargetHoneypotLLMFailureInterrupted, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	candidates := make([]TaskTargetHoneypotLLMAssessmentRetryCandidate, 0, limit)
+	for rows.Next() {
+		var candidate TaskTargetHoneypotLLMAssessmentRetryCandidate
+		if err := rows.Scan(&candidate.ID, &candidate.RiskID, &candidate.TaskID, &candidate.Attempt); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return candidates, nil
 }
 
 func (d *DB) FailTaskTargetHoneypotLLMAssessmentWithReason(id int64, failureClass, failureReasonCode string, latencyMS int) error {

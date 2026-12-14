@@ -466,6 +466,9 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 	}
 	s.restoreTaskRuntimes()
 	if m.pg != nil {
+		s.goBackground(s.resumeInterruptedTargetHoneypotLLMAssessments)
+	}
+	if m.pg != nil {
 		s.goBackground(func() { s.runWindowGuard(s.ctx) })
 	}
 	s.goBackground(s.reconcileConcurrency)

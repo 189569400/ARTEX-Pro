@@ -1952,14 +1952,9 @@ func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
-	var summary targetHoneypotLLMSummary
-	if err := json.Unmarshal(payload, &summary); err != nil || validateTargetHoneypotLLMSummary(summary) != nil {
-		log.Printf("[target-honeypot-llm] retry assessment task=%d risk=%d has invalid stored input", taskID, riskID)
-		writeErr(w, http.StatusInternalServerError, "蜜罐 LLM 评估记录无效")
-		return
-	}
-	summaryHash, payload, err := targetHoneypotLLMSummaryHash(summary)
+	summary, summaryHash, payload, err := targetHoneypotLLMSummaryFromPayload(payload)
 	if err != nil {
+		log.Printf("[target-honeypot-llm] retry assessment task=%d risk=%d has invalid stored input", taskID, riskID)
 		writeErr(w, http.StatusInternalServerError, "蜜罐 LLM 评估记录无效")
 		return
 	}

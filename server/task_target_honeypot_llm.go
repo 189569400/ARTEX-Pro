@@ -29,8 +29,9 @@ const (
 	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v49"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
-	targetHoneypotLLMTimeout     = 4 * time.Minute
-	targetHoneypotLLMConcurrency = 3
+	targetHoneypotLLMTimeout                 = 4 * time.Minute
+	targetHoneypotLLMConcurrency             = 3
+	targetHoneypotInterruptedResumeBatchSize = 64
 	// Reasoning can consume output tokens before the model emits its constrained verdict.
 	targetHoneypotLLMMaxOutputTokens                      = 4096
 	targetHoneypotLLMMaxInputBytes                        = 256 << 10
@@ -1250,6 +1251,21 @@ func targetHoneypotLLMSummaryHash(summary targetHoneypotLLMSummary) (string, []b
 	return hex.EncodeToString(digest[:]), payload, nil
 }
 
+func targetHoneypotLLMSummaryFromPayload(payload []byte) (targetHoneypotLLMSummary, string, []byte, error) {
+	if len(payload) == 0 || len(payload) > targetHoneypotLLMMaxInputBytes {
+		return targetHoneypotLLMSummary{}, "", nil, errors.New("蜜罐 LLM 评估输入无效")
+	}
+	var summary targetHoneypotLLMSummary
+	if err := json.Unmarshal(payload, &summary); err != nil {
+		return targetHoneypotLLMSummary{}, "", nil, errors.New("蜜罐 LLM 评估输入无效")
+	}
+	hash, normalizedPayload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		return targetHoneypotLLMSummary{}, "", nil, err
+	}
+	return summary, hash, normalizedPayload, nil
+}
+
 func parseTargetHoneypotLLMOutput(text string, summary targetHoneypotLLMSummary) (targetHoneypotLLMOutput, error) {
 	if len(text) == 0 || len(text) > 16<<10 {
 		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonEmptyOrOversized, "蜜罐 LLM 输出长度无效")
@@ -1838,7 +1854,11 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	}
 	releaseSlot, acquired := s.acquireTargetHoneypotLLMSlot(base)
 	if !acquired {
-		s.failTargetHoneypotLLMAssessment(record, "provider_error", 0, "")
+		failureClass := "provider_error"
+		if errors.Is(base.Err(), context.Canceled) {
+			failureClass = db.TaskTargetHoneypotLLMFailureInterrupted
+		}
+		s.failTargetHoneypotLLMAssessment(record, failureClass, 0, "")
 		return
 	}
 	defer releaseSlot()
@@ -1915,6 +1935,9 @@ func targetHoneypotLLMAssessmentFailureClass(ctx context.Context, err error) str
 	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
 	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return db.TaskTargetHoneypotLLMFailureInterrupted
+	}
 	if errors.Is(err, errTargetHoneypotLLMInvalidOutput) {
 		return "invalid_output"
 	}
@@ -1938,7 +1961,7 @@ func (s *Server) retryTargetHoneypotLLMAssessmentAfterFailure(record *db.TaskTar
 		logTargetHoneypotLLMAssessmentFailure(record.RiskID, "retry_task_read_failed")
 		return
 	}
-	if task == nil || !task.AntiHoneypotEnabled {
+	if task == nil || !task.AntiHoneypotEnabled || task.Paused || task.Queued {
 		return
 	}
 	summaryHash, payload, err := targetHoneypotLLMSummaryHash(summary)
@@ -1960,6 +1983,106 @@ func (s *Server) retryTargetHoneypotLLMAssessmentAfterFailure(record *db.TaskTar
 	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(retry, summary, payload) }) {
 		s.failTargetHoneypotLLMAssessment(retry, "provider_unavailable", 0, "")
 	}
+}
+
+func (s *Server) resumeInterruptedTargetHoneypotLLMAssessments() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	candidates, err := s.m.pg.InterruptedTaskTargetHoneypotLLMAssessmentCandidates(0, targetHoneypotInterruptedResumeBatchSize)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(0, "interrupted_list_failed")
+		return
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	jobs := make(chan db.TaskTargetHoneypotLLMAssessmentRetryCandidate)
+	workersStarted := false
+	for i := 0; i < targetHoneypotLLMConcurrency; i++ {
+		if !s.goBackground(func() {
+			for candidate := range jobs {
+				s.retryInterruptedTargetHoneypotLLMAssessment(candidate)
+			}
+		}) {
+			break
+		}
+		workersStarted = true
+	}
+	if !workersStarted {
+		return
+	}
+	defer close(jobs)
+
+	afterID := int64(0)
+	for len(candidates) > 0 {
+		for _, candidate := range candidates {
+			afterID = candidate.ID
+			select {
+			case jobs <- candidate:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if len(candidates) < targetHoneypotInterruptedResumeBatchSize {
+			return
+		}
+		candidates, err = s.m.pg.InterruptedTaskTargetHoneypotLLMAssessmentCandidates(afterID, targetHoneypotInterruptedResumeBatchSize)
+		if err != nil {
+			logTargetHoneypotLLMAssessmentFailure(0, "interrupted_list_failed")
+			return
+		}
+	}
+}
+
+func (s *Server) retryInterruptedTargetHoneypotLLMAssessment(candidate db.TaskTargetHoneypotLLMAssessmentRetryCandidate) {
+	if s == nil || s.m == nil || s.m.pg == nil || candidate.ID <= 0 || candidate.TaskID <= 0 || candidate.RiskID <= 0 {
+		return
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	task, err := s.m.pg.GetTask(candidate.TaskID)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(candidate.RiskID, "retry_task_read_failed")
+		return
+	}
+	if task == nil || !task.AntiHoneypotEnabled || task.Paused || task.Queued {
+		return
+	}
+	if _, _, ok := s.targetHoneypotLLMProvider(candidate.TaskID); !ok {
+		return
+	}
+	storedPayload, err := s.m.pg.TaskTargetHoneypotLLMAssessmentInput(candidate.TaskID, candidate.ID)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(candidate.RiskID, "retry_input_read_failed")
+		return
+	}
+	summary, summaryHash, payload, err := targetHoneypotLLMSummaryFromPayload(storedPayload)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(candidate.RiskID, "retry_input_invalid")
+		return
+	}
+	retry, created, err := s.m.pg.RetryFailedTaskTargetHoneypotLLMAssessment(candidate.ID, db.TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: candidate.RiskID, TaskID: candidate.TaskID, SummaryHash: summaryHash,
+		RuleVersion: targetHoneypotLLMRuleVersion, PromptVersion: targetHoneypotLLMPromptVersion, AssessmentInput: payload,
+	})
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(candidate.RiskID, "retry_enqueue_failed")
+		return
+	}
+	if !created || retry == nil {
+		return
+	}
+	s.runTargetHoneypotLLMAssessment(retry, summary, payload)
 }
 
 func targetHoneypotLLMFormatRetryFeedback(err error) llm.Message {

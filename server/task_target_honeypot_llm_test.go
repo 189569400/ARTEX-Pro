@@ -2046,6 +2046,11 @@ func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 			}
 		})
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := targetHoneypotLLMAssessmentFailureClass(ctx, context.Canceled); got != db.TaskTargetHoneypotLLMFailureInterrupted {
+		t.Fatalf("shutdown cancellation failure class=%q, want %q", got, db.TaskTargetHoneypotLLMFailureInterrupted)
+	}
 }
 
 func TestTargetHoneypotLLMTimeoutProvidesLatencyHeadroom(t *testing.T) {
@@ -2106,5 +2111,29 @@ func TestTargetHoneypotAssessmentAutoRetryPolicy(t *testing.T) {
 				t.Fatalf("auto retry allowed=%t, want %t", got, test.wantRetry)
 			}
 		})
+	}
+}
+
+func TestTargetHoneypotLLMSummaryFromPayloadRevalidatesFrozenInput(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "tcp", Port: 443, SignalIDs: []string{"target_honeypot:service_observation"},
+		Confidence: "low", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+	}
+	hash, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, restoredHash, restoredPayload, err := targetHoneypotLLMSummaryFromPayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredHash != hash || !bytes.Equal(restoredPayload, payload) || restored.Port != summary.Port || restored.TransportProtocol != summary.TransportProtocol {
+		t.Fatalf("frozen input was not restored consistently: hash=%q restored=%+v", restoredHash, restored)
+	}
+	if _, _, _, err := targetHoneypotLLMSummaryFromPayload([]byte(`not-json`)); err == nil {
+		t.Fatal("malformed frozen input must be rejected")
+	}
+	if _, _, _, err := targetHoneypotLLMSummaryFromPayload(bytes.Repeat([]byte{'x'}, targetHoneypotLLMMaxInputBytes+1)); err == nil {
+		t.Fatal("oversized frozen input must be rejected")
 	}
 }
