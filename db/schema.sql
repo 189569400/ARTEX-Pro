@@ -1696,8 +1696,14 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed','interrupted')),
     failure_reason_code      TEXT NOT NULL DEFAULT '' CHECK (failure_reason_code IN ('','empty_or_oversized','invalid_json','ambiguous_json','invalid_fields','invalid_enums','invalid_signal_references','inconsistent_decision','insufficient_direct_evidence','unclassified_output')),
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at             TIMESTAMPTZ
 );
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+UPDATE task_target_honeypot_llm_assessments
+SET completed_at=updated_at
+WHERE completed_at IS NULL AND state IN ('displayed','accepted','rejected');
 ALTER TABLE task_target_honeypot_llm_assessments
     ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE task_target_honeypot_llm_assessments

@@ -227,6 +227,7 @@ export interface TaskTargetHoneypotList {
   total: number;
   total_all?: number;
   endpoint_summary?: TaskTargetHoneypotSummary | null;
+  evaluation_summary?: TaskTargetHoneypotEvaluationSummary | null;
   token_usage?: TaskTargetHoneypotTokenUsage[] | null;
 }
 
@@ -242,6 +243,23 @@ export interface TaskTargetHoneypotSummary {
   resolved: number;
   unmapped_records: number;
   out_of_scope_records: number;
+}
+
+export interface TaskTargetHoneypotEvaluationSummary {
+  labeled_endpoints: number;
+  positive_labels: number;
+  negative_labels: number;
+  honeypots_detected: number;
+  positive_as_normal: number;
+  normal_false_alarms: number;
+  normal_correct: number;
+  positive_abstentions: number;
+  negative_abstentions: number;
+  positive_unassessed: number;
+  negative_unassessed: number;
+  inconclusive_labels: number;
+  out_of_scope_labels: number;
+  unmapped_label_records: number;
 }
 
 export type TaskTargetHoneypotFilter = Exclude<keyof TaskTargetHoneypotSummary, "out_of_scope_records">;

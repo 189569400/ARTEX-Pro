@@ -504,7 +504,7 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 		UPDATE task_target_honeypot_llm_assessments
 			SET assessment=$2, confidence=$3, supporting_signal_ids=$4::jsonb, counter_signal_ids=$5::jsonb,
 				recommended_verification=$6, reason_code=$7, adversarial_analysis=$8, model_id=$9, latency_ms=$10,
-			failure_class='', state='displayed'
+				failure_class='', state='displayed', completed_at=now()
 		WHERE id=$1 AND state='shadow'
 		RETURNING `+taskTargetHoneypotLLMAssessmentCols,
 		id, result.Assessment, result.Confidence, string(supporting), string(counter),

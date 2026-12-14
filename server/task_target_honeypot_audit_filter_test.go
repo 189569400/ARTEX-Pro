@@ -59,10 +59,11 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 	s := &Server{m: &Manager{pg: pg, assets: assets, tasks: map[string]*Task{task.ID: task}}}
 
 	type result struct {
-		Items    []db.TaskTargetHoneypot      `json:"items"`
-		Total    int64                        `json:"total"`
-		AllTotal int64                        `json:"total_all"`
-		Summary  db.TaskTargetHoneypotSummary `json:"endpoint_summary"`
+		Items             []db.TaskTargetHoneypot                 `json:"items"`
+		Total             int64                                   `json:"total"`
+		AllTotal          int64                                   `json:"total_all"`
+		Summary           db.TaskTargetHoneypotSummary            `json:"endpoint_summary"`
+		EvaluationSummary *db.TaskTargetHoneypotEvaluationSummary `json:"evaluation_summary"`
 	}
 	read := func(filter string, page int) result {
 		t.Helper()
@@ -85,6 +86,9 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 		if response.Total != 3 || response.AllTotal != 4 || len(response.Items) != 1 ||
 			response.Summary.Observed != 4 || response.Summary.Suspicious != 3 || response.Summary.Candidates != 1 {
 			t.Fatalf("归档疑点分页或全量汇总不符：%+v", response)
+		}
+		if response.EvaluationSummary == nil || response.EvaluationSummary.LabeledEndpoints != 0 {
+			t.Fatalf("空人工标注评测汇总缺失或非零：%+v", response.EvaluationSummary)
 		}
 	}
 	seen := map[int64]struct{}{}

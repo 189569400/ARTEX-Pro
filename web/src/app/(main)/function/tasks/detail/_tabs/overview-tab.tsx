@@ -61,6 +61,7 @@ import type {
   TaskScopeRow,
   TaskSecurityEvent,
   TaskTargetHoneypot,
+  TaskTargetHoneypotEvaluationSummary,
   TaskTargetHoneypotFilter,
   TaskTargetHoneypotSummary,
   TaskTargetHoneypotTokenUsage,
@@ -669,6 +670,7 @@ function TaskTargetHoneypotsCard({
   taskId,
   risks,
   summary,
+  evaluationSummary,
   tokenUsage,
   search,
   enabled,
@@ -687,6 +689,7 @@ function TaskTargetHoneypotsCard({
   taskId: string;
   risks: TaskTargetHoneypot[];
   summary: TaskTargetHoneypotSummary | null;
+  evaluationSummary: TaskTargetHoneypotEvaluationSummary | null;
   tokenUsage: TaskTargetHoneypotTokenUsage[];
   enabled: boolean;
   page: number;
@@ -915,6 +918,50 @@ function TaskTargetHoneypotsCard({
           <p className="text-muted-foreground text-sm" role="status">
             {summary.out_of_scope_records} 条历史线索超出或无法核验任务授权端口范围；记录保留供审计，未纳入当前线索、端点统计或报告。
           </p>
+        )}
+        {evaluationSummary &&
+          (evaluationSummary.labeled_endpoints > 0 ||
+            evaluationSummary.inconclusive_labels > 0 ||
+            evaluationSummary.out_of_scope_labels > 0 ||
+            evaluationSummary.unmapped_label_records > 0) && (
+          <fieldset
+            className="rounded-lg border border-border bg-muted/10 px-3 py-2.5"
+          >
+            <legend className="sr-only">蜜罐人工标注评测</legend>
+            <p className="text-sm font-medium">人工标注评测</p>
+            <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+              <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2">
+                <p className="font-medium">蜜罐识别</p>
+                <p className="mt-1 text-muted-foreground">
+                  {evaluationSummary.honeypots_detected}/{evaluationSummary.positive_labels} 个阳性端点（
+                  {evaluationSummary.positive_labels > 0
+                    ? `${Math.round((evaluationSummary.honeypots_detected / evaluationSummary.positive_labels) * 100)}%`
+                    : "无阳性样本"}
+                  ）
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  判为正常 {evaluationSummary.positive_as_normal} · 弃权 {evaluationSummary.positive_abstentions} · 未评估 {evaluationSummary.positive_unassessed}
+                </p>
+              </div>
+              <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2">
+                <p className="font-medium">正常服务识别</p>
+                <p className="mt-1 text-muted-foreground">
+                  {evaluationSummary.normal_false_alarms} 个误报 / {evaluationSummary.negative_labels} 个阴性端点
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  判为正常 {evaluationSummary.normal_correct} · 弃权 {evaluationSummary.negative_abstentions} · 未评估 {evaluationSummary.negative_unassessed}
+                </p>
+              </div>
+            </div>
+            {(evaluationSummary.inconclusive_labels > 0 || evaluationSummary.out_of_scope_labels > 0 || evaluationSummary.unmapped_label_records > 0) && (
+              <p className="mt-2 text-muted-foreground text-xs">
+                人工结论不确定 {evaluationSummary.inconclusive_labels} · 超出任务端口范围 {evaluationSummary.out_of_scope_labels} · 无法映射 {evaluationSummary.unmapped_label_records}
+              </p>
+            )}
+            <p className="mt-2 text-muted-foreground text-xs">
+              仅统计当前任务内人工标注端点；未盲标时不能视为独立真值。弃权和未评估单独计数，不代表独立蜜罐批次上的泛化结果。
+            </p>
+          </fieldset>
         )}
         {tokenUsage.length > 0 && <HoneypotTokenUsage usage={tokenUsage} />}
         <div className="min-h-5" role="status" aria-live="polite">
@@ -1444,6 +1491,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
   const [targetHoneypotsAllTotal, setTargetHoneypotsAllTotal] = React.useState(0);
   const [targetHoneypotSummary, setTargetHoneypotSummary] = React.useState<TaskTargetHoneypotSummary | null>(null);
+  const [targetHoneypotEvaluationSummary, setTargetHoneypotEvaluationSummary] = React.useState<TaskTargetHoneypotEvaluationSummary | null>(null);
   const [targetHoneypotTokenUsage, setTargetHoneypotTokenUsage] = React.useState<TaskTargetHoneypotTokenUsage[]>([]);
   const [targetHoneypotsHandled, setTargetHoneypotsHandled] = React.useState(false);
   const [targetHoneypotFilter, setTargetHoneypotFilter] = React.useState<TaskTargetHoneypotFilter | null>(null);
@@ -1516,6 +1564,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setTargetHoneypotsTotal(response.total);
         setTargetHoneypotsAllTotal(response.allTotal);
         setTargetHoneypotSummary(response.summary);
+        setTargetHoneypotEvaluationSummary(response.evaluationSummary);
         setTargetHoneypotTokenUsage(response.tokenUsage);
       } catch (reason) {
         if (!controller.signal.aborted) {
@@ -1931,6 +1980,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           taskId={taskId}
           risks={targetHoneypots}
           summary={targetHoneypotSummary}
+          evaluationSummary={targetHoneypotEvaluationSummary}
           tokenUsage={targetHoneypotTokenUsage}
           search={targetHoneypotsSearch}
           enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}

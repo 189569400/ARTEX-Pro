@@ -437,6 +437,7 @@ export const api = {
       total: r.total ?? 0,
       allTotal: r.total_all ?? r.total ?? 0,
       summary: r.endpoint_summary ?? null,
+      evaluationSummary: r.evaluation_summary ?? null,
       tokenUsage: arr(r.token_usage),
     }));
   },

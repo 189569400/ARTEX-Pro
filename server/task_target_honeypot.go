@@ -1886,6 +1886,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
 	}
 	var tokenUsage []db.TaskTargetHoneypotTokenUsage
+	var evaluationSummary *db.TaskTargetHoneypotEvaluationSummary
 	if includeSummary {
 		tokenUsage, err = pg.TaskTargetHoneypotTokenTotals(taskID)
 		if err != nil {
@@ -1893,6 +1894,13 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 			writeTaskTargetHoneypotReadError(w, err, "Token 用量")
 			return
 		}
+		evaluation, evaluationErr := pg.TaskTargetHoneypotEvaluation(taskID)
+		if evaluationErr != nil {
+			log.Printf("[target-honeypot] task %d evaluation summary lookup failed: %v", taskID, evaluationErr)
+			writeTaskTargetHoneypotReadError(w, evaluationErr, "人工标注评测")
+			return
+		}
+		evaluationSummary = &evaluation
 	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
@@ -1919,6 +1927,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		"total":                      total,
 		"total_all":                  allTotal,
 		"endpoint_summary":           summary,
+		"evaluation_summary":         evaluationSummary,
 		"token_usage":                tokenUsage,
 	})
 }

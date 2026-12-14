@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,6 +25,23 @@ type TaskTargetHoneypotSummary struct {
 	Resolved     int `json:"resolved"`
 	Unmapped     int `json:"unmapped_records"`
 	OutOfScope   int `json:"out_of_scope_records"`
+}
+
+type TaskTargetHoneypotEvaluationSummary struct {
+	LabeledEndpoints     int `json:"labeled_endpoints"`
+	PositiveLabels       int `json:"positive_labels"`
+	NegativeLabels       int `json:"negative_labels"`
+	HoneypotsDetected    int `json:"honeypots_detected"`
+	PositiveAsNormal     int `json:"positive_as_normal"`
+	NormalFalseAlarms    int `json:"normal_false_alarms"`
+	NormalCorrect        int `json:"normal_correct"`
+	PositiveAbstentions  int `json:"positive_abstentions"`
+	NegativeAbstentions  int `json:"negative_abstentions"`
+	PositiveUnassessed   int `json:"positive_unassessed"`
+	NegativeUnassessed   int `json:"negative_unassessed"`
+	InconclusiveLabels   int `json:"inconclusive_labels"`
+	OutOfScopeLabels     int `json:"out_of_scope_labels"`
+	UnmappedLabelRecords int `json:"unmapped_label_records"`
 }
 
 type TaskTargetHoneypotTokenUsage struct {
@@ -71,6 +89,133 @@ func (d *DB) TaskTargetHoneypotTokenTotals(taskID int64) ([]TaskTargetHoneypotTo
 func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, map[int64]TaskTargetHoneypotReviewAudit, error) {
 	summary, reviews, _, err := d.TaskTargetHoneypotAuditFiltered(taskID, "")
 	return summary, reviews, err
+}
+
+// TaskTargetHoneypotEvaluation summarizes model results against the latest
+// endpoint-level human labels. Abstentions and missing results stay visible so
+// they cannot disappear from the positive-label detection denominator.
+func (d *DB) TaskTargetHoneypotEvaluation(taskID int64) (TaskTargetHoneypotEvaluationSummary, error) {
+	var summary TaskTargetHoneypotEvaluationSummary
+	if taskID <= 0 {
+		return summary, fmt.Errorf("%w: invalid honeypot evaluation task", ErrTaskTargetHoneypotInvalid)
+	}
+	portPolicy, err := d.TaskPortPolicy(taskID)
+	if err != nil {
+		return summary, err
+	}
+	rows, err := d.Query(`
+		WITH latest_review AS (
+			SELECT DISTINCT ON (review.asset_id, review.target_port, review.target_scheme)
+				review.id, review.task_id, review.asset_id, review.target_port, review.target_scheme,
+				review.verdict, review.reviewed_at
+			FROM task_target_honeypot_operator_reviews review
+				WHERE review.task_id=$1
+			ORDER BY review.asset_id, review.target_port, review.target_scheme,
+				review.reviewed_at DESC, review.id DESC
+		)
+		SELECT review.id, review.asset_id, review.target_port, review.target_scheme, review.verdict,
+			review.reviewed_at, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
+			COALESCE(model.assessment,'')
+		FROM latest_review review
+		LEFT JOIN assets asset ON asset.id=review.asset_id AND review.task_id=ANY(asset.task_ids)
+		LEFT JOIN LATERAL (
+			SELECT CASE
+				WHEN assessment.completed_at IS NOT NULL
+				 AND assessment.completed_at<=review.reviewed_at
+				 AND assessment.state IN ('displayed','accepted','rejected')
+				THEN assessment.assessment
+				ELSE ''
+			END AS assessment
+			FROM task_target_honeypot_llm_assessments assessment
+			JOIN task_target_honeypots risk ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
+			WHERE assessment.task_id=review.task_id AND risk.asset_id=review.asset_id
+			  AND risk.target_port=review.target_port AND risk.target_scheme=review.target_scheme
+			  AND assessment.created_at<=review.reviewed_at
+			ORDER BY assessment.created_at DESC, assessment.id DESC
+			LIMIT 1
+		) model ON TRUE
+		ORDER BY review.reviewed_at DESC, review.id DESC`, taskID)
+	if err != nil {
+		return summary, err
+	}
+	defer rows.Close()
+
+	type endpoint struct {
+		host, scheme string
+		port         int64
+	}
+	seen := make(map[endpoint]struct{})
+	for rows.Next() {
+		var reviewID, assetID int64
+		var port sql.NullInt64
+		var scheme, verdict, assetURL, domain, ip, assessment string
+		var reviewedAt time.Time
+		if err := rows.Scan(&reviewID, &assetID, &port, &scheme, &verdict, &reviewedAt, &assetURL, &domain, &ip, &assessment); err != nil {
+			return summary, err
+		}
+		if !port.Valid || port.Int64 < 1 || port.Int64 > 65535 {
+			summary.UnmappedLabelRecords++
+			continue
+		}
+		host := targetHoneypotAssetHostKey(assetURL, domain, ip)
+		if host == "" {
+			summary.UnmappedLabelRecords++
+			continue
+		}
+		key := endpoint{host: host, scheme: scheme, port: port.Int64}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if portPolicy.Explicit() && !portPolicy.Allows(int(port.Int64)) {
+			summary.OutOfScopeLabels++
+			continue
+		}
+		switch verdict {
+		case TaskTargetHoneypotOperatorReviewInconclusive:
+			summary.InconclusiveLabels++
+			continue
+		case TaskTargetHoneypotOperatorReviewConfirmed:
+			summary.PositiveLabels++
+		case TaskTargetHoneypotOperatorReviewFalsePositive:
+			summary.NegativeLabels++
+		default:
+			summary.UnmappedLabelRecords++
+			continue
+		}
+		positive := verdict == TaskTargetHoneypotOperatorReviewConfirmed
+		switch assessment {
+		case "suspected", "confirmed_honeypot":
+			if positive {
+				summary.HoneypotsDetected++
+			} else {
+				summary.NormalFalseAlarms++
+			}
+		case "normal":
+			if positive {
+				summary.PositiveAsNormal++
+			} else {
+				summary.NormalCorrect++
+			}
+		case "needs_verification", "inconclusive":
+			if positive {
+				summary.PositiveAbstentions++
+			} else {
+				summary.NegativeAbstentions++
+			}
+		default:
+			if positive {
+				summary.PositiveUnassessed++
+			} else {
+				summary.NegativeUnassessed++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return summary, err
+	}
+	summary.LabeledEndpoints = summary.PositiveLabels + summary.NegativeLabels
+	return summary, nil
 }
 
 // TaskTargetHoneypotAuditFiltered uses the same endpoint rules for counts and filters.
