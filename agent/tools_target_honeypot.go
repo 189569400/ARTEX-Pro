@@ -184,7 +184,7 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		"普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试两次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试两次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。离线核验子意图不会获得此工具。",
+		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试 %d 次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
@@ -342,7 +342,7 @@ func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target
 const (
 	maxTargetHoneypotProbeResults    = 24
 	maxTargetHoneypotProbeBody       = 1024
-	maxTargetHoneypotServiceAttempts = 2
+	maxTargetHoneypotServiceAttempts = db.MaxTaskTargetHoneypotProbeAttempts
 	maxTargetHoneypotPathAttempts    = 2
 )
 

@@ -1645,7 +1645,7 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_sta
     CHECK (probe_status IN ('not_applicable','pending','running','observed','no_response','failed'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_attempts_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_attempts_check
-    CHECK (probe_attempts BETWEEN 0 AND 2);
+    CHECK (probe_attempts BETWEEN 0 AND 3);
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_error_class_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_error_class_check
     CHECK (probe_error_class IN (

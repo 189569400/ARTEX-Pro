@@ -27,6 +27,7 @@ const (
 	TaskTargetHoneypotProbeErrorResponse          = "probe_response_error"
 	TaskTargetHoneypotProbeErrorCoveragePersist   = "coverage_persist_failed"
 	TaskTargetHoneypotProbeErrorInterrupted       = "probe_interrupted"
+	MaxTaskTargetHoneypotProbeAttempts            = 3
 	maxTaskTargetHoneypotPageSize                 = 100
 	maxTaskTargetHoneypotAssetFilter              = 200
 

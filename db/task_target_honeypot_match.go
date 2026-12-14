@@ -265,8 +265,8 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
-		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND 2
-		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID).
+		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND $4
+		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).
 		Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
 			&target.Port, &target.Scheme, &target.ApplicationProtocol)
 	if err == sql.ErrNoRows {
@@ -372,8 +372,8 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.task_id=task.id AND risk.asset_id=asset.id
 		  AND risk.signal='service_observation' AND risk.probe_status='running'
-		  AND risk.probe_attempts >= 2 AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'`,
-		taskID, intentID, TaskTargetHoneypotProbeErrorInterrupted); err != nil {
+		  AND risk.probe_attempts >= $4 AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'`,
+		taskID, intentID, TaskTargetHoneypotProbeErrorInterrupted, MaxTaskTargetHoneypotProbeAttempts); err != nil {
 		return nil, afterRiskID, err
 	}
 	rows, err := s.db.Query(`
@@ -392,11 +392,11 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		  AND ((intent.payload->>'target_honeypot_risk_id' IS NOT NULL
 		        AND intent.payload->>'target_honeypot_risk_id'=risk.id::text)
 		       OR (intent.payload->>'target_honeypot_risk_id' IS NULL
-		           AND risk.signal='service_observation' AND risk.probe_attempts < 2
+		           AND risk.signal='service_observation' AND risk.probe_attempts < $4
 		           AND (risk.probe_status IN ('pending','failed')
 		                OR (risk.probe_status='running' AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'))))
-		ORDER BY risk.id
-		LIMIT $4`, taskID, intentID, afterRiskID, limit)
+			ORDER BY risk.id
+			LIMIT $5`, taskID, intentID, afterRiskID, MaxTaskTargetHoneypotProbeAttempts, limit)
 	if err != nil {
 		return nil, afterRiskID, err
 	}
@@ -470,7 +470,7 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 			JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 			WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 			  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
-			  AND risk.probe_attempts < 2
+			  AND risk.probe_attempts < $4
 			  AND (risk.probe_status IN ('pending','failed')
 			       OR (risk.probe_status='running' AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'))
 			FOR UPDATE OF risk SKIP LOCKED
@@ -482,7 +482,7 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 			WHERE risk.id=candidate.id
 			RETURNING risk.probe_attempts
 		)
-		SELECT probe_attempts FROM claimed`, taskID, intentID, riskID).Scan(&attempt)
+		SELECT probe_attempts FROM claimed`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).Scan(&attempt)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -492,7 +492,7 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 // FinishTaskTargetHoneypotProbe stores only a fixed coverage result. The attempt
 // token prevents a stale Runner response from overwriting a later retry.
 func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int64, attempt int, status, errorClass string) error {
-	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 || attempt < 1 || attempt > 2 {
+	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 || attempt < 1 || attempt > MaxTaskTargetHoneypotProbeAttempts {
 		return fmt.Errorf("task, intent, risk, attempt and asset store are required")
 	}
 	if status != "observed" && status != "no_response" && status != "failed" {

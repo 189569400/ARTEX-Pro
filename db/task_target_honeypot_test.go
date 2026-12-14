@@ -1511,11 +1511,31 @@ func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) 
 	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || matched {
 		t.Fatalf("stale active attempt resolved: matched=%v err=%v", matched, err)
 	}
+	candidates, err = assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil || len(candidates) != 1 || candidates[0].RiskID != riskID {
+		t.Fatalf("stale second attempt should be retryable: candidates=%+v err=%v", candidates, err)
+	}
+	attempt, err = assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID)
+	if err != nil || attempt != 3 {
+		t.Fatalf("claim final retry=%d, err=%v; want third attempt", attempt, err)
+	}
+	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || !matched {
+		t.Fatalf("resolve third active attempt: matched=%v err=%v", matched, err)
+	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_started_at=NOW()-INTERVAL '6 minutes' WHERE id=$1`, riskID); err != nil {
+		t.Fatalf("age the final active attempt: %v", err)
+	}
+	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || matched {
+		t.Fatalf("stale final attempt resolved: matched=%v err=%v", matched, err)
+	}
 	if candidates, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64); err != nil || len(candidates) != 0 {
 		t.Fatalf("exhausted stale attempt remained claimable: candidates=%d err=%v", len(candidates), err)
 	}
 	finished, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, riskID))
 	if err != nil || finished.ProbeStatus != "failed" || finished.ProbeErrorClass != TaskTargetHoneypotProbeErrorInterrupted {
 		t.Fatalf("stale attempt classification=%+v err=%v; want probe_interrupted", finished, err)
+	}
+	if attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID); err != nil || attempt != 0 {
+		t.Fatalf("claim after retry limit=%d, err=%v; want no further attempts", attempt, err)
 	}
 }
