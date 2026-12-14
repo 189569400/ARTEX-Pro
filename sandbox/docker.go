@@ -1145,6 +1145,9 @@ func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillS
 		"--memory", s.cfg.Memory,
 		"--memory-swap", s.cfg.Memory,
 		"--cpus", s.cfg.CPU,
+		"--log-driver", "local",
+		"--log-opt", "max-size=10m",
+		"--log-opt", "max-file=3",
 		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
 		"--tmpfs", "/workspace:rw,nosuid,nodev,mode=0777,size=512m",
 		// Override the shared image VOLUME so Runners get no persistent data volume.

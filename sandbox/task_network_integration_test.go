@@ -84,7 +84,8 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		}
 		args := []string{"run", "--detach", "--rm", "--pull=never", "--network", network, "--name", name,
 			"--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m"}
+			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m",
+			"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3"}
 		args = append(args, labels...)
 		args = append(args, "--entrypoint", "timeout", image, "120")
 		id := run(ctx, append(args, command...)...)
@@ -189,6 +190,13 @@ sys.exit(0 if status == 200 else 24)`
 		limits := run(ctx, "container", "inspect", "--format", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", id)
 		if limits != fmt.Sprintf("%d|%d", 64<<20, 64<<20) {
 			t.Fatalf("container memory and swap limits = %q, want both at 64 MiB", limits)
+		}
+		logging := run(ctx, "container", "inspect", "--format", "{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config \"max-size\"}}|{{index .HostConfig.LogConfig.Config \"max-file\"}}", id)
+		if logging != "local|10m|3" {
+			t.Fatalf("container log limits = %q, want local|10m|3", logging)
+		}
+		if logs := run(ctx, "container", "logs", id); !strings.Contains(logs, "HEAD /") {
+			t.Fatalf("container logs are not readable via Docker: %s", logs)
 		}
 	}
 	cfg := testConfig()
