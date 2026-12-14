@@ -433,7 +433,7 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     return { label: "疑似蜜罐 · 证据不足", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (risk.status === "suspected" && risk.llm_assessment?.assessment === "suspected") {
-    return { label: "疑似蜜罐 · 待核验", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (
     risk.status === "suspected" &&
