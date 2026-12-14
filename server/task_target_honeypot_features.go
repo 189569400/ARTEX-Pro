@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v10"
-	targetHoneypotFeatureSchemaVersion    = 10
+	targetHoneypotFeatureVersion          = "v11"
+	targetHoneypotFeatureSchemaVersion    = 11
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -226,6 +226,12 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 			left.ResponseContentClass != "" && left.ResponseContentClass == right.ResponseContentClass &&
 			targetHoneypotFeatureHashMatch(left.ResponseShapeSHA256, right.ResponseShapeSHA256),
 			"tcp.response_shape_match", 2)
+		add(shapeContextMatches && left.ResponseHashFull && right.ResponseHashFull &&
+			left.ResponseBytes >= 4 && left.ResponseBytes <= 7 && right.ResponseBytes >= 4 && right.ResponseBytes <= 7 &&
+			left.ResponseLengthBucket != "" && left.ResponseLengthBucket == right.ResponseLengthBucket &&
+			left.ResponseContentClass == "text" && right.ResponseContentClass == "text" &&
+			targetHoneypotFeatureHashMatch(left.ResponseShapeSHA256, right.ResponseShapeSHA256),
+			"tcp.response_short_text_shape_match", 1)
 		add(shapeContextMatches && left.ResponsePhase != "" && left.ResponsePhase == right.ResponsePhase &&
 			left.ResponseTermination != "" && left.ResponseTermination == right.ResponseTermination,
 			"tcp.response_termination_match", 1)
@@ -506,7 +512,7 @@ func validTargetHoneypotFeatureMatchKind(value string) bool {
 		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_body_structure_similar", "http.response_text_shape_match", "http.response_header_shape_similar", "http.response_header_value_shape_match", "http.set_cookie_shape_match", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
-		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
+		"tcp.response_short_text_shape_match", "tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
 		"tcp.response_shape_match", "tcp.response_termination_match", "tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
 		"asset.technology_overlap":
 		return true
@@ -982,7 +988,7 @@ func targetHoneypotTCPResponseTermination(value string) string {
 }
 
 func targetHoneypotTCPResponseShape(response []byte) (string, string, string) {
-	if len(response) < 8 || len(response) > targetHoneypotFeatureHashByteLimit {
+	if len(response) < 4 || len(response) > targetHoneypotFeatureHashByteLimit {
 		return "", "", ""
 	}
 	responseBytes := len(response)
@@ -1026,6 +1032,9 @@ func targetHoneypotTCPResponseShape(response []byte) (string, string, string) {
 		contentClass = "binary"
 	}
 	lengthBucket := targetHoneypotTCPResponseLengthBucket(responseBytes)
+	if responseBytes <= 7 && contentClass != "text" {
+		return "", contentClass, lengthBucket
+	}
 	var shape strings.Builder
 	shape.Grow(min(len(classes), targetHoneypotTCPResponseShapeLimit))
 	for start := 0; start < len(classes); {

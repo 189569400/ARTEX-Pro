@@ -360,6 +360,9 @@ func TestTargetHoneypotReviewedFeatureRequiresReusableAnchor(t *testing.T) {
 	if !targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_match"}) {
 		t.Fatal("dynamic body structure did not qualify as a reusable feature anchor")
 	}
+	if targetHoneypotReviewedFeatureHasAnchor([]string{"tcp.response_short_text_shape_match"}) {
+		t.Fatal("short TCP text shape alone qualified as a reusable feature anchor")
+	}
 	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_similar"}) {
 		t.Fatal("HTML near-match alone qualified as a reviewed sample anchor")
 	}
@@ -529,6 +532,15 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 
 	baseSnapshot.SchemaVersion = 11
+	currentV11Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, currentV11Snapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("v11 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 12
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -792,8 +804,40 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 		t.Fatalf("truncated TCP response was fingerprinted: %+v", truncated.TCP)
 	}
 	short := makeVector("PONG\r\n", "banner", &applicationRequestSent, false)
-	if short.TCP.ResponseShapeSHA256 != "" {
-		t.Fatalf("short TCP response was fingerprinted: %+v", short.TCP)
+	if short.TCP.ResponseShapeSHA256 == "" || short.TCP.ResponseContentClass != "text" {
+		t.Fatalf("short TCP text response did not receive a bounded shape: %+v", short.TCP)
+	}
+
+	shortLeft := makeVector("E-1\r\n", "banner", &applicationRequestSent, false)
+	shortRight := makeVector("E-9\r\n", "banner", &applicationRequestSent, false)
+	if shortLeft.TCP.ResponseShapeSHA256 != shortRight.TCP.ResponseShapeSHA256 {
+		t.Fatal("dynamic short text responses did not normalize to the same shape")
+	}
+	shortKinds, shortScore := targetHoneypotFeatureSnapshotSimilarity(shortLeft, shortRight)
+	if !containsTestString(shortKinds, "tcp.response_short_text_shape_match") ||
+		containsTestString(shortKinds, "tcp.response_shape_match") || shortScore != 2 ||
+		targetHoneypotReviewedFeatureHasAnchor(shortKinds) ||
+		!validTargetHoneypotFeatureMatchKind("tcp.response_short_text_shape_match") {
+		t.Fatalf("short TCP text shape must stay a weak, non-anchor match: kinds=%v score=%d", shortKinds, shortScore)
+	}
+	wrongShortRequest := makeVector("E-9\r\n", "banner", &requested, false)
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(shortLeft, wrongShortRequest); containsTestString(kinds, "tcp.response_short_text_shape_match") {
+		t.Fatalf("short TCP text shapes with different request contexts matched: %v", kinds)
+	}
+	wrongShortProbe := makeVector("E-9\r\n", "tls", &applicationRequestSent, false)
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(shortLeft, wrongShortProbe); containsTestString(kinds, "tcp.response_short_text_shape_match") {
+		t.Fatalf("short TCP text shapes with different probes matched: %v", kinds)
+	}
+	binaryShort := makeVector(string([]byte{1, 2, 3, 4, 5}), "banner", &applicationRequestSent, false)
+	if binaryShort.TCP.ResponseShapeSHA256 != "" {
+		t.Fatalf("short binary response received a text shape: %+v", binaryShort.TCP)
+	}
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(shortLeft, binaryShort); containsTestString(kinds, "tcp.response_short_text_shape_match") {
+		t.Fatalf("short binary response matched a short text shape: %v", kinds)
+	}
+	truncatedShort := makeVector("E-9\r\n", "banner", &applicationRequestSent, true)
+	if truncatedShort.TCP.ResponseShapeSHA256 != "" {
+		t.Fatalf("truncated short TCP response was fingerprinted: %+v", truncatedShort.TCP)
 	}
 }
 
@@ -883,7 +927,7 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
 	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
-	for _, expected := range []string{"v1 至 v10", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
+	for _, expected := range []string{"v1 至 v11", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

@@ -213,7 +213,7 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for version := 7; version <= 10; version++ {
+	for version := 7; version <= 11; version++ {
 		featureVersion := fmt.Sprintf("v%d", version)
 		features := []byte(fmt.Sprintf(`{"schema_version":%d,"endpoint":{"port":9200},"http":{"response_text_shape_sha256":"fingerprint-%d"}}`, version, version))
 		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
@@ -251,7 +251,8 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 7`) ||
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 8`) ||
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 9`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 10`) {
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 10`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 11`) {
 		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
 	}
 	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
