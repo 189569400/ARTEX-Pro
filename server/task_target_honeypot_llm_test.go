@@ -60,6 +60,38 @@ func TestTargetHoneypotLLMAssessmentSlotsBoundConcurrency(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotLLMAssessmentPendingQueueIsBounded(t *testing.T) {
+	server := &Server{}
+	for i := 0; i < targetHoneypotLLMPendingLimit; i++ {
+		if !server.acquireTargetHoneypotLLMPending(context.Background()) {
+			t.Fatalf("pending slot %d was unexpectedly unavailable", i+1)
+		}
+	}
+	if got := len(server.targetHoneypotLLMPending); got != targetHoneypotLLMPendingLimit {
+		t.Fatalf("pending queue size=%d want=%d", got, targetHoneypotLLMPendingLimit)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if server.acquireTargetHoneypotLLMPending(canceled) {
+		t.Fatal("pending queue accepted an assessment with a canceled context")
+	}
+	for i := 0; i < targetHoneypotLLMPendingLimit; i++ {
+		server.releaseTargetHoneypotLLMPending()
+	}
+	if !server.acquireTargetHoneypotLLMPending(context.Background()) {
+		t.Fatal("released pending slot was not reusable")
+	}
+	server.releaseTargetHoneypotLLMPending()
+
+	serverCtx, stopServer := context.WithCancel(context.Background())
+	stopServer()
+	stoppedServer := &Server{ctx: serverCtx}
+	if stoppedServer.acquireTargetHoneypotLLMPending(context.Background()) {
+		stoppedServer.releaseTargetHoneypotLLMPending()
+		t.Fatal("shutting down server accepted a pending assessment")
+	}
+}
+
 func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(func(llm.StreamEvent, error) bool) {}
 }

@@ -31,6 +31,7 @@ const (
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                 = 4 * time.Minute
 	targetHoneypotLLMConcurrency             = 3
+	targetHoneypotLLMPendingLimit            = 64
 	targetHoneypotInterruptedResumeBatchSize = 64
 	// Reasoning can consume output tokens before the model emits its constrained verdict.
 	targetHoneypotLLMMaxOutputTokens                      = 4096
@@ -1642,7 +1643,7 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 	if !created || record == nil {
 		return
 	}
-	s.goBackground(func() { s.runTargetHoneypotLLMAssessment(record, summary, payload) })
+	s.scheduleTargetHoneypotLLMAssessment(record, summary, payload)
 }
 
 func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLLMSummary) []targetHoneypotReviewedCase {
@@ -1845,7 +1846,14 @@ func logTargetHoneypotLLMAssessmentFailure(riskID int64, failureClass string) {
 }
 
 func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLMAssessment, summary targetHoneypotLLMSummary, payload []byte) {
+	s.runTargetHoneypotLLMAssessmentWithPending(record, summary, payload, false)
+}
+
+func (s *Server) runTargetHoneypotLLMAssessmentWithPending(record *db.TaskTargetHoneypotLLMAssessment, summary targetHoneypotLLMSummary, payload []byte, pending bool) {
 	if s == nil || s.m == nil || s.m.pg == nil || record == nil {
+		if pending && s != nil {
+			s.releaseTargetHoneypotLLMPending()
+		}
 		return
 	}
 	base := s.ctx
@@ -1853,6 +1861,9 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 		base = context.Background()
 	}
 	releaseSlot, acquired := s.acquireTargetHoneypotLLMSlot(base)
+	if pending {
+		s.releaseTargetHoneypotLLMPending()
+	}
 	if !acquired {
 		failureClass := "provider_error"
 		if errors.Is(base.Err(), context.Canceled) {
@@ -1861,7 +1872,12 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 		s.failTargetHoneypotLLMAssessment(record, failureClass, 0, "")
 		return
 	}
-	defer releaseSlot()
+	slotHeld := true
+	defer func() {
+		if slotHeld {
+			releaseSlot()
+		}
+	}()
 	provider, cfg, ok := s.targetHoneypotLLMProvider(record.TaskID)
 	if !ok || provider == nil {
 		s.failTargetHoneypotLLMAssessment(record, "provider_unavailable", 0, "")
@@ -1883,6 +1899,8 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	if err != nil {
 		failureClass := targetHoneypotLLMAssessmentFailureClass(ctx, err)
 		s.failTargetHoneypotLLMAssessment(record, failureClass, latency, targetHoneypotLLMOutputFailureReason(err))
+		releaseSlot()
+		slotHeld = false
 		s.retryTargetHoneypotLLMAssessmentAfterFailure(record, summary, failureClass)
 		return
 	}
@@ -1926,6 +1944,68 @@ func (s *Server) acquireTargetHoneypotLLMSlot(ctx context.Context) (func(), bool
 	case <-ctx.Done():
 		return nil, false
 	}
+}
+
+func (s *Server) acquireTargetHoneypotLLMPending(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	s.targetHoneypotLLMPendingOnce.Do(func() {
+		s.targetHoneypotLLMPending = make(chan struct{}, targetHoneypotLLMPendingLimit)
+	})
+	var serverDone <-chan struct{}
+	if s.ctx != nil {
+		if s.ctx.Err() != nil {
+			return false
+		}
+		serverDone = s.ctx.Done()
+	}
+	select {
+	case s.targetHoneypotLLMPending <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-serverDone:
+		return false
+	}
+}
+
+func (s *Server) releaseTargetHoneypotLLMPending() {
+	if s == nil {
+		return
+	}
+	s.targetHoneypotLLMPendingOnce.Do(func() {
+		s.targetHoneypotLLMPending = make(chan struct{}, targetHoneypotLLMPendingLimit)
+	})
+	<-s.targetHoneypotLLMPending
+}
+
+func (s *Server) scheduleTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLMAssessment, summary targetHoneypotLLMSummary, payload []byte) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || record == nil {
+		return false
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.acquireTargetHoneypotLLMPending(ctx) {
+		s.failTargetHoneypotLLMAssessment(record, db.TaskTargetHoneypotLLMFailureInterrupted, 0, "")
+		return false
+	}
+	if !s.goBackground(func() {
+		s.runTargetHoneypotLLMAssessmentWithPending(record, summary, payload, true)
+	}) {
+		s.releaseTargetHoneypotLLMPending()
+		s.failTargetHoneypotLLMAssessment(record, db.TaskTargetHoneypotLLMFailureInterrupted, 0, "")
+		return false
+	}
+	return true
 }
 
 func targetHoneypotLLMAssessmentFailureClass(ctx context.Context, err error) string {
@@ -1980,9 +2060,7 @@ func (s *Server) retryTargetHoneypotLLMAssessmentAfterFailure(record *db.TaskTar
 	if !created || retry == nil {
 		return
 	}
-	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(retry, summary, payload) }) {
-		s.failTargetHoneypotLLMAssessment(retry, "provider_unavailable", 0, "")
-	}
+	s.scheduleTargetHoneypotLLMAssessment(retry, summary, payload)
 }
 
 func (s *Server) resumeInterruptedTargetHoneypotLLMAssessments() {
@@ -2082,7 +2160,7 @@ func (s *Server) retryInterruptedTargetHoneypotLLMAssessment(candidate db.TaskTa
 	if !created || retry == nil {
 		return
 	}
-	s.runTargetHoneypotLLMAssessment(retry, summary, payload)
+	s.scheduleTargetHoneypotLLMAssessment(retry, summary, payload)
 }
 
 func targetHoneypotLLMFormatRetryFeedback(err error) llm.Message {

@@ -1970,10 +1970,7 @@ func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *
 		writeErr(w, http.StatusConflict, "该蜜罐线索没有可重试的失败评估，或已达到重试上限")
 		return
 	}
-	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(record, summary, payload) }) {
-		if err := pg.FailTaskTargetHoneypotLLMAssessment(record.ID, "provider_unavailable", 0); err != nil {
-			logTargetHoneypotLLMAssessmentFailure(riskID, "record_failed")
-		}
+	if !s.scheduleTargetHoneypotLLMAssessment(record, summary, payload) {
 		writeErr(w, http.StatusServiceUnavailable, "服务正在关闭，无法启动 LLM 评估")
 		return
 	}

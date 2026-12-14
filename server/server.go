@@ -82,10 +82,12 @@ type Server struct {
 	// never snapshot the enabled policy after its runner readiness check was skipped.
 	antiHoneypotMu sync.Mutex
 
-	targetHoneypotFactLocksMu sync.Mutex
-	targetHoneypotFactLocks   map[int64]*targetHoneypotFactLock
-	targetHoneypotLLMSlotsMu  sync.Once
-	targetHoneypotLLMSlots    chan struct{}
+	targetHoneypotFactLocksMu    sync.Mutex
+	targetHoneypotFactLocks      map[int64]*targetHoneypotFactLock
+	targetHoneypotLLMSlotsMu     sync.Once
+	targetHoneypotLLMSlots       chan struct{}
+	targetHoneypotLLMPendingOnce sync.Once
+	targetHoneypotLLMPending     chan struct{}
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
