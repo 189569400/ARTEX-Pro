@@ -281,12 +281,16 @@ def evaluate(labels, outcomes, split):
     known_total = h["total"] + n["total"]
     missing = sum(c["missing"] for c in by_truth.values())
     known_cases = [case for case in selected if case["truth"] in {"honeypot", "normal"}]
-    known_groups = {case["group"] for case in known_cases}
+    source_groups_by_class = {
+        truth: len({case["group"] for case in known_cases if case["truth"] == truth})
+        for truth in ("honeypot", "normal")
+    }
     holdout_blockers = [
         reason for reason, blocked in (
             ("development_split", split != "holdout"),
             ("insufficient_cases_per_class", min(h["total"], n["total"]) < MINIMUM_HOLDOUT_PER_CLASS),
-            ("insufficient_source_groups", len(known_groups) < MINIMUM_HOLDOUT_GROUPS),
+            ("insufficient_honeypot_source_groups", source_groups_by_class["honeypot"] < MINIMUM_HOLDOUT_GROUPS),
+            ("insufficient_normal_source_groups", source_groups_by_class["normal"] < MINIMUM_HOLDOUT_GROUPS),
             ("unverified_truth", any(case["truth_source"] != "operator_verified" for case in known_cases)),
             ("incomplete_observation", h["observed"] + n["observed"] != known_total),
             ("missing_outcomes", missing != 0),
@@ -300,6 +304,7 @@ def evaluate(labels, outcomes, split):
         "split": split,
         "cases": len(selected),
         "groups": len({case["group"] for case in selected}),
+        "source_groups_by_class": source_groups_by_class,
         "truth_sources": dict(sources),
         "case_counts": {key: c["total"] for key, c in by_truth.items()},
         "missing_outcomes": missing,

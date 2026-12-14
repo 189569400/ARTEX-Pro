@@ -220,6 +220,23 @@ class EvaluateTest(unittest.TestCase):
             "incomplete_observation", "missing_outcomes",
         ])
 
+    def test_holdout_gate_requires_each_class_across_independent_source_groups(self):
+        labels, outcomes = {}, {}
+        for index in range(40):
+            key = f"case-{index}"
+            truth = "honeypot" if index < 20 else "normal"
+            group = "honeypot-source" if truth == "honeypot" else f"normal-source-{index % 2}"
+            labels[key] = label(key, truth, group, "holdout")
+            outcomes[key] = outcome(key, observed=True, decision="suspected" if truth == "honeypot" else "normal")
+
+        report = evaluate(labels, outcomes, "holdout")
+
+        self.assertEqual(report["groups"], 3)
+        self.assertEqual(report["source_groups_by_class"], {"honeypot": 1, "normal": 2})
+        self.assertEqual(report["holdout_blockers"], ["insufficient_honeypot_source_groups"])
+        self.assertFalse(report["eligible_for_offline_gate"])
+        self.assertFalse(report["offline_thresholds_met"])
+
     def test_synthetic_holdout_cannot_pass_gate_even_with_perfect_scores(self):
         labels = {}
         outcomes = {}

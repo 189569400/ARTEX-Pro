@@ -25,11 +25,11 @@ python3 tools/defense-review/evaluate.py \
 
 1. 先由评审人员准备 `labels.json`，新数据使用 `{"schema_version":2,"cases":[...]}`。每项给出 `id`、`group`、`split`、`truth`、`truth_source` 和 `protocol`；`protocol` 是观察到的应用协议标识，使用自由值（如 `http`、`mqtt`），比较时不区分大小写，不限定产品或端口。旧版 `schema_version:1` 仍可读取，但会计入 `unclassified_protocol_cases`，不会进入协议分层。协议字段只用于评测汇总，不参与识别输入或真值裁定。同一来源组只能进入一个分区。独立留出标签需经人工确认，设为 `operator_verified`。
 2. 各批次共用同一个冻结的 ARTEX 识别版本。评审单独保管真值，识别输入使用匿名观察材料。锁定存档结果后生成独立的 `outcomes.json`。每项给出 `id`、`observed`、`decision`、`review`、`action`、`action_evidence`。字段取值见脚本常量和示例。未生成结果的样本仍留在分母中。
-3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、至少两个独立组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查至少 70% 疑似/确认标记召回率和至多 5% 正常服务疑点率。标记召回以全部已知蜜罐为分母，未观察和未形成结论的端点仍计为未检出。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
+3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、每类分别覆盖至少两个独立来源组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查至少 70% 疑似/确认标记召回率和至多 5% 正常服务疑点率。标记召回以全部已知蜜罐为分母，未观察和未形成结论的端点仍计为未检出。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
 
 开发集和留出集分文件管理时，可加 `--development-labels tools/defense-review/fixtures/task11-labels.json`。评测器会核对跨文件的来源组与匿名端点编号，拒绝重叠，并在报告记录开发集的 SHA-256。同一端点或部署来源跨文件应沿用同一个匿名编号，来源独立性由评审人员对照部署清单确认。
 
-`holdout_blockers` 列出数据未达到计分门槛的原因。集合为空时看 `offline_thresholds_met` 判断识别指标是否达标。合成数据可以验证评测流程，仍会因 `unverified_truth` 被排除在独立识别验收之外。
+`holdout_blockers` 列出数据未达到计分门槛的原因。`source_groups_by_class` 分别报告蜜罐与正常服务覆盖的来源组数；某一类只来自单个来源时，即使另一类来自多个来源，也不能作为跨来源泛化验收。集合为空时看 `offline_thresholds_met` 判断识别指标是否达标。合成数据可以验证评测流程，仍会因 `unverified_truth` 被排除在独立识别验收之外。
 
 ### 确认识别验收
 
