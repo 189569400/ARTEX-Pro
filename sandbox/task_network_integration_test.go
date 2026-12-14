@@ -55,6 +55,17 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		}
 		return nil
 	})
+	outsideNetwork := run(ctx, "network", "create", instance+"-outside")
+	if !validDockerID(outsideNetwork) {
+		t.Fatalf("invalid outside fixture network ID %q", outsideNetwork)
+	}
+	cleanup(func(ctx context.Context) error {
+		out, err := docker.Run(ctx, "docker", "network", "rm", outsideNetwork)
+		if err != nil {
+			return fmt.Errorf("remove outside network: %w: %s", err, out)
+		}
+		return nil
+	})
 	stop := func(ctx context.Context, id string) error {
 		out, err := docker.Run(ctx, "docker", "stop", "--time", "1", id)
 		if err != nil && !dockerContainerNotFound(out, err) {
@@ -73,7 +84,7 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		}
 		args := []string{"run", "--detach", "--rm", "--pull=never", "--network", network, "--name", name,
 			"--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-			"--pids-limit", "32", "--memory", "64m"}
+			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m"}
 		args = append(args, labels...)
 		args = append(args, "--entrypoint", "timeout", image, "120")
 		id := run(ctx, append(args, command...)...)
@@ -86,9 +97,15 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 	serve := []string{"python", "-B", "-m", "http.server", "8000", "--directory", "/tmp"}
 	supervisor := start(seed, "supervisor", 0, serve...)
 	egress := start(seed, "egress", 0, serve...)
+	outside := start(outsideNetwork, "outside", 0, serve...)
+	run(ctx, "network", "connect", outsideNetwork, egress)
 	controlIP, err := netip.ParseAddr(run(ctx, "container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", supervisor))
 	if err != nil {
 		t.Fatalf("invalid control network fixture address: %v", err)
+	}
+	outsideIP, err := netip.ParseAddr(run(ctx, "container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", outside))
+	if err != nil {
+		t.Fatalf("invalid outside network fixture address: %v", err)
 	}
 	manager, err := newTaskNetworkManager(docker, fakeEgressAdmin{}, instance, pool, supervisor, egress)
 	if err != nil {
@@ -160,10 +177,20 @@ sys.exit(0 if status == 200 else 24)`
 	waitReachable(a, sharedA)
 	waitReachable(b, sharedB)
 	waitReachable(egress, controlIP)
+	waitReachable(egress, outsideIP)
+	waitReachable(outside, outsideIP)
 	assertIsolated(a, controlIP)
 	assertIsolated(b, controlIP)
 	assertIsolated(a, ipB)
 	assertIsolated(b, ipA)
+	assertIsolated(a, outsideIP)
+	assertIsolated(b, outsideIP)
+	for _, id := range []string{a, b} {
+		limits := run(ctx, "container", "inspect", "--format", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", id)
+		if limits != fmt.Sprintf("%d|%d", 64<<20, 64<<20) {
+			t.Fatalf("container memory and swap limits = %q, want both at 64 MiB", limits)
+		}
+	}
 	cfg := testConfig()
 	cfg.Instance = instance
 	resolver, err := newTestDockerSupervisor(t, cfg, docker)

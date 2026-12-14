@@ -1143,6 +1143,7 @@ func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillS
 		"--security-opt", "no-new-privileges:true",
 		"--pids-limit", fmt.Sprintf("%d", s.cfg.PIDs),
 		"--memory", s.cfg.Memory,
+		"--memory-swap", s.cfg.Memory,
 		"--cpus", s.cfg.CPU,
 		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
 		"--tmpfs", "/workspace:rw,nosuid,nodev,mode=0777,size=512m",
