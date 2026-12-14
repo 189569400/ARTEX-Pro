@@ -1142,7 +1142,7 @@ function TaskTargetHoneypotsCard({
                           disabled={busyRiskID === risk.id}
                           onClick={() => setOperatorReviewRisk(risk)}
                         >
-                          {risk.operator_review ? "修改学习反馈" : "学习反馈"}
+                          {risk.operator_review ? "修改判定" : "人工确认"}
                         </Button>
                         {enabled && (risk.status === "suspected" || risk.status === "avoided") && (
                           <Button
@@ -1471,7 +1471,7 @@ function RaiseTaskTokenLimit({
       <p id={hint} className="text-muted-foreground text-xs" aria-live="polite">
         {invalid || next === null
           ? "请输入高于当前上限和已用量的新总上限。"
-          : `新上限 ${next.toLocaleString("zh-CN")} 个 Token${used === null ? "" : `，预计剩余 ${(next - used).toLocaleString("zh-CN")} 个`}。`}
+          : `新上限 ${fmtTokens(next)} Token${used === null ? "" : `，预计剩余 ${fmtTokens(next - used)} Token`}。`}
         已用量保留，保存后仍暂停。
       </p>
       {error && <p className="text-destructive text-xs" role="alert">{error}</p>}
@@ -1949,9 +1949,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   let tokenUsageLabel = "用量待确认";
   let tokenLimitMessage: string | null = null;
   if (usedTokens !== null) {
-    tokenUsageLabel = `已记账 ${usedTokens.toLocaleString("zh-CN")}`;
+    tokenUsageLabel = `已记账 ${fmtTokens(usedTokens)}`;
     if (usedTokens >= tokenLimit) {
-      tokenLimitMessage = usedTokens === tokenLimit ? "已达到上限" : `已超出 ${(usedTokens - tokenLimit).toLocaleString("zh-CN")} 个 Token`;
+      tokenLimitMessage = usedTokens === tokenLimit ? "已达到上限" : `已超出 ${fmtTokens(usedTokens - tokenLimit)} Token`;
     }
   }
   // token 合计（跨全部模型），用于卡片头部总览。
@@ -2434,10 +2434,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           {tokenLimit > 0 && (
             <div className="grid gap-2 text-sm tabular-nums">
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-                <span>
+                <span
+                  title={
+                    usedTokens === null
+                      ? undefined
+                      : `精确用量：${usedTokens.toLocaleString("zh-CN")} / 上限：${tokenLimit.toLocaleString("zh-CN")} Token`
+                  }
+                >
                   {tokenUsageLabel}
                   {" / 上限 "}
-                  {tokenLimit.toLocaleString("zh-CN")} 个 Token
+                  {fmtTokens(tokenLimit)} Token
                 </span>
                 {tokenLimitMessage && <span className="text-destructive font-medium">{tokenLimitMessage}</span>}
               </div>
