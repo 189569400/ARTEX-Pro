@@ -152,15 +152,19 @@ func TestTargetHoneypotRelatedEndpointBehaviorComparesSetCookieShapes(t *testing
 func TestTargetHoneypotRelatedEndpointBehaviorComparesTCPAndTLS(t *testing.T) {
 	fingerprint := strings.Repeat("a", 64)
 	response := []byte("banner response")
+	applicationRequestSent := true
+	noApplicationRequest := false
 	summary := targetHoneypotLLMSummary{
-		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPResponse: string(response),
+		TCPProbeAvailable: true, TCPProbeKind: "auto", TCPApplicationRequestSent: &applicationRequestSent,
+		TCPResponsePhase: "application_protocol", TCPResponse: string(response),
 		TCPProbeTLS: &targetHoneypotTLSObservation{SHA256Fingerprint: fingerprint},
 	}
 	related := []targetHoneypotRelatedEndpointObservation{
 		{
 			RiskID: 1, Port: 7001, Scheme: "tcp",
 			Observation: targetHoneypotPriorObservation{
-				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "banner",
+				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "auto",
+				TCPApplicationRequestSent: &applicationRequestSent, TCPResponsePhase: "application_protocol",
 				TCPResponseSHA256: targetHoneypotSHA256(response),
 				TLS:               &targetHoneypotTLSObservation{SHA256Fingerprint: fingerprint},
 			},
@@ -168,16 +172,26 @@ func TestTargetHoneypotRelatedEndpointBehaviorComparesTCPAndTLS(t *testing.T) {
 		{
 			RiskID: 2, Port: 7002, Scheme: "tcp",
 			Observation: targetHoneypotPriorObservation{
-				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "tls",
-				TCPResponseSHA256: targetHoneypotSHA256(response),
-				TLS:               &targetHoneypotTLSObservation{SHA256Fingerprint: strings.Repeat("b", 64)},
+				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "auto",
+				TCPApplicationRequestSent: &applicationRequestSent,
+				TCPResponseSHA256:         targetHoneypotSHA256(response),
+				TLS:                       &targetHoneypotTLSObservation{SHA256Fingerprint: strings.Repeat("b", 64)},
 			},
 		},
 		{
 			RiskID: 3, Port: 7003, Scheme: "tcp",
 			Observation: targetHoneypotPriorObservation{
-				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "banner",
+				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "auto",
+				TCPApplicationRequestSent: &applicationRequestSent, TCPResponsePhase: "application_protocol",
 				TCPResponseSHA256: targetHoneypotSHA256(response), TCPResponseTruncated: true,
+			},
+		},
+		{
+			RiskID: 4, Port: 7004, Scheme: "tcp",
+			Observation: targetHoneypotPriorObservation{
+				TransportProtocol: "tcp", TCPProbeAvailable: true, TCPProbeKind: "auto",
+				TCPApplicationRequestSent: &noApplicationRequest, TCPResponsePhase: "banner",
+				TCPResponseSHA256: targetHoneypotSHA256(response),
 			},
 		},
 	}

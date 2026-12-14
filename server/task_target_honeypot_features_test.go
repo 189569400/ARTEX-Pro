@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
@@ -462,6 +463,15 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 
 	baseSnapshot.SchemaVersion = 8
+	currentV8Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, currentV8Snapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("v8 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 9
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -571,20 +581,29 @@ func TestTargetHoneypotTCPResponseMatchRequiresSameRequestContext(t *testing.T) 
 	requestSent := true
 	unsolicited := false
 	var unknown *bool
-	makeVector := func(sent *bool) targetHoneypotFeatureVector {
+	makeVector := func(sent *bool, phase string) targetHoneypotFeatureVector {
 		return targetHoneypotFeatureVector{TCP: &targetHoneypotTCPFeatureSnapshot{
-			Available: true, ApplicationRequestSent: sent, ResponseBytes: 6,
+			Available: true, ProbeKind: "auto", ApplicationRequestSent: sent, ResponsePhase: phase, ResponseBytes: 6,
 			ResponseSHA256: targetHoneypotFeatureStringHash("PONG\r\n"), ResponseHashFull: true,
 		}}
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited), makeVector(&requestSent)); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&requestSent, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("response contexts with different request state matched: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited), makeVector(&unsolicited)); !containsTestString(kinds, "tcp.response_fingerprint_match") || score < 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&unsolicited, "banner")); !containsTestString(kinds, "tcp.response_fingerprint_match") || score < 5 {
 		t.Fatalf("same unsolicited response context did not match: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown), makeVector(&unsolicited)); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, ""), makeVector(&unsolicited, "")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("unknown response phases matched each other: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner"), makeVector(unknown, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("known response phase without request state matched: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner"), makeVector(&unsolicited, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("legacy unknown request context matched a known context: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&unsolicited, "application_protocol")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("same bytes from different response phases matched: kinds=%v score=%d", kinds, score)
 	}
 }
 
@@ -593,7 +612,7 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 	applicationRequestSent := false
 	makeVector := func(response, probeKind string, sent *bool, truncated bool) targetHoneypotFeatureVector {
 		return targetHoneypotFeatureVector{TCP: targetHoneypotTCPFeatures(&targetHoneypotAssessmentEvidence{
-			TCPProbeAvailable: true, TCPProbeKind: probeKind, TCPApplicationRequestSent: sent,
+			TCPProbeAvailable: true, TCPProbeKind: probeKind, TCPApplicationRequestSent: sent, TCPResponsePhase: "banner",
 			TCPProbeResponse: []byte(response), TCPProbeTruncated: truncated,
 		})}
 	}
@@ -617,6 +636,14 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 	if !containsTestString(kinds, "tcp.response_shape_match") || score < 2 || !targetHoneypotReviewedFeatureHasAnchor(kinds) {
 		t.Fatalf("context-matched TCP response shape was not reusable: kinds=%v score=%d", kinds, score)
 	}
+	unknownPhaseLeft, unknownPhaseRight := left, right
+	unknownPhaseLeftTCP, unknownPhaseRightTCP := *left.TCP, *right.TCP
+	unknownPhaseLeftTCP.ResponsePhase = ""
+	unknownPhaseRightTCP.ResponsePhase = ""
+	unknownPhaseLeft.TCP, unknownPhaseRight.TCP = &unknownPhaseLeftTCP, &unknownPhaseRightTCP
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(unknownPhaseLeft, unknownPhaseRight); containsTestString(kinds, "tcp.response_shape_match") {
+		t.Fatalf("TCP response shapes with unknown phases matched: %v", kinds)
+	}
 	if !validTargetHoneypotFeatureMatchKind("tcp.response_shape_match") {
 		t.Fatal("TCP response shape match is not accepted by the assessment contract")
 	}
@@ -624,7 +651,7 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 	risk := &db.TaskTargetHoneypot{ID: 1, TaskID: 2, Port: &port, Scheme: "tcp", Signal: "service_observation", Confidence: "low"}
 	previousSummary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
 		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPApplicationRequestSent: &applicationRequestSent,
-		TCPProbeResponse: []byte("service session 123\r\n"),
+		TCPResponsePhase: "banner", TCPResponseTermination: "peer_closed", TCPProbeResponse: []byte("service session 123\r\n"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -636,7 +663,7 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 	}
 	currentSummary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
 		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPApplicationRequestSent: &applicationRequestSent,
-		TCPProbeResponse: []byte("service session 7890\r\n"),
+		TCPResponsePhase: "banner", TCPResponseTermination: "peer_closed", TCPProbeResponse: []byte("service session 7890\r\n"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -666,15 +693,15 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 
 func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T) {
 	t.Parallel()
-	requestSent := false
-	makeVector := func(probeKind string, sent *bool, termination string) targetHoneypotFeatureVector {
+	requestSent := true
+	makeVector := func(probeKind string, sent *bool, phase, termination string) targetHoneypotFeatureVector {
 		return targetHoneypotFeatureVector{TCP: targetHoneypotTCPFeatures(&targetHoneypotAssessmentEvidence{
 			TCPProbeAvailable: true, TCPProbeKind: probeKind,
-			TCPApplicationRequestSent: sent, TCPResponseTermination: termination,
+			TCPApplicationRequestSent: sent, TCPResponsePhase: phase, TCPResponseTermination: termination,
 		})}
 	}
-	left := makeVector("auto", &requestSent, "timeout")
-	right := makeVector("auto", &requestSent, "timeout")
+	left := makeVector("auto", &requestSent, "application_protocol", "timeout")
+	right := makeVector("auto", &requestSent, "application_protocol", "timeout")
 	kinds, score := targetHoneypotFeatureSnapshotSimilarity(left, right)
 	if !containsTestString(kinds, "tcp.response_termination_match") || score == 0 {
 		t.Fatalf("matching TCP read outcomes were not retained: kinds=%v score=%d", kinds, score)
@@ -686,33 +713,42 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 		t.Fatal("TCP response termination match is not accepted by the assessment contract")
 	}
 
-	requestReceived := true
-	wrongRequest := makeVector("auto", &requestReceived, "timeout")
+	requestReceived := false
+	wrongRequest := makeVector("auto", &requestReceived, "application_protocol", "timeout")
 	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(left, wrongRequest); containsTestString(kinds, "tcp.response_termination_match") {
 		t.Fatalf("different application request states matched: %v", kinds)
 	}
-	wrongProbe := makeVector("banner", &requestSent, "timeout")
+	wrongProbe := makeVector("banner", &requestSent, "application_protocol", "timeout")
 	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(left, wrongProbe); containsTestString(kinds, "tcp.response_termination_match") {
 		t.Fatalf("different probe kinds matched: %v", kinds)
 	}
+	wrongPhase := makeVector("auto", &requestReceived, "banner", "timeout")
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(left, wrongPhase); containsTestString(kinds, "tcp.response_termination_match") {
+		t.Fatalf("different response phases matched: %v", kinds)
+	}
 
+	applicationRequestSent := true
 	port := 6379
 	risk := &db.TaskTargetHoneypot{ID: 1, TaskID: 2, Port: &port, Scheme: "tcp", Signal: "service_observation", Confidence: "low"}
 	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
-		TCPProbeAvailable: true, TCPProbeKind: "auto", TCPApplicationRequestSent: &requestSent,
-		TCPResponseTermination: "timeout",
+		TCPProbeAvailable: true, TCPProbeKind: "auto", TCPApplicationRequestSent: &applicationRequestSent,
+		TCPResponsePhase: "application_protocol", TCPResponseTermination: "timeout",
 	})
 	if err != nil {
 		t.Fatalf("build silent TCP observation summary: %v", err)
 	}
-	if summary.TCPResponseTermination != "timeout" {
-		t.Fatalf("TCP read outcome was dropped from LLM summary: %+v", summary)
+	if summary.TCPResponsePhase != "application_protocol" || summary.TCPResponseTermination != "timeout" {
+		t.Fatalf("TCP read phase/outcome was dropped from LLM summary: %+v", summary)
+	}
+	prior, _, err := targetHoneypotPriorObservationFromAssessment(2, time.Now(), summary)
+	if err != nil || prior.TCPResponsePhase != "application_protocol" || prior.TCPResponseTermination != "timeout" {
+		t.Fatalf("TCP read phase/outcome was dropped from historical observation: observation=%+v err=%v", prior, err)
 	}
 	if _, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary); err != nil || available {
 		t.Fatalf("a timeout without response bytes became direct-response evidence: available=%t err=%v", available, err)
 	}
 	snapshot := targetHoneypotFeatureSnapshotFromSummary(summary)
-	if snapshot == nil || snapshot.TCP == nil || snapshot.TCP.ResponseTermination != "timeout" {
+	if snapshot == nil || snapshot.TCP == nil || snapshot.TCP.ResponsePhase != "application_protocol" || snapshot.TCP.ResponseTermination != "timeout" {
 		t.Fatalf("silent TCP outcome was not available to reviewed-case matching: %+v", snapshot)
 	}
 
@@ -720,6 +756,16 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 	invalid.TCPResponseTermination = "suspicious-product"
 	if err := validateTargetHoneypotLLMSummary(invalid); err == nil {
 		t.Fatal("unknown TCP response termination label was accepted")
+	}
+	invalid = summary
+	invalid.TCPResponsePhase = "tls_handshake"
+	if err := validateTargetHoneypotLLMSummary(invalid); err == nil {
+		t.Fatal("unknown TCP response phase label was accepted")
+	}
+	invalid = summary
+	invalid.TCPResponsePhase = "banner"
+	if err := validateTargetHoneypotLLMSummary(invalid); err == nil {
+		t.Fatal("response phase inconsistent with application request state was accepted")
 	}
 	invalid = summary
 	invalid.TCPProbeKind = "unexpected-kind"
@@ -730,8 +776,9 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
-	for _, expected := range []string{"v1 至 v7", "tcp.response_shape_match", "tcp.response_termination_match", "弱相似度", "仅用于挑选参考样例"} {
-		if !strings.Contains(targetHoneypotLLMSystem, expected) {
+	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
+	for _, expected := range []string{"v1 至 v8", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
+		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}
 	}

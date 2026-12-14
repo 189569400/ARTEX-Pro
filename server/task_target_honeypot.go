@@ -106,6 +106,7 @@ type targetHoneypotAssessmentEvidence struct {
 	TCPApplicationRequestSent *bool
 	TCPProbeResponse          []byte
 	TCPProbeTruncated         bool
+	TCPResponsePhase          string
 	TCPResponseTermination    string
 	TCPProbeError             string
 	TCPProbeTLS               *targetHoneypotTLSObservation
@@ -1252,6 +1253,8 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 			evidence.TCPApplicationRequestSent = detection.TCPProbe.ApplicationRequestSent
 			evidence.TCPProbeResponse = append([]byte(nil), detection.TCPProbe.Data...)
 			evidence.TCPProbeTruncated = detection.TCPProbe.Truncated
+			evidence.TCPResponsePhase = detection.TCPProbe.ResponsePhase
+			evidence.TCPResponseTermination = detection.TCPProbe.ResponseTermination
 			evidence.TCPProbeError = detection.TCPProbe.Error
 			if detection.TCPProbe.TLS != nil {
 				evidence.TCPProbeTLS = &targetHoneypotTLSObservation{
@@ -1292,6 +1295,11 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		if detection.TaskID != taskID || detection.IntentID <= 0 || detection.RiskID <= 0 || detection.Port < 1 || detection.Port > 65535 {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐检测上下文无效")
 		}
+		if (detection.ResponseTermination != "" && !validTargetHoneypotTCPResponseTermination(detection.ResponseTermination)) ||
+			(detection.ResponsePhase != "" && (detection.ResponseTermination == "" ||
+				!targetHoneypotTCPResponsePhaseConsistent(detection.ResponsePhase, detection.ApplicationRequestSent))) {
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 响应阶段或结束状态无效")
+		}
 		target, matched, err := s.m.Assets().TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, detection.IntentID, detection.RiskID)
 		if err != nil {
 			return agent.TargetHoneypotReportResult{}, err
@@ -1313,9 +1321,10 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 			TCPProbeAvailable: detection.ProbeKind != "" || len(detection.Response) > 0 || detection.TLS != nil,
 			TCPProbeKind:      detection.ProbeKind, TCPApplicationRequestSent: detection.ApplicationRequestSent,
 			TCPProbeResponse:  append([]byte(nil), detection.Response...),
-			TCPProbeTruncated: detection.Truncated, TCPResponseTermination: detection.ResponseTermination,
-			TCPProbeError:      detection.ProbeError,
-			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
+			TCPProbeTruncated: detection.Truncated, TCPResponsePhase: detection.ResponsePhase,
+			TCPResponseTermination: detection.ResponseTermination,
+			TCPProbeError:          detection.ProbeError,
+			HTTPProbeAttempted:     detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
 			HTTPAllowInvalidTLSCert: detection.HTTPAllowInvalidTLSCert,
 		}
 		if detection.HTTPURL != "" || detection.HTTPMethod != "" || len(detection.HTTPRequestHeaders) > 0 || detection.HTTPStatus != 0 || len(detection.HTTPHeaders) > 0 || len(detection.HTTPBody) > 0 {

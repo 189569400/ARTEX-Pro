@@ -85,6 +85,9 @@ func TestProbeApplicationProtocolSendsRedisPingAndCapturesReply(t *testing.T) {
 	if response.IsError || string(response.Data) != "+PONG\r\n" || response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent {
 		t.Fatalf("Redis probe response=%+v", response)
 	}
+	if response.ResponsePhase != "application_protocol" {
+		t.Fatalf("Redis response phase=%q", response.ResponsePhase)
+	}
 	if err := <-serverDone; err != nil {
 		t.Fatalf("Redis fixture failed: %v", err)
 	}
@@ -128,7 +131,7 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 			serverDone <- closeErr
 		}()
 		response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "banner", TimeoutMS: 1000})
-		if response.ResponseTermination != "peer_closed" || string(response.Data) != "banner" {
+		if response.ResponsePhase != "banner" || response.ResponseTermination != "peer_closed" || string(response.Data) != "banner" {
 			t.Fatalf("probe response=%+v", response)
 		}
 		if err := <-serverDone; err != nil {
@@ -141,8 +144,48 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 		defer client.Close()
 		defer server.Close()
 		response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "banner", TimeoutMS: 1000})
-		if response.ResponseTermination != "timeout" || len(response.Data) != 0 {
+		if response.ResponsePhase != "banner" || response.ResponseTermination != "timeout" || len(response.Data) != 0 {
 			t.Fatalf("probe response=%+v", response)
+		}
+	})
+
+	t.Run("application protocol timeout stays attributed after TLS fallback", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		serverDone := make(chan error, 1)
+		go func() {
+			defer server.Close()
+			request, ok := applicationProbeRequest("redis")
+			if !ok {
+				serverDone <- io.ErrUnexpectedEOF
+				return
+			}
+			got := make([]byte, len(request))
+			if _, err := io.ReadFull(server, got); err != nil {
+				serverDone <- err
+				return
+			}
+			if !bytes.Equal(got, request) {
+				serverDone <- io.ErrUnexpectedEOF
+				return
+			}
+			_, err := io.Copy(io.Discard, server)
+			serverDone <- err
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		response := runTCPProbeConnection(ctx, client, ProbeRequest{
+			Host: "fixture.invalid", Port: 6379, ApplicationProtocol: "redis", Kind: "auto", TimeoutMS: 600,
+		})
+		if response.Kind != "tls" || response.ResponsePhase != "application_protocol" ||
+			response.ResponseTermination != "timeout" || response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent {
+			t.Fatalf("TLS fallback lost application-protocol read context: %+v", response)
+		}
+		if err := client.Close(); err != nil {
+			t.Fatalf("close client fixture: %v", err)
+		}
+		if err := <-serverDone; err != nil {
+			t.Fatalf("server fixture failed: %v", err)
 		}
 	})
 }

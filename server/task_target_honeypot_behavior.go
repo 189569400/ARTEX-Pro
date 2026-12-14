@@ -86,6 +86,9 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 
 	currentTCPKind := strings.ToLower(strings.TrimSpace(summary.TCPProbeKind))
 	if summary.TCPProbeAvailable && currentTCPKind != "" {
+		requestStateMatches := func(left, right *bool) bool {
+			return left == nil && right == nil || left != nil && right != nil && *left == *right
+		}
 		currentTCPHash := ""
 		if !summary.TCPResponseTruncated {
 			response, err := targetHoneypotDecodeBody(summary.TCPResponse, summary.TCPResponseBase64)
@@ -99,6 +102,8 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 		for _, endpoint := range related {
 			observation := endpoint.Observation
 			if !observation.TCPProbeAvailable || strings.ToLower(strings.TrimSpace(observation.TCPProbeKind)) != currentTCPKind ||
+				!requestStateMatches(summary.TCPApplicationRequestSent, observation.TCPApplicationRequestSent) ||
+				!targetHoneypotTCPResponsePhaseMatches(summary.TCPResponsePhase, observation.TCPResponsePhase) ||
 				currentTCPHash == "" || observation.TCPResponseTruncated || !validTargetHoneypotSHA256(observation.TCPResponseSHA256) {
 				continue
 			}

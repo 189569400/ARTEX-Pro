@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v7"
-	targetHoneypotFeatureSchemaVersion    = 7
+	targetHoneypotFeatureVersion          = "v8"
+	targetHoneypotFeatureSchemaVersion    = 8
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -83,6 +83,7 @@ type targetHoneypotTCPFeatureSnapshot struct {
 	Available              bool   `json:"available"`
 	ProbeKind              string `json:"probe_kind,omitempty"`
 	ApplicationRequestSent *bool  `json:"application_request_sent,omitempty"`
+	ResponsePhase          string `json:"response_phase,omitempty"`
 	ResponseTermination    string `json:"response_termination,omitempty"`
 	ResponseBytes          int    `json:"response_bytes"`
 	ResponseSHA256         string `json:"response_sha256,omitempty"`
@@ -159,6 +160,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 		snapshot.TCP = &targetHoneypotTCPFeatureSnapshot{
 			Available: true, ProbeKind: targetHoneypotFeatureSafeToken(summary.TCPProbeKind, 64),
 			ApplicationRequestSent: summary.TCPApplicationRequestSent,
+			ResponsePhase:          targetHoneypotTCPResponsePhase(summary.TCPResponsePhase),
 			ResponseHashFull:       !summary.TCPResponseTruncated,
 			ResponseTermination:    summary.TCPResponseTermination,
 			Failed:                 summary.TCPProbeError != "",
@@ -208,16 +210,20 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
 		requestContextMatches := left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
 			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent
+		responsePhaseMatches := targetHoneypotTCPResponsePhaseMatches(left.ResponsePhase, right.ResponsePhase) &&
+			targetHoneypotTCPResponsePhaseConsistent(left.ResponsePhase, left.ApplicationRequestSent) &&
+			targetHoneypotTCPResponsePhaseConsistent(right.ResponsePhase, right.ApplicationRequestSent)
 		shapeContextMatches := left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil &&
-			*left.ApplicationRequestSent == *right.ApplicationRequestSent && left.ProbeKind != "" && left.ProbeKind == right.ProbeKind
-		add(requestContextMatches && left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
+			*left.ApplicationRequestSent == *right.ApplicationRequestSent && left.ProbeKind != "" && left.ProbeKind == right.ProbeKind && responsePhaseMatches
+		add(requestContextMatches && responsePhaseMatches && left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
 		add(shapeContextMatches && left.ResponseHashFull && right.ResponseHashFull &&
 			left.ResponseBytes >= 8 && right.ResponseBytes >= 8 &&
 			left.ResponseLengthBucket != "" && left.ResponseLengthBucket == right.ResponseLengthBucket &&
 			left.ResponseContentClass != "" && left.ResponseContentClass == right.ResponseContentClass &&
 			targetHoneypotFeatureHashMatch(left.ResponseShapeSHA256, right.ResponseShapeSHA256),
 			"tcp.response_shape_match", 2)
-		add(shapeContextMatches && left.ResponseTermination != "" && left.ResponseTermination == right.ResponseTermination,
+		add(shapeContextMatches && left.ResponsePhase != "" && left.ResponsePhase == right.ResponsePhase &&
+			left.ResponseTermination != "" && left.ResponseTermination == right.ResponseTermination,
 			"tcp.response_termination_match", 1)
 		add(left.ProbeKind != "" && left.ProbeKind == right.ProbeKind, "tcp.probe_kind_match", 1)
 		add(left.TLSVersion != "" && left.TLSVersion == right.TLSVersion, "tls.version_match", 1)
@@ -841,12 +847,13 @@ func targetHoneypotFeatureHTMLStructure(body []byte) (string, []string) {
 
 func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotTCPFeatureSnapshot {
 	if !evidence.TCPProbeAvailable && evidence.TCPProbeKind == "" && len(evidence.TCPProbeResponse) == 0 &&
-		evidence.TCPResponseTermination == "" && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil {
+		evidence.TCPResponsePhase == "" && evidence.TCPResponseTermination == "" && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil {
 		return nil
 	}
 	features := &targetHoneypotTCPFeatureSnapshot{
 		Available: evidence.TCPProbeAvailable, ProbeKind: targetHoneypotFeatureSafeToken(evidence.TCPProbeKind, 64),
 		ApplicationRequestSent: evidence.TCPApplicationRequestSent,
+		ResponsePhase:          targetHoneypotTCPResponsePhase(evidence.TCPResponsePhase),
 		ResponseTermination:    targetHoneypotTCPResponseTermination(evidence.TCPResponseTermination),
 		ResponseBytes:          len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
 		Failed: evidence.TCPProbeError != "",
@@ -874,6 +881,36 @@ func validTargetHoneypotTCPResponseTermination(value string) bool {
 	default:
 		return false
 	}
+}
+
+func validTargetHoneypotTCPResponsePhase(value string) bool {
+	switch value {
+	case "banner", "application_protocol":
+		return true
+	default:
+		return false
+	}
+}
+
+func targetHoneypotTCPResponsePhase(value string) string {
+	if validTargetHoneypotTCPResponsePhase(value) {
+		return value
+	}
+	return ""
+}
+
+func targetHoneypotTCPResponsePhaseConsistent(value string, requestSent *bool) bool {
+	if value == "" {
+		return true
+	}
+	if !validTargetHoneypotTCPResponsePhase(value) || requestSent == nil {
+		return false
+	}
+	return value == "application_protocol" && *requestSent || value == "banner" && !*requestSent
+}
+
+func targetHoneypotTCPResponsePhaseMatches(left, right string) bool {
+	return validTargetHoneypotTCPResponsePhase(left) && validTargetHoneypotTCPResponsePhase(right) && left == right
 }
 
 func targetHoneypotTCPResponseTermination(value string) string {

@@ -32,6 +32,7 @@ func (f targetHoneypotTCPProbeFake) ExecuteTCPProbe(context.Context, WorkerComma
 }
 
 func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
+	applicationRequestSent := true
 	tests := []struct {
 		name            string
 		application     string
@@ -61,7 +62,10 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 		{
 			name:        "known application protocol read timeout",
 			application: "redis",
-			probe:       runnerpkg.ProbeResponse{Kind: "banner", ResponseTermination: "timeout"},
+			probe: runnerpkg.ProbeResponse{
+				Kind: "tls", ApplicationRequestSent: &applicationRequestSent,
+				ResponsePhase: "application_protocol", ResponseTermination: "timeout",
+			},
 		},
 		{
 			name:  "non HTTP ALPN",
@@ -102,8 +106,10 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 			if reports != 1 {
 				t.Fatalf("TCP evidence reports=%d, want 1", reports)
 			}
-			if reported.ResponseTermination != test.probe.ResponseTermination || result["response_termination"] != test.probe.ResponseTermination {
-				t.Fatalf("TCP response termination was not propagated: detection=%q result=%v", reported.ResponseTermination, result["response_termination"])
+			if reported.ResponsePhase != test.probe.ResponsePhase || result["response_phase"] != test.probe.ResponsePhase ||
+				reported.ResponseTermination != test.probe.ResponseTermination || result["response_termination"] != test.probe.ResponseTermination {
+				t.Fatalf("TCP response phase/termination was not propagated: detection=%q/%q result=%v/%v",
+					reported.ResponsePhase, reported.ResponseTermination, result["response_phase"], result["response_termination"])
 			}
 			if len(httpProbe.requests) != 1 && test.wantHTTPCall || len(httpProbe.requests) != 0 && !test.wantHTTPCall {
 				t.Fatalf("HTTP calls=%d, wantHTTPCall=%v", len(httpProbe.requests), test.wantHTTPCall)

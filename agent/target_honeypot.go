@@ -117,6 +117,7 @@ type TargetHoneypotTCPDetection struct {
 	ApplicationRequestSent  *bool
 	Response                []byte
 	Truncated               bool
+	ResponsePhase           string
 	ResponseTermination     string
 	ProbeError              string
 	TLS                     *runner.ProbeTLSInfo
