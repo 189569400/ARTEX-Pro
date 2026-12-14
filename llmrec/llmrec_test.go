@@ -171,6 +171,9 @@ func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter
 		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 23}}, nil) {
 			return
 		}
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "合成回复"}, nil) {
+			return
+		}
 		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 5}}, nil) {
 			return
 		}
@@ -191,7 +194,14 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 	for _, early := range []bool{false, true} {
 		profile := "btw-metering-" + uuid.NewString()
 		ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))
-		recorder := Wrap(meteredStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false })
+		ctx = WithTaskID(ctx, profile)
+		observed := 0
+		recorder := WrapWithUsageObserver(meteredStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false }, func(id string, err error) {
+			observed++
+			if id != profile || err != nil {
+				t.Errorf("用量已完整返回，提前结束不应报计量失败: %v", err)
+			}
+		})
 		for event, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
 			if err != nil {
 				t.Fatal(err)
@@ -202,6 +212,9 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 			}
 		}
 		cancel()
+		if observed != 1 {
+			t.Errorf("用量回调次数 %d，期望 1", observed)
+		}
 		var count, input, output int
 		var worker, status string
 		err = pg.QueryRow(`SELECT count(*),max(input_tokens),max(output_tokens),max(worker),max(status)
@@ -268,24 +281,35 @@ func TestUsageObserverDistinguishesUnmeteredResponsesFromProviderErrors(t *testi
 	// 空模型和零用量不会写入数据库，仍须通知任务额度检查。
 	for _, tc := range []struct {
 		name        string
+		output      llm.StreamEvent
 		providerErr error
+		wantMissing bool
 	}{
-		{name: "成功但无用量"},
+		{name: "成功但无用量", wantMissing: true},
 		{name: "请求失败", providerErr: errors.New("fixture error")},
+		{name: "空片段后失败", output: llm.StreamEvent{Type: llm.SETextDelta}, providerErr: context.Canceled},
+		{name: "正文后失败", output: llm.StreamEvent{Type: llm.SETextDelta, Text: "部分回复"}, providerErr: context.Canceled, wantMissing: true},
+		{name: "思考片段后失败", output: llm.StreamEvent{Type: llm.SEThinkingDelta, Text: "合成片段"}, providerErr: context.Canceled, wantMissing: true},
+		{name: "工具调用后失败", output: llm.StreamEvent{Type: llm.SEToolUseStart}, providerErr: context.Canceled, wantMissing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provider := emptyUsageProvider{err: tc.providerErr}
+			provider := emptyUsageProvider{output: tc.output, err: tc.providerErr}
 			var calls int
 			rec := WrapWithUsageObserver(provider, &db.DB{}, "", "", "", "", func() bool { return false }, func(id string, err error) {
 				calls++
-				if id != "42" || (err != nil) != (tc.providerErr == nil) {
+				if id != "42" || (err != nil) != tc.wantMissing {
 					t.Fatalf("observer task=%s err=%v", id, err)
 				}
 			})
+			var gotErr error
 			for _, err := range rec.Stream(WithTaskID(t.Context(), "42"), llm.CompletionRequest{}) {
-				if !errors.Is(err, tc.providerErr) {
-					t.Fatalf("unexpected provider error: %v", err)
+				if err != nil {
+					gotErr = err
+					break
 				}
+			}
+			if !errors.Is(gotErr, tc.providerErr) {
+				t.Fatalf("unexpected provider error: %v", gotErr)
 			}
 			if calls != 1 {
 				t.Fatalf("usage observer calls=%d, want 1", calls)
@@ -296,11 +320,15 @@ func TestUsageObserverDistinguishesUnmeteredResponsesFromProviderErrors(t *testi
 
 type emptyUsageProvider struct {
 	completeProvider
-	err error
+	output llm.StreamEvent
+	err    error
 }
 
 func (p emptyUsageProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		if p.output.Type != "" && !yield(p.output, nil) {
+			return
+		}
 		yield(llm.StreamEvent{Type: llm.SEMessageStop}, p.err)
 	}
 }

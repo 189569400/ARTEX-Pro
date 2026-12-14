@@ -289,10 +289,13 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 		calls          int
 		rejected       error
 		title, summary string
+		interrupted    bool
 	}{
-		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000"},
-		{"请求前余额不足", 1, 0, 0, errTaskTokenBudgetInsufficient, "剩余 Token 预算不足", "剩余额度不足"},
-		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录"},
+		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000", false},
+		{"请求前余额不足", 1, 0, 0, errTaskTokenBudgetInsufficient, "剩余 Token 预算不足", "剩余额度不足", false},
+		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
+		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
+		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNotifyFixture(t)
@@ -334,7 +337,15 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				{Type: llm.SEMessageStop},
 			}}
 			if tc.rejected == errTaskTokenUsageUnavailable {
-				provider.events = []llm.StreamEvent{{Type: llm.SETextDelta, Text: "合成回复"}, {Type: llm.SEMessageStop}}
+				provider.events = []llm.StreamEvent{
+					{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: int(tc.used)}},
+					{Type: llm.SETextDelta, Text: "合成回复"},
+				}
+				if tc.interrupted {
+					provider.err = io.ErrUnexpectedEOF
+				} else {
+					provider.events = append(provider.events, llm.StreamEvent{Type: llm.SEMessageStop})
+				}
 			}
 			s.llmOn = true
 			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
@@ -351,6 +362,17 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				policy, err := f.pg.TaskPortPolicy(id)
 				if err != nil || !policy.Pending() || policy.Allows(1234) || s.engine.Started(dto.ID) {
 					t.Fatalf("首次端口提取预算不足时应保持待确认且禁止启动: %v", err)
+				}
+			} else if tc.interrupted {
+				var streamErr error
+				for _, err := range runtime.Stream(t.Context(), req) {
+					if err != nil {
+						streamErr = err
+						break
+					}
+				}
+				if !errors.Is(streamErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("应保留原始断流错误，实际 %v", streamErr)
 				}
 			} else if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
 				t.Fatalf("首次调用结果异常: %v", err)

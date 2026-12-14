@@ -186,6 +186,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
 			usage       llm.Usage
+			hasOutput   bool
 			stopReason  string
 			streamErr   error
 		)
@@ -201,7 +202,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(request, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -225,14 +226,16 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			// would zero out the input already counted at start (mirrors the SDK's own
 			// llm.Accumulator; see norma/llm/accumulate.go).
 			switch ev.Type {
-			case llm.SETextDelta:
-				if recordBodies {
+			case llm.SETextDelta, llm.SEThinkingDelta, llm.SEToolInputJSON:
+				hasOutput = hasOutput || ev.Text != ""
+				if recordBodies && ev.Type == llm.SETextDelta {
 					textBuf.WriteString(ev.Text)
 				}
-			case llm.SEThinkingDelta:
-				if recordBodies {
+				if recordBodies && ev.Type == llm.SEThinkingDelta {
 					thinkingBuf.WriteString(ev.Text)
 				}
+			case llm.SEToolUseStart:
+				hasOutput = true
 			case llm.SEMessageStart:
 				usage.Add(ev.Usage)
 			case llm.SEMessageDelta:
@@ -284,7 +287,14 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	hasOutput := false
+	for _, block := range msg.Content {
+		if block.Type == llm.BlockToolUse || block.Text != "" || block.Thinking != "" {
+			hasOutput = true
+			break
+		}
+	}
+	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -303,7 +313,7 @@ func thinkingText(msg llm.Message) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, hasOutput bool) {
 	var err error
 	zeroUsage := usage.InputTokens == 0 && usage.OutputTokens == 0
 	switch {
@@ -328,9 +338,14 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		}
 	}
 	if r.usageObserver != nil && taskID != "" {
-		// 请求失败时可能确实没有消耗，成功响应缺少用量则不能推断为免费调用。
-		if err == nil && status == "ok" && zeroUsage {
-			err = errors.New("模型成功响应但未提供 Token 用量")
+		// 断流可能发生在正文之后、用量事件之前。保留已知用量，不能把未报的输出当作零消耗。
+		if err == nil {
+			switch {
+			case hasOutput && usage.OutputTokens == 0:
+				err = errors.New("模型已生成内容但未提供输出 Token 用量")
+			case status == "ok" && zeroUsage:
+				err = errors.New("模型成功响应但未提供 Token 用量")
+			}
 		}
 		r.usageObserver(taskID, err)
 	}
