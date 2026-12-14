@@ -472,6 +472,15 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 
 	baseSnapshot.SchemaVersion = 9
+	currentV9Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, currentV9Snapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("v9 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 10
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -573,6 +582,55 @@ func TestTargetHoneypotCookieShapeIsWeakAndNotAnAnchor(t *testing.T) {
 	if score != 1 || !containsTestString(kinds, "http.set_cookie_shape_match") ||
 		targetHoneypotReviewedFeatureHasAnchor(kinds) {
 		t.Fatalf("cookie shape must remain weak and non-anchor: kinds=%v score=%d", kinds, score)
+	}
+}
+
+func TestTargetHoneypotResponseHeaderValueShapesAreReusableAndWeak(t *testing.T) {
+	t.Parallel()
+	makeSnapshot := func(values []string) *targetHoneypotFeatureVector {
+		port := 8080
+		risk := &db.TaskTargetHoneypot{
+			ID: 1, TaskID: 2, Port: &port, Scheme: "http",
+			Signal: "service_observation", Confidence: "low",
+		}
+		summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+			TargetURL: "http://target.example.test/", RequestMethod: "GET", ResponseStatus: 200,
+			ResponseHeaders: map[string][]string{
+				"X-Canary-State": {values[0]},
+				"X-Trace-Key":    {values[1]},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create header-shape summary: %v", err)
+		}
+		return targetHoneypotFeatureSnapshotFromSummary(summary)
+	}
+
+	first := makeSnapshot([]string{"honey service 123", "trace-1234"})
+	second := makeSnapshot([]string{"honey service 456", "trace-9876"})
+	if first == nil || second == nil || first.HTTP == nil || second.HTTP == nil ||
+		!reflect.DeepEqual(first.HTTP.ResponseHeaderValueShapesSHA256, second.HTTP.ResponseHeaderValueShapesSHA256) {
+		t.Fatal("dynamic response header values did not produce reusable shapes")
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal response-header features: %v", err)
+	}
+	for _, rawValue := range []string{"honey service 123", "trace-1234"} {
+		if strings.Contains(string(encoded), rawValue) {
+			t.Fatalf("raw response-header value was persisted: %s", encoded)
+		}
+	}
+
+	onlyHeaderShapes := func(source targetHoneypotFeatureVector) targetHoneypotFeatureVector {
+		return targetHoneypotFeatureVector{HTTP: &targetHoneypotHTTPFeatureSnapshot{
+			ResponseHeaderValueShapesSHA256: source.HTTP.ResponseHeaderValueShapesSHA256,
+		}}
+	}
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(onlyHeaderShapes(*first), onlyHeaderShapes(*second))
+	if score != 1 || !containsTestString(kinds, "http.response_header_value_shape_match") ||
+		targetHoneypotReviewedFeatureHasAnchor(kinds) || !validTargetHoneypotFeatureMatchKind("http.response_header_value_shape_match") {
+		t.Fatalf("response-header value shape must be weak and non-anchor: kinds=%v score=%d", kinds, score)
 	}
 }
 
@@ -777,7 +835,7 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
 	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
-	for _, expected := range []string{"v1 至 v8", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
+	for _, expected := range []string{"v1 至 v9", "http.response_header_value_shape_match", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

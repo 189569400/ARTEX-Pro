@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v8"
-	targetHoneypotFeatureSchemaVersion    = 8
+	targetHoneypotFeatureVersion          = "v9"
+	targetHoneypotFeatureSchemaVersion    = 9
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -66,6 +66,7 @@ type targetHoneypotHTTPFeatureSnapshot struct {
 	RequestHeaderNames                []string `json:"request_header_names,omitempty"`
 	ResponseStatus                    int      `json:"response_status,omitempty"`
 	ResponseHeaderNames               []string `json:"response_header_names,omitempty"`
+	ResponseHeaderValueShapesSHA256   []string `json:"response_header_value_shapes_sha256,omitempty"`
 	SetCookieShapeSHA256              []string `json:"set_cookie_shape_sha256,omitempty"`
 	ResponseContentType               string   `json:"response_content_type,omitempty"`
 	ResponseLocationPresent           bool     `json:"response_location_present"`
@@ -197,6 +198,7 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 		add(structureMatch, "http.response_body_structure_match", 3)
 		add(!structureMatch && targetHoneypotFeatureHashListsSimilar(left.ResponseBodyStructureTokensSHA256, right.ResponseBodyStructureTokensSHA256), "http.response_body_structure_similar", 2)
 		add(targetHoneypotFeatureStringListsOverlap(left.ResponseHeaderNames, right.ResponseHeaderNames), "http.response_header_shape_similar", 2)
+		add(targetHoneypotFeatureAnyHashMatch(left.ResponseHeaderValueShapesSHA256, right.ResponseHeaderValueShapesSHA256), "http.response_header_value_shape_match", 1)
 		add(targetHoneypotFeatureAnyHashMatch(left.SetCookieShapeSHA256, right.SetCookieShapeSHA256), "http.set_cookie_shape_match", 1)
 		add(left.ResponseContentType != "" && left.ResponseContentType == right.ResponseContentType, "http.content_type_match", 1)
 		add(left.ResponseStatus > 0 && left.ResponseStatus == right.ResponseStatus, "http.response_status_match", 1)
@@ -499,7 +501,7 @@ func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 func validTargetHoneypotFeatureMatchKind(value string) bool {
 	switch value {
 	case "endpoint.application_protocol_match", "endpoint.transport_match",
-		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_body_structure_similar", "http.response_header_shape_similar", "http.set_cookie_shape_match", "http.content_type_match",
+		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_body_structure_similar", "http.response_header_shape_similar", "http.response_header_value_shape_match", "http.set_cookie_shape_match", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
@@ -601,21 +603,22 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 		return nil
 	}
 	features := &targetHoneypotHTTPFeatureSnapshot{
-		Attempted:                  evidence.HTTPProbeAttempted,
-		Failed:                     evidence.HTTPProbeFailed,
-		Method:                     targetHoneypotFeatureMethod(evidence.RequestMethod),
-		RequestBodyBytes:           len(evidence.RequestBody),
-		RequestHeaderNames:         targetHoneypotFeatureHeaderNames(evidence.RequestHeaders),
-		ResponseStatus:             evidence.ResponseStatus,
-		ResponseHeaderNames:        targetHoneypotFeatureResponseHeaderNames(evidence.ResponseHeaders),
-		SetCookieShapeSHA256:       targetHoneypotFeatureStringHashes(targetHoneypotSetCookieShapes(evidence.ResponseHeaders)),
-		ResponseContentType:        targetHoneypotFeatureContentType(evidence.ResponseHeaders),
-		ResponseLocationPresent:    targetHoneypotFeatureHasHeader(evidence.ResponseHeaders, "location"),
-		ResponseBodyBytes:          len(evidence.ResponseBody),
-		ResponseBodyHashIsComplete: !evidence.ResponseBodyTruncated && len(evidence.ResponseBody) <= targetHoneypotFeatureHashByteLimit,
-		ServerHeaderSHA256:         targetHoneypotFeatureHeaderValueHash(evidence.ResponseHeaders, "server"),
-		PoweredByHeaderSHA256:      targetHoneypotFeatureHeaderValueHash(evidence.ResponseHeaders, "x-powered-by"),
-		AuthChallengeSchemes:       targetHoneypotFeatureAuthSchemes(evidence.ResponseHeaders),
+		Attempted:                       evidence.HTTPProbeAttempted,
+		Failed:                          evidence.HTTPProbeFailed,
+		Method:                          targetHoneypotFeatureMethod(evidence.RequestMethod),
+		RequestBodyBytes:                len(evidence.RequestBody),
+		RequestHeaderNames:              targetHoneypotFeatureHeaderNames(evidence.RequestHeaders),
+		ResponseStatus:                  evidence.ResponseStatus,
+		ResponseHeaderNames:             targetHoneypotFeatureResponseHeaderNames(evidence.ResponseHeaders),
+		ResponseHeaderValueShapesSHA256: targetHoneypotFeatureHeaderValueShapeHashes(evidence.ResponseHeaders),
+		SetCookieShapeSHA256:            targetHoneypotFeatureStringHashes(targetHoneypotSetCookieShapes(evidence.ResponseHeaders)),
+		ResponseContentType:             targetHoneypotFeatureContentType(evidence.ResponseHeaders),
+		ResponseLocationPresent:         targetHoneypotFeatureHasHeader(evidence.ResponseHeaders, "location"),
+		ResponseBodyBytes:               len(evidence.ResponseBody),
+		ResponseBodyHashIsComplete:      !evidence.ResponseBodyTruncated && len(evidence.ResponseBody) <= targetHoneypotFeatureHashByteLimit,
+		ServerHeaderSHA256:              targetHoneypotFeatureHeaderValueHash(evidence.ResponseHeaders, "server"),
+		PoweredByHeaderSHA256:           targetHoneypotFeatureHeaderValueHash(evidence.ResponseHeaders, "x-powered-by"),
+		AuthChallengeSchemes:            targetHoneypotFeatureAuthSchemes(evidence.ResponseHeaders),
 	}
 	if len(evidence.ResponseBody) > 0 {
 		features.ResponseBodySHA256 = targetHoneypotFeatureBytesHash(evidence.ResponseBody)
@@ -1097,6 +1100,64 @@ func targetHoneypotFeatureHeaderValueHash(headers map[string][]string, want stri
 		}
 	}
 	return targetHoneypotFeatureStringsHash(values)
+}
+
+func targetHoneypotFeatureHeaderValueShapeHashes(headers map[string][]string) []string {
+	names := targetHoneypotFeatureResponseHeaderNames(headers)
+	selected := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		selected[name] = struct{}{}
+	}
+	headerNames := make([]string, 0, len(headers))
+	for name := range headers {
+		headerNames = append(headerNames, name)
+	}
+	sort.Strings(headerNames)
+	valuesByName := make(map[string][]string, len(names))
+	for _, rawName := range headerNames {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if _, ok := selected[name]; !ok {
+			continue
+		}
+		values := valuesByName[name]
+		for _, value := range headers[rawName] {
+			if len(values) == 16 {
+				break
+			}
+			values = append(values, value)
+		}
+		valuesByName[name] = values
+	}
+	var hashes []string
+	for _, name := range names {
+		values := valuesByName[name]
+		sort.Strings(values)
+		seen := make(map[string]struct{}, 4)
+		for _, value := range values {
+			shape := targetHoneypotFeatureHeaderValueShape(value)
+			if shape == "" {
+				continue
+			}
+			if _, exists := seen[shape]; exists {
+				continue
+			}
+			seen[shape] = struct{}{}
+			token := name + "\x00" + shape
+			hashes = append(hashes, targetHoneypotFeatureBytesHash(append([]byte("http-header-value-shape\x00"), []byte(token)...)))
+			if len(seen) == 4 {
+				break
+			}
+		}
+	}
+	return targetHoneypotFeatureUniqueStrings(hashes, targetHoneypotFeatureListLimit)
+}
+
+func targetHoneypotFeatureHeaderValueShape(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > targetHoneypotSetCookieValueLimit {
+		return ""
+	}
+	return targetHoneypotCookieValueClass(value) + ":" + targetHoneypotCookieValueLengthBucket(len(value))
 }
 
 func targetHoneypotFeatureContentType(headers map[string][]string) string {
