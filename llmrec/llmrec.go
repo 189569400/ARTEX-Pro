@@ -304,33 +304,34 @@ func thinkingText(msg llm.Message) string {
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
 func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
-	if r.pg == nil {
-		if r.usageObserver != nil && taskID != "" {
-			r.usageObserver(taskID, errors.New("LLM usage database unavailable"))
+	var err error
+	zeroUsage := usage.InputTokens == 0 && usage.OutputTokens == 0
+	switch {
+	case r.pg == nil:
+		err = errors.New("LLM usage database unavailable")
+	case r.model != "" || !zeroUsage || usage.CacheReadTokens != 0 || usage.CacheWriteTokens != 0:
+		err = r.pg.InsertLLMUsage(&db.LLMUsage{
+			TaskID:        taskID,
+			ExplorationID: expID,
+			Worker:        worker,
+			Model:         r.model,
+			ProfileName:   r.prof,
+			LatencyMs:     latencyMs,
+			InputTokens:   usage.InputTokens,
+			OutputTokens:  usage.OutputTokens,
+			CacheRead:     usage.CacheReadTokens,
+			CacheWrite:    usage.CacheWriteTokens,
+			Status:        status,
+		})
+		if err != nil {
+			log.Printf("[llmusage] insert: %v", err)
 		}
-		return
-	}
-	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
-		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
-		return
-	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
-		Model:         r.model,
-		ProfileName:   r.prof,
-		LatencyMs:     latencyMs,
-		InputTokens:   usage.InputTokens,
-		OutputTokens:  usage.OutputTokens,
-		CacheRead:     usage.CacheReadTokens,
-		CacheWrite:    usage.CacheWriteTokens,
-		Status:        status,
-	})
-	if err != nil {
-		log.Printf("[llmusage] insert: %v", err)
 	}
 	if r.usageObserver != nil && taskID != "" {
+		// 请求失败时可能确实没有消耗，成功响应缺少用量则不能推断为免费调用。
+		if err == nil && status == "ok" && zeroUsage {
+			err = errors.New("模型成功响应但未提供 Token 用量")
+		}
 		r.usageObserver(taskID, err)
 	}
 }

@@ -292,6 +292,7 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 	}{
 		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000"},
 		{"请求前余额不足", 1, 0, 0, errTaskTokenBudgetInsufficient, "剩余 Token 预算不足", "剩余额度不足"},
+		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNotifyFixture(t)
@@ -332,16 +333,19 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 100}},
 				{Type: llm.SEMessageStop},
 			}}
+			if tc.rejected == errTaskTokenUsageUnavailable {
+				provider.events = []llm.StreamEvent{{Type: llm.SETextDelta, Text: "合成回复"}, {Type: llm.SEMessageStop}}
+			}
 			s.llmOn = true
 			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
 				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
 			runtime := &taskLLMRuntime{s: s, taskID: dto.ID, agentKey: "goals"}
 			req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("合成请求")}, MaxTokens: 100}
+			task, ok := s.m.Task(dto.ID)
+			if !ok {
+				t.Fatal("未找到新建任务")
+			}
 			if tc.calls == 0 {
-				task, ok := s.m.Task(dto.ID)
-				if !ok {
-					t.Fatal("未找到新建任务")
-				}
 				s.taskAgents = map[string]*taskAgentBundle{dto.ID: {runtime: runtime}}
 				s.startTaskEngine(task)
 				policy, err := f.pg.TaskPortPolicy(id)
@@ -358,8 +362,16 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			if persisted == nil || !persisted.Paused || persisted.TokenLimit != tc.limit || !s.engine.IsPaused(dto.ID) {
 				t.Fatal("首次调用后任务上限或暂停状态不一致")
 			}
-			if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
-				t.Fatalf("再次调用应拒绝，实际 %v", err)
+			if tc.rejected != errTaskTokenUsageUnavailable {
+				if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
+					t.Fatalf("再次调用应拒绝，实际 %v", err)
+				}
+				if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, tc.rejected) {
+					t.Fatalf("无可用额度时继续任务应被拒绝，实际 %v", err)
+				}
+				if !task.lifecycleSnapshot().Paused || !s.engine.IsPaused(dto.ID) {
+					t.Fatal("继续失败后任务应保持暂停")
+				}
 			}
 			used, err := f.pg.TaskLLMTokenTotal(dto.ID)
 			if err != nil || used != tc.used || provider.calls != tc.calls {
@@ -371,7 +383,11 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				t.Fatalf("应只收到一条通知，实际 %d 条", hook.count())
 			}
 			message := markdownText(t, hook.last(t))
-			for _, want := range []string{tc.title, fmt.Sprintf("%d 个输入与输出 Token", tc.used), tc.summary, "自动暂停"} {
+			expected := []string{tc.title, tc.summary, "自动暂停"}
+			if tc.rejected != errTaskTokenUsageUnavailable {
+				expected = append(expected, fmt.Sprintf("%d 个输入与输出 Token", tc.used))
+			}
+			for _, want := range expected {
 				if !strings.Contains(message, want) {
 					t.Fatalf("通知缺少 %q", want)
 				}

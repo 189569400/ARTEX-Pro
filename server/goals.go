@@ -179,6 +179,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if t.AntiHoneypotEnabled && lifecycle.Paused && !requirePaused {
 		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
 	}
+	if lifecycle.Paused {
+		if err := s.checkTaskResumeBudget(t); err != nil {
+			return false, err
+		}
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("终态任务不能执行继续")

@@ -123,6 +123,11 @@ func TestTaskArchiveFormatCompatibility(t *testing.T) {
 }
 
 func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
+	t.Run("current", func(t *testing.T) { testTaskArchiveDatabaseRoundTrip(t, false) })
+	t.Run("legacy", func(t *testing.T) { testTaskArchiveDatabaseRoundTrip(t, true) })
+}
+
+func testTaskArchiveDatabaseRoundTrip(t *testing.T, legacy bool) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -320,10 +325,14 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err != nil || len(archivedTasks) != 1 {
 		t.Fatalf("decode archived task row: rows=%d err=%v", len(archivedTasks), err)
 	}
-	delete(archivedTasks[0], "token_limit")
-	snapshot.Tables["tasks"], err = json.Marshal(archivedTasks)
-	if err != nil {
-		t.Fatal(err)
+	wantLimit := task.TokenLimit
+	if legacy {
+		delete(archivedTasks[0], "token_limit")
+		wantLimit = 0
+		snapshot.Tables["tasks"], err = json.Marshal(archivedTasks)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	warnings, err := d.RestoreTaskArchiveWithLLMRecords(
 		archive.ID, snapshot, int64((10 * time.Minute).Seconds()), bytes.NewReader(llmRecords.Bytes()),
@@ -408,12 +417,11 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err != nil || restoredPolicy.Allows(1234) || restoredPolicy.Allows(4567) || !restoredPolicy.Allows(80) {
 		t.Fatalf("restored port policy: %v %v", restoredPolicy, err)
 	}
-	var restoredTokenLimit int64
-	if err := d.QueryRow(`SELECT token_limit FROM tasks WHERE id=$1`, task.ID).Scan(&restoredTokenLimit); err != nil {
-		t.Fatal(err)
+	if live.TokenLimit != wantLimit {
+		t.Fatalf("restored token limit=%d want %d", live.TokenLimit, wantLimit)
 	}
-	if restoredTokenLimit != 0 {
-		t.Fatalf("legacy archive without token_limit must restore as unlimited, got %d", restoredTokenLimit)
+	if used, err := d.TaskLLMTokenTotal(fmt.Sprint(task.ID)); err != nil || used != 18 {
+		t.Fatalf("restored input + output tokens=%d want 18, err=%v", used, err)
 	}
 	if err := d.QueryRow(`SELECT status,COALESCE(last_error,''),exhausted_at,created_at FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`,
 		task.ID, llmProfileID).Scan(&restoredStatus, &restoredError, &restoredExhaustedAt, &restoredCreatedAt); err != nil {

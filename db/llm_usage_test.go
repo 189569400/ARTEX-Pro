@@ -37,6 +37,14 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 			t.Fatal(err)
 		}
 	}
+	for _, usage := range []*LLMUsage{
+		{TaskID: taskID, InputTokens: -1, OutputTokens: 4},
+		{TaskID: taskID, InputTokens: 5, OutputTokens: -2},
+	} {
+		if err := d.InsertLLMUsage(usage); err == nil {
+			t.Fatal("negative usage was accepted")
+		}
+	}
 
 	total, err := d.TaskLLMTokenTotal(taskID)
 	if err != nil {

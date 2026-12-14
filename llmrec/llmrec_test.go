@@ -263,3 +263,44 @@ func TestUsageObserverRunsAfterTaskUsageIsPersisted(t *testing.T) {
 		t.Fatal("usage observer was not called")
 	}
 }
+
+func TestUsageObserverDistinguishesUnmeteredResponsesFromProviderErrors(t *testing.T) {
+	// 空模型和零用量不会写入数据库，仍须通知任务额度检查。
+	for _, tc := range []struct {
+		name        string
+		providerErr error
+	}{
+		{name: "成功但无用量"},
+		{name: "请求失败", providerErr: errors.New("fixture error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := emptyUsageProvider{err: tc.providerErr}
+			var calls int
+			rec := WrapWithUsageObserver(provider, &db.DB{}, "", "", "", "", func() bool { return false }, func(id string, err error) {
+				calls++
+				if id != "42" || (err != nil) != (tc.providerErr == nil) {
+					t.Fatalf("observer task=%s err=%v", id, err)
+				}
+			})
+			for _, err := range rec.Stream(WithTaskID(t.Context(), "42"), llm.CompletionRequest{}) {
+				if !errors.Is(err, tc.providerErr) {
+					t.Fatalf("unexpected provider error: %v", err)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("usage observer calls=%d, want 1", calls)
+			}
+		})
+	}
+}
+
+type emptyUsageProvider struct {
+	completeProvider
+	err error
+}
+
+func (p emptyUsageProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, p.err)
+	}
+}

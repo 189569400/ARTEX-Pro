@@ -183,8 +183,10 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "任务已启动，不能修改自动启动时间，请只调整自动暂停时间")
 		return
 	}
+	// 定时安排可以独立保存，额度不足时不能借修改窗口解除暂停。
+	budgetBlocked := lifecycle.Paused && s.checkTaskResumeBudget(task) != nil
 	s.m.taskStateMu.Lock()
-	keepPaused := task.AntiHoneypotEnabled && (task.lifecycleSnapshot().Paused || task.integrityInProgress.Load() > 0 ||
+	keepPaused := budgetBlocked || task.AntiHoneypotEnabled && (task.lifecycleSnapshot().Paused || task.integrityInProgress.Load() > 0 ||
 		s.engine.integrityPausePending(id))
 	nextPaused := keepPaused || !scheduled
 	revision, err := pg.ReplaceTaskRunWindow(taskID, *req.Revision, policy, nextPaused)

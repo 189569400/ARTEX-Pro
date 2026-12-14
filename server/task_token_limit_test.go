@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -195,5 +197,17 @@ WHERE snapshot->>'task_id'=$1 ORDER BY id DESC LIMIT 1`, task.ID).Scan(&eventKin
 	}
 	if eventKind != notify.EventTaskLLMError || summary == "" {
 		t.Fatalf("unexpected task notification: kind=%q summary=%q", eventKind, summary)
+	}
+
+	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"revision":0,"window":{"end":"08:00","time_zone":"UTC"}}`))
+	req.SetPathValue("id", task.ID)
+	response := httptest.NewRecorder()
+	s.updateTaskRunWindow(response, req)
+	if response.Code != http.StatusOK || !task.lifecycleSnapshot().Paused || task.windowSnapshot().revision != 1 {
+		t.Fatalf("调整定时安排应保存新版本并保留额度暂停，状态码 %d", response.Code)
+	}
+	persisted, err := m.pg.GetTask(taskID)
+	if err != nil || persisted == nil || !persisted.Paused {
+		t.Fatalf("更新定时安排后数据库应保留暂停状态: %v", err)
 	}
 }

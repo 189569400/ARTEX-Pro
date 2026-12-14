@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"sort"
 	"strconv"
 	"time"
@@ -66,6 +68,9 @@ func (d *DB) EnsureLLMUsageTable() error {
 // InsertLLMUsage appends one metering row. Best-effort: callers log and continue on
 // error (a lost metering row must never break the LLM call).
 func (d *DB) InsertLLMUsage(u *LLMUsage) error {
+	if u.InputTokens < 0 || u.OutputTokens < 0 {
+		return errors.New("模型返回的 Token 用量不能为负数")
+	}
 	var expID any
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
@@ -82,9 +87,13 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 // always-on ledger. Cache tokens are subsets of input tokens and must not be added
 // again.
 func (d *DB) TaskLLMTokenTotal(taskID string) (int64, error) {
+	return d.TaskLLMTokenTotalContext(context.Background(), taskID)
+}
+
+func (d *DB) TaskLLMTokenTotalContext(ctx context.Context, taskID string) (int64, error) {
 	var total int64
-	err := d.QueryRow(`SELECT COALESCE(SUM(input_tokens::bigint + output_tokens::bigint),0)
-FROM llm_usage WHERE COALESCE(task_id,'')=$1`, taskID).Scan(&total)
+	err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens::bigint + output_tokens::bigint),0)
+FROM llm_usage WHERE task_id=$1 OR ($1='' AND task_id IS NULL)`, taskID).Scan(&total)
 	return total, err
 }
 

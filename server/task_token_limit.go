@@ -13,6 +13,8 @@ import (
 	"github.com/wpsec/ARTEX-local/sidequestion"
 )
 
+const minTaskTokenReserve = 256
+
 var (
 	errTaskTokenLimitReached       = errors.New("任务 Token 上限已达到，任务已自动暂停")
 	errTaskTokenUsageUnavailable   = errors.New("无法确认任务 Token 用量，任务已暂停")
@@ -89,8 +91,8 @@ func taskLLMInputTokenReserve(request *llm.CompletionRequest) int64 {
 		return int64(^uint64(0) >> 1)
 	}
 	margin := estimated / 4
-	if margin < 256 {
-		margin = 256
+	if margin < minTaskTokenReserve {
+		margin = minTaskTokenReserve
 	}
 	maxInt64 := int64(^uint64(0) >> 1)
 	if estimated > maxInt64-margin {
@@ -173,20 +175,48 @@ func (s *Server) taskTokenBudgetRemaining(taskID string) (int64, bool, error) {
 	if !exists || t.TokenLimit <= 0 {
 		return 0, false, nil
 	}
-	if s.m.pg == nil {
-		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
-		return 0, true, errTaskTokenUsageUnavailable
+	used, err := s.readTaskTokenUsage(t)
+	if errors.Is(err, errTaskTokenLimitReached) {
+		s.pauseTaskForTokenLimit(t, "token_limit_reached", used)
+		return 0, true, err
 	}
-	used, err := s.m.pg.TaskLLMTokenTotal(taskID)
 	if err != nil {
 		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
-		return 0, true, errTaskTokenUsageUnavailable
-	}
-	if used >= t.TokenLimit {
-		s.pauseTaskForTokenLimit(t, "token_limit_reached", used)
-		return 0, true, errTaskTokenLimitReached
+		return 0, true, err
 	}
 	return t.TokenLimit - used, true, nil
+}
+
+func (s *Server) checkTaskResumeBudget(t *Task) error {
+	if t.TokenLimit <= 0 {
+		return nil
+	}
+	used, err := s.readTaskTokenUsage(t)
+	if err != nil {
+		return err
+	}
+	// 更短的请求仍可能适合剩余预算，只有任何请求都无法容纳时才拒绝继续。
+	if t.TokenLimit-used <= minTaskTokenReserve {
+		return errTaskTokenBudgetInsufficient
+	}
+	return nil
+}
+
+// 继续任务时已持有 concMu，读账本不能再次暂停任务或触发第二次通知。
+func (s *Server) readTaskTokenUsage(t *Task) (int64, error) {
+	if s.m.pg == nil {
+		return 0, errTaskTokenUsageUnavailable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	used, err := s.m.pg.TaskLLMTokenTotalContext(ctx, t.ID)
+	if err != nil || used < 0 {
+		return 0, errTaskTokenUsageUnavailable
+	}
+	if used >= t.TokenLimit {
+		return used, errTaskTokenLimitReached
+	}
+	return used, nil
 }
 
 func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) bool {
