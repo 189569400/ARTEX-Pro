@@ -45,6 +45,14 @@ jobs:
           cache-dependency-path: go.sum
       - run: go test -p 1 ./...
       - run: go vet ./...
+      - name: Verify task network isolation in Docker
+        timeout-minutes: 5
+        env:
+          ARTEX_TEST_DOCKER_NETWORK_IMAGE: python:3.12-slim-bookworm
+          ARTEX_TEST_DOCKER_NETWORK_POOL: 10.249.239.224/28
+        run: |
+          docker pull "$ARTEX_TEST_DOCKER_NETWORK_IMAGE"
+          go test ./sandbox -run '^TestTaskNetworkRealDockerIsolation$' -count=1 -timeout 100s -v
 
   deployment-scripts:
     name: Deployment scripts
