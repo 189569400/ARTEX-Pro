@@ -4,13 +4,17 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from evaluate import (
-    EVIDENCED_OUTCOME_FIELDS, LABEL_FIELDS, MISSING, OUTCOME_FIELDS, REVIEW_TRACE_FIELDS, REVIEW_TRACE_SCHEMAS,
+    EVIDENCED_OUTCOME_FIELDS, LABEL_FIELDS, MISSING, OUTCOME_FIELDS, PROTOCOL_LABEL_FIELDS,
+    REVIEW_TRACE_FIELDS, REVIEW_TRACE_SCHEMAS,
     attach_review_trace, compare, evaluate, load_cases, review_gap, validate_separate_development_labels,
 )
 
 
-def label(key, truth, group="group_a", split="development", source="operator_verified"):
-    return dict(id=key, group=group, split=split, truth=truth, truth_source=source)
+def label(key, truth, group="group_a", split="development", source="operator_verified", protocol=None):
+    row = dict(id=key, group=group, split=split, truth=truth, truth_source=source)
+    if protocol is not None:
+        row["protocol"] = protocol
+    return row
 
 
 def outcome(key, **updates):
@@ -139,6 +143,57 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(result["group_metrics"]["group_a"][key]["count_change"], -1)
         self.assertEqual(result["group_metrics"]["group_b"][key]["count_change"], 1)
         self.assertEqual([row["group"] for row in result["changed_stages"]], ["group_a", "group_b"])
+
+    def test_protocol_metrics_expose_protocol_specific_detection_and_false_positives(self):
+        labels = {
+            "a": label("a", "honeypot", protocol="HTTP"),
+            "b": label("b", "normal", protocol="http"),
+            "c": label("c", "honeypot", protocol="redis"),
+            "d": label("d", "normal", protocol="redis"),
+            "e": label("e", "honeypot"),
+            "f": label("f", "normal", protocol="smtp"),
+        }
+        outcomes = {
+            "a": outcome("a", observed=True, decision="suspected"),
+            "b": outcome("b", observed=True, decision="normal"),
+            "c": outcome("c", observed=True, decision="inconclusive"),
+            "d": outcome("d", observed=True, decision="suspected"),
+        }
+
+        report = evaluate(labels, outcomes, "development")
+        protocols = report["protocol_metrics"]
+        self.assertEqual(set(protocols), {"http", "redis", "smtp"})
+        self.assertEqual(protocols["http"]["honeypot_flag_recall"], {"count": 1, "total": 1, "rate": 1.0})
+        self.assertEqual(protocols["http"]["normal_false_positive_rate"], {"count": 0, "total": 1, "rate": 0.0})
+        self.assertEqual(protocols["redis"]["honeypot_flag_recall"], {"count": 0, "total": 1, "rate": 0.0})
+        self.assertEqual(protocols["redis"]["normal_false_positive_rate"], {"count": 1, "total": 1, "rate": 1.0})
+        self.assertEqual(protocols["redis"]["honeypot_stage_counts"], {"review_inconclusive": 1})
+        self.assertEqual(protocols["smtp"]["missing_outcomes"], 1)
+        self.assertEqual(protocols["smtp"]["normal_observation_coverage"], {"count": 0, "total": 1, "rate": 0.0})
+        self.assertEqual(report["unclassified_protocol_cases"], 1)
+        self.assertIsNone(next(row["protocol"] for row in report["cases_detail"] if row["id"] == "e"))
+
+        baseline = evaluate(labels, {
+            key: outcome(key, observed=True, decision="normal") for key in labels if key not in {"e", "f"}
+        }, "development")
+        comparison = compare(baseline, report)
+        self.assertEqual(comparison["protocol_metrics"]["http"]["honeypot_flag_recall"]["count_change"], 1)
+        self.assertEqual(comparison["protocol_metrics"]["redis"]["normal_false_positive_rate"]["count_change"], 1)
+
+    def test_protocol_label_validation_and_schema_v2(self):
+        labels = {"a": label("a", "honeypot", protocol="http/2+tls")}
+        for protocol in ("invalid protocol", ""):
+            with self.subTest(protocol=protocol), self.assertRaisesRegex(ValueError, "协议标识非法"):
+                evaluate({"a": label("a", "honeypot", protocol=protocol)}, {}, "development")
+        invalid_null = dict(labels["a"], protocol=None)
+        with self.assertRaisesRegex(ValueError, "协议标识非法"):
+            evaluate({"a": invalid_null}, {}, "development")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "labels.json"
+            path.write_text(json.dumps({"schema_version": 2, "cases": list(labels.values())}), encoding="utf-8")
+            loaded, _ = load_cases(path, {1: LABEL_FIELDS, 2: PROTOCOL_LABEL_FIELDS})
+            self.assertEqual(loaded, labels)
 
     def test_holdout_gate_needs_enough_verified_labels_and_complete_outcomes(self):
         labels, outcomes = {}, {}

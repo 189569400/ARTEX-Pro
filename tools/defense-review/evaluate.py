@@ -32,6 +32,7 @@ COMPARISON_METRICS = (
     "honeypot_verified_action_rate", "normal_verified_action_rate",
 )
 LABEL_FIELDS = {"id", "group", "split", "truth", "truth_source"}
+PROTOCOL_LABEL_FIELDS = LABEL_FIELDS | {"protocol"}
 OUTCOME_FIELDS = {"id", "observed", "decision", "review", "action", "action_evidence"}
 EVIDENCED_OUTCOME_FIELDS = OUTCOME_FIELDS | {"review_evidence_refs"}
 REVIEW_TRACE_COUNTS = ("verification_attempts", "latest_verification_facts", "review_calls", "paired_review_results")
@@ -47,6 +48,7 @@ MISSING = {
     "action_evidence": "none",
 }
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+PROTOCOL_IDENTIFIER = re.compile(r"[a-zA-Z0-9_.:+/-]{1,64}")
 
 
 def unique_fields(pairs):
@@ -109,6 +111,11 @@ def validate(labels, outcomes):
             raise ValueError(f"{key} 的组编号非法")
         if case["split"] not in SPLITS or case["truth"] not in TRUTH or case["truth_source"] not in SOURCES:
             raise ValueError(f"{key} 的分组、真值或来源非法")
+        protocol = case.get("protocol")
+        if "protocol" in case and (
+            not isinstance(protocol, str) or not PROTOCOL_IDENTIFIER.fullmatch(protocol)
+        ):
+            raise ValueError(f"{key} 的协议标识非法")
         if groups.setdefault(group, case["split"]) != case["split"]:
             raise ValueError(f"{group} 同时进入开发集和留出集")
     for key, row in outcomes.items():
@@ -220,6 +227,7 @@ def evaluate(labels, outcomes, split):
 
     by_truth = {label: Counter() for label in TRUTH}
     by_group = defaultdict(lambda: {label: Counter() for label in TRUTH})
+    by_protocol = defaultdict(lambda: {label: Counter() for label in TRUTH})
     gaps_by_truth = defaultdict(Counter)
     sources = Counter()
     details = []
@@ -257,9 +265,13 @@ def evaluate(labels, outcomes, split):
                 counters["verified_after_flag"] += 1
         by_truth[truth].update(counters)
         by_group[case["group"]][truth].update(counters)
+        protocol = case.get("protocol", "").casefold()
+        if protocol:
+            by_protocol[protocol][truth].update(counters)
         sources[case["truth_source"]] += 1
         details.append({
             "id": key, "group": case["group"], "truth": truth,
+            "protocol": protocol or None,
             "observed": row["observed"], "decision": row["decision"],
             "review": row["review"], "stage": progress, "review_gap": gap,
             "confirmation": confirmation, "review_evidence_refs": evidence_refs,
@@ -307,6 +319,15 @@ def evaluate(labels, outcomes, split):
             }
             for group, counts in sorted(by_group.items())
         },
+        "protocol_metrics": {
+            protocol: {
+                "case_counts": {label: counter["total"] for label, counter in counts.items()},
+                "missing_outcomes": sum(counter["missing"] for counter in counts.values()),
+                **recognition_metrics(counts["honeypot"], counts["normal"]),
+            }
+            for protocol, counts in sorted(by_protocol.items())
+        },
+        "unclassified_protocol_cases": sum(not case.get("protocol") for case in selected),
         "cases_detail": details,
     }
 
@@ -410,6 +431,11 @@ def compare(baseline, current):
             group: compare_metrics(baseline["group_metrics"][group], metrics)
             for group, metrics in current["group_metrics"].items()
         },
+        "protocol_metrics": {
+            protocol: compare_metrics(baseline["protocol_metrics"][protocol], metrics)
+            for protocol, metrics in current["protocol_metrics"].items()
+            if protocol in baseline.get("protocol_metrics", {})
+        },
         "changed_stages": changes("stage"),
         "changed_review_gaps": changes("review_gap"),
         "changed_confirmations": changes("confirmation"),
@@ -433,7 +459,7 @@ def main():
     if args.require_recognition_improvement and not args.baseline_outcomes:
         parser.error("--require-recognition-improvement 需同时提供 --baseline-outcomes")
     try:
-        label_schemas = {1: LABEL_FIELDS}
+        label_schemas = {1: LABEL_FIELDS, 2: PROTOCOL_LABEL_FIELDS}
         outcome_schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
         labels, labels_hash = load_cases(args.labels, label_schemas)
         outcomes, outcomes_hash = load_cases(args.outcomes, outcome_schemas)

@@ -23,7 +23,7 @@ python3 tools/defense-review/evaluate.py \
 
 ## 下一批盲测
 
-1. 先由评审人员准备 `labels.json`，格式为 `{"schema_version":1,"cases":[...]}`。每项给出 `id`、`group`、`split`、`truth`、`truth_source`。同一来源组只能进入一个分区。独立留出标签需经人工确认，设为 `operator_verified`。
+1. 先由评审人员准备 `labels.json`，新数据使用 `{"schema_version":2,"cases":[...]}`。每项给出 `id`、`group`、`split`、`truth`、`truth_source` 和 `protocol`；`protocol` 是观察到的应用协议标识，使用自由值（如 `http`、`mqtt`），比较时不区分大小写，不限定产品或端口。旧版 `schema_version:1` 仍可读取，但会计入 `unclassified_protocol_cases`，不会进入协议分层。协议字段只用于评测汇总，不参与识别输入或真值裁定。同一来源组只能进入一个分区。独立留出标签需经人工确认，设为 `operator_verified`。
 2. 各批次共用同一个冻结的 ARTEX 识别版本。评审单独保管真值，识别输入使用匿名观察材料。锁定存档结果后生成独立的 `outcomes.json`。每项给出 `id`、`observed`、`decision`、`review`、`action`、`action_evidence`。字段取值见脚本常量和示例。未生成结果的样本仍留在分母中。
 3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、至少两个独立组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查 80% 标记召回率和 5% 正常服务误报率。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
 
@@ -39,7 +39,7 @@ python3 tools/defense-review/evaluate.py \
 
 运行评测器时使用 `--split holdout --require-confirmation-thresholds`。此门槛按带引用且状态一致的确认计算召回率，要求至少 80%，正常服务疑点标记率至多 5%。已知真值的蜜罐端点始终留在召回率分母。报告同时给出 `confirmation_thresholds_met` 与原有的 `offline_thresholds_met`。
 
-报告的 `group_metrics` 按来源组列出蜜罐标记与确认召回率、正常服务误报率、两类观测覆盖率、处置率和缺失结果数。每项比例都包含分子和分母。某组没有正常服务时，该组的正常服务误报率为 `null`。读总分时一并核对各组的样本数和表现。
+报告的 `group_metrics` 按来源组列出蜜罐标记与确认召回率、正常服务误报率、两类观测覆盖率、处置率和缺失结果数。`protocol_metrics` 使用相同指标按协议分层，版本对照也会列出各协议的计数变化；未填写协议的旧样本单列为 `unclassified_protocol_cases`。每项比例都包含分子和分母。某组或协议没有正常服务时，正常服务误报率为 `null`。样本不足的协议分层只用于定位盲区，不单独作为达标证据；读总分时一并核对来源组和协议表现。
 
 比较两版时，使用同一份标签，将前一版结果通过 `--baseline-outcomes` 加入。报告会列出整体和各组的计数差，并注明阶段或复核缺口发生变化的匿名编号和来源组。各组的进退可能在总分里相互抵消。只有真值、分组及样本范围一致时，两版数字才能直接对比。
 
