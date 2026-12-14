@@ -411,6 +411,9 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 					t.Fatalf("通知缺少 %q", want)
 				}
 			}
+				if tc.rejected == errTaskTokenUsageUnavailable && strings.Contains(message, "预留") {
+					t.Fatal("用量无法确认时不能声称按预留额度计费")
+				}
 			var state string
 			if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
 JOIN notification_events e ON e.id=d.event_id
