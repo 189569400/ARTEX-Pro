@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { sseUrl } from "@/lib/api";
@@ -126,7 +127,7 @@ export default function LogsPage() {
   }, [lines, q, level]);
 
   React.useEffect(() => {
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
+    if (filtered.length > 0 && stick.current && !paused) bottom.current?.scrollIntoView();
   }, [filtered, paused]);
 
   const counts = React.useMemo(() => {
@@ -212,6 +213,7 @@ export default function LogsPage() {
                 l.tag && l.text.startsWith("[" + l.tag + "]")
                   ? l.text.slice(l.tag.length + 2).trimStart()
                   : l.text;
+              const taskRef = /^(?:\[task\]|\[seed\]) task_id=([1-9]\d{0,18}) /.exec(l.text);
               return (
                 <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
@@ -219,7 +221,21 @@ export default function LogsPage() {
                   {l.tag && (
                     <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-foreground/70">{l.tag}</span>
                   )}
-                  <span className={cn("min-w-0 whitespace-pre-wrap break-words", levelTone[l.level])}>{body}</span>
+                  {taskRef && (
+                    <Link
+                      className="shrink-0 text-primary underline underline-offset-2"
+                      href={`/function/tasks/detail?id=${taskRef[1]}&tab=overview`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      prefetch={false}
+                      title="在新标签页查看任务描述和目标"
+                    >
+                      任务 #{taskRef[1]}
+                    </Link>
+                  )}
+                  <span className={cn("min-w-0 whitespace-pre-wrap break-words", levelTone[l.level])}>
+                    {taskRef ? l.text.slice(taskRef[0].length) : body}
+                  </span>
                 </div>
               );
             })

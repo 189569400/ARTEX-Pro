@@ -1996,7 +1996,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] 新建任务 #%s", t.ID)
+	log.Printf("[task] task_id=%s 创建成功 exploration_id=%d token_limit=%d timeout_seconds=%d profiles=%d intercept_rules=%d",
+		t.ID, t.ExpID, t.TokenLimit, req.TimeoutSeconds, len(req.LLMProfileIDs), len(interceptRules))
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
@@ -2142,15 +2143,30 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
+func seedErrorDetail(err error) string {
+	// 数据库错误详情可能包含整行数据，SQLSTATE 足以定位错误类别。
+	var pgErr interface{ SQLState() string }
+	switch {
+	case errors.As(err, &pgErr):
+		return fmt.Sprintf("sqlstate=%q", pgErr.SQLState())
+	case errors.Is(err, context.DeadlineExceeded):
+		return "reason=timeout"
+	case errors.Is(err, context.Canceled):
+		return "reason=canceled"
+	default:
+		return fmt.Sprintf("type=%T", err)
+	}
+}
+
 func (s *Server) seed(t *Task, text string) int64 {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
-		log.Printf("[seed] task %s: 未能解析目标 host/IP，不创建站点（请手动配置 scope）", t.ID)
+		log.Printf("[seed] task_id=%s stage=parse skip 未解析出目标主机，请核对任务描述、目标和范围", t.ID)
 		return 0
 	}
 	// P0-1 guard: never treat the configured LLM gateway as a target.
 	if gw := s.llmHost(); gw != "" && host == gw {
-		log.Printf("[seed] task %s: 拒绝将 LLM 网关作为目标", t.ID)
+		log.Printf("[seed] task_id=%s stage=scope 拒绝将 LLM 网关作为目标", t.ID)
 		return 0
 	}
 
@@ -2158,28 +2174,45 @@ func (s *Server) seed(t *Task, text string) int64 {
 	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
 		u += ":" + strconv.Itoa(port)
 	}
+	// 只记录解析后的连接地址，任务原文和 URL 中的认证信息留在任务上下文里。
+	detail := fmt.Sprintf("task_id=%s target=%q", t.ID, scheme+"://"+net.JoinHostPort(host, strconv.Itoa(port)))
+	as := s.m.Assets()
+	if as == nil {
+		log.Printf("[seed] %s stage=store 初始化失败，资产存储不可用", detail)
+		return 0
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		log.Printf("[seed] %s stage=task 初始化失败，任务编号无效", detail)
+		return 0
+	}
 	var rootID int64
-	if as := s.m.Assets(); as != nil {
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
-		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
-		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
-		}
-		if rootID > 0 {
-			_ = as.SetTaskAssetSource(taskID, rootID, "task", "由任务描述或目标初始化", nil)
+	if net.ParseIP(host) != nil {
+		rootID, err = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
+	} else if scheme == "https" || scheme == "http" {
+		rootID, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
+	} else {
+		rootID, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
+	}
+	if err != nil {
+		log.Printf("[seed] %s stage=asset 资产写入失败 %s", detail, seedErrorDetail(err))
+		return 0
+	}
+	if rootID <= 0 {
+		log.Printf("[seed] %s stage=asset 资产写入失败，未返回有效资产编号", detail)
+		return 0
+	}
+	log.Printf("[seed] %s stage=asset 资产已就绪 asset_id=%d", detail, rootID)
+	if err := as.SetTaskAssetSource(taskID, rootID, "task", "由任务描述或目标初始化", nil); err != nil {
+		log.Printf("[seed] %s stage=source asset_id=%d 资产来源登记失败 %s", detail, rootID, seedErrorDetail(err))
+	}
+	if begin, err := t.Store.OriginFactID(); err != nil {
+		log.Printf("[seed] %s stage=origin asset_id=%d 读取起始记录失败 %s", detail, rootID, seedErrorDetail(err))
+	} else if begin > 0 {
+		if err := t.Store.Anchor(begin, rootID); err != nil {
+			log.Printf("[seed] %s stage=anchor asset_id=%d origin_id=%d 关联失败 %s", detail, rootID, begin, seedErrorDetail(err))
 		}
 	}
-	// anchor the seeded assets to this task's begin root as lineage/provenance
-	// (the asset graph is global and shared; anchoring no longer gates reads).
-	if rootID > 0 {
-		if begin, _ := t.Store.OriginFactID(); begin > 0 {
-			_ = t.Store.Anchor(begin, rootID)
-		}
-	}
-	log.Printf("[seed] task %s: 目标资产 ID %d", t.ID, rootID)
 	// 不在这里 Notify:首轮是否触发统一由 engine.Run 的 HasActiveIntent 决定(种子意图任务
 	// 跳过首轮)。seed 早于 Run 执行,若在此 Notify 会 buffered 到通道、被 plannerLoop 启动时
 	// 消费掉而绕过 Run 的门控 → 种子任务仍误触发首轮。
