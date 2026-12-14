@@ -125,6 +125,46 @@ func TestTaskRunnerPauseAndResumeUseDedicatedLifecycleController(t *testing.T) {
 	}
 }
 
+func TestSandboxLifecycleErrorTracksPauseAndResumeFailures(t *testing.T) {
+	want := errors.New("sandbox control unavailable")
+	fake := &taskRunnerLifecycleFake{err: want}
+	s := &Server{workerCommandRunner: fake}
+	task := &Task{ID: "29"}
+
+	if err := s.pauseTaskSandbox(context.Background(), task); !errors.Is(err, want) {
+		t.Fatalf("pause error=%v, want %v", err, want)
+	}
+	if got := task.lifecycleSnapshot().SandboxError; got == "" {
+		t.Fatal("pause failure must be visible in the task lifecycle")
+	}
+
+	fake.err = nil
+	if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	if got := task.lifecycleSnapshot().SandboxError; got != "" {
+		t.Fatalf("successful pause retry retained lifecycle error %q", got)
+	}
+
+	fake.err = want
+	if err := s.resumeTaskSandbox(context.Background(), task); !errors.Is(err, want) {
+		t.Fatalf("resume error=%v, want %v", err, want)
+	}
+	if got := task.lifecycleSnapshot().SandboxError; got == "" {
+		t.Fatal("resume failure must be visible in the task lifecycle")
+	}
+}
+
+func TestSandboxPauseRequiresSupervisorForIsolatedTask(t *testing.T) {
+	task := &Task{ID: "29", AntiHoneypotEnabled: true}
+	if err := (&Server{}).pauseTaskSandbox(context.Background(), task); err == nil {
+		t.Fatal("isolated task pause succeeded without a Sandbox Supervisor")
+	}
+	if got := task.lifecycleSnapshot().SandboxError; got == "" {
+		t.Fatal("missing Supervisor must be visible in the task lifecycle")
+	}
+}
+
 func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

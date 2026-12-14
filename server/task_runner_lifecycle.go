@@ -81,14 +81,25 @@ func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
 }
 
 func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
-	if s == nil || s.workerCommandRunner == nil || task == nil {
+	if task == nil {
 		return nil
+	}
+	if s == nil || s.workerCommandRunner == nil {
+		var err error
+		if task.AntiHoneypotEnabled {
+			err = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已冻结")
+		}
+		setTaskSandboxError(task, err)
+		return err
 	}
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
 	if err != nil || taskID <= 0 {
-		return fmt.Errorf("invalid task id for sandbox pause")
+		err = fmt.Errorf("invalid task id for sandbox pause")
+	} else {
+		err = s.pauseTaskRunner(ctx, taskID)
 	}
-	return s.pauseTaskRunner(ctx, taskID)
+	setTaskSandboxError(task, err)
+	return err
 }
 
 func (s *Server) resumeTaskRunner(ctx context.Context, taskID int64) error {
@@ -111,14 +122,38 @@ func (s *Server) resumeTaskRunner(ctx context.Context, taskID int64) error {
 }
 
 func (s *Server) resumeTaskSandbox(ctx context.Context, task *Task) error {
-	if s == nil || s.workerCommandRunner == nil || task == nil {
+	if task == nil {
 		return nil
+	}
+	if s == nil || s.workerCommandRunner == nil {
+		var err error
+		if task.AntiHoneypotEnabled {
+			err = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已恢复")
+		}
+		setTaskSandboxError(task, err)
+		return err
 	}
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
 	if err != nil || taskID <= 0 {
-		return fmt.Errorf("invalid task id for sandbox resume")
+		err = fmt.Errorf("invalid task id for sandbox resume")
+	} else {
+		err = s.resumeTaskRunner(ctx, taskID)
 	}
-	return s.resumeTaskRunner(ctx, taskID)
+	setTaskSandboxError(task, err)
+	return err
+}
+
+func setTaskSandboxError(task *Task, err error) {
+	if task == nil {
+		return
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		if err != nil {
+			state.SandboxError = err.Error()
+		} else {
+			state.SandboxError = ""
+		}
+	})
 }
 
 func (s *Server) confirmIntegrityRunnerRelease(taskID int64) error {

@@ -51,6 +51,7 @@ const task: Record<string, StatusMeta> = {
   queued: { label: "排队中", tone: "amber" },
   running: { label: "运行中", tone: "blue" },
   paused: { label: "已暂停", tone: "amber" },
+  sandbox_lifecycle_error: { label: "沙箱状态异常", tone: "red" },
   stopping: { label: "停止中", tone: "amber" },
   stopped: { label: "已停止", tone: "slate" },
   done: { label: "已完成", tone: "green" },

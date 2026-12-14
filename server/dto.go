@@ -46,6 +46,7 @@ type TaskDTO struct {
 	CompletedUnix       int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
 	LastActivity        int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
 	Paused              bool               `json:"paused"`
+	SandboxError        string             `json:"sandbox_lifecycle_error,omitempty"`
 	Queued              bool               `json:"queued"`
 	RunnerActive        bool               `json:"runner_active,omitempty"`
 	RunnerReleased      bool               `json:"runner_released,omitempty"`
@@ -151,6 +152,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CompletedAt:         completedRFC(lifecycle.CompletedAt),
 		CompletedUnix:       lifecycle.CompletedAt,
 		Paused:              lifecycle.Paused,
+		SandboxError:        lifecycle.SandboxError,
 		Queued:              lifecycle.Queued,
 		LLMProfileID:        llmState.ProfileID,
 		LLMProfileIDs:       profileIDs,

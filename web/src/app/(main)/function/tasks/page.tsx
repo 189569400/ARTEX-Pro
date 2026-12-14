@@ -1253,7 +1253,15 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <span title={task.sandbox_lifecycle_error ?? undefined}>
+          <StatusBadge
+            domain="task"
+            value={task.sandbox_lifecycle_error && !["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)
+              ? "sandbox_lifecycle_error"
+              : task.status}
+            dot
+          />
+        </span>
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">

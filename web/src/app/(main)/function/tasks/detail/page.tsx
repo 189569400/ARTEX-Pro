@@ -402,6 +402,12 @@ function TaskDetailInner() {
     archiveDisabledReason = `任务被未归档任务 #${task.archive_blocked_by_task_id} 直接继承，请先归档依赖任务`;
   }
   const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
+  let statusDomain: "task" | "engine" = terminal || stoppingStatus ? "task" : "engine";
+  let statusValue: string = terminal || stoppingStatus ? task.status : engineMode;
+  if (task.sandbox_lifecycle_error && !terminal && !stoppingStatus) {
+    statusDomain = "task";
+    statusValue = "sandbox_lifecycle_error";
+  }
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
   let controlLabel = "暂停";
@@ -467,7 +473,13 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           {task.run_window_status !== "pausing" && (
-            <StatusBadge domain={terminal || stoppingStatus ? "task" : "engine"} value={terminal || stoppingStatus ? task.status : engineMode} dot />
+            <span title={task.sandbox_lifecycle_error ?? undefined}>
+              <StatusBadge
+                domain={statusDomain}
+                value={statusValue}
+                dot
+              />
+            </span>
           )}
           {task.runner_released && (
             <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
