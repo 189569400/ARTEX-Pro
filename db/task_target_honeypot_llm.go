@@ -101,6 +101,7 @@ const maxTaskTargetHoneypotReviewedCasesPerTask = 8
 const MaxTaskTargetHoneypotReviewedCaseHostKeys = 64
 
 type TaskTargetHoneypotReviewedCase struct {
+	SourceTaskID     int64
 	RiskID           int64
 	State            string
 	AssessmentInput  []byte
@@ -880,7 +881,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int, exc
 			FROM reviewed_ranked
 			WHERE task_label_rank <= $3
 		)
-		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
+			SELECT reviewed.task_id, reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
 				COALESCE((
 					SELECT jsonb_agg(snapshot.features ORDER BY snapshot.context_rank, snapshot.feature_score DESC, snapshot.id DESC)
 					FROM (
@@ -938,7 +939,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int, exc
 	cases := make([]TaskTargetHoneypotReviewedCase, 0, limit)
 	for rows.Next() {
 		var item TaskTargetHoneypotReviewedCase
-		if err := rows.Scan(&item.RiskID, &item.State, &item.AssessmentInput, &item.CreatedAt, &item.FeatureSnapshots); err != nil {
+		if err := rows.Scan(&item.SourceTaskID, &item.RiskID, &item.State, &item.AssessmentInput, &item.CreatedAt, &item.FeatureSnapshots); err != nil {
 			return nil, err
 		}
 		cases = append(cases, item)

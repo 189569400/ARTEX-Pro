@@ -95,6 +95,42 @@ func TestTargetHoneypotReviewedCaseHostKeysFailClosedWhenAliasesAreIncomplete(t 
 	}
 }
 
+func TestTargetHoneypotDiverseReviewedCasesPrefersDifferentSourceTasks(t *testing.T) {
+	ranked := []rankedTargetHoneypotReviewedCase{
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 100, order: 0, sourceTaskID: 11},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 99, order: 1, sourceTaskID: 11},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 95, order: 2, sourceTaskID: 12},
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 90, order: 3, sourceTaskID: 13},
+	}
+
+	got := targetHoneypotDiverseReviewedCases(ranked)
+	if len(got) != 3 {
+		t.Fatalf("selected %d cases, want 3: %+v", len(got), got)
+	}
+	for index, expectedTaskID := range []int64{11, 12, 13} {
+		if got[index].sourceTaskID != expectedTaskID {
+			t.Fatalf("case %d source task=%d, want=%d: %+v", index, got[index].sourceTaskID, expectedTaskID, got)
+		}
+	}
+	if got[0].Label != "honeypot" || got[1].Label != "normal" || got[2].Label != "honeypot" {
+		t.Fatalf("selection lost label balance while diversifying source tasks: %+v", got)
+	}
+}
+
+func TestTargetHoneypotDiverseReviewedCasesFillsWhenOnlyOneSourceTaskExists(t *testing.T) {
+	ranked := []rankedTargetHoneypotReviewedCase{
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 100, order: 0, sourceTaskID: 21},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 99, order: 1, sourceTaskID: 21},
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 95, order: 2, sourceTaskID: 21},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 90, order: 3, sourceTaskID: 21},
+	}
+
+	got := targetHoneypotDiverseReviewedCases(ranked)
+	if len(got) != targetHoneypotReviewedCaseLimit {
+		t.Fatalf("selected %d cases, want fallback to fill %d slots: %+v", len(got), targetHoneypotReviewedCaseLimit, got)
+	}
+}
+
 func TestTargetHoneypotLLMAssessmentSlotsBoundConcurrency(t *testing.T) {
 	t.Parallel()
 	server := &Server{}

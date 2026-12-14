@@ -339,6 +339,11 @@ func TestReviewedTaskTargetHoneypotCasesInterleavesReviewedLabels(t *testing.T) 
 			t.Fatalf("review labels were not interleaved at positions %d and %d: %+v", index-1, index, items)
 		}
 	}
+	for _, item := range items {
+		if item.SourceTaskID != trainingTask.ID {
+			t.Fatalf("reviewed case source task=%d, want=%d", item.SourceTaskID, trainingTask.ID)
+		}
+	}
 }
 
 func TestReviewedTaskTargetHoneypotCasesCapsSamplesPerTask(t *testing.T) {

@@ -177,6 +177,7 @@ type targetHoneypotRelatedEndpointBehavior struct {
 }
 
 type targetHoneypotReviewedCase struct {
+	sourceTaskID        int64
 	Label               string              `json:"label"`
 	TransportProtocol   string              `json:"transport_protocol"`
 	ApplicationProtocol string              `json:"application_protocol,omitempty"`
@@ -193,6 +194,15 @@ type targetHoneypotReviewedCase struct {
 	TLSCipherSuite      string              `json:"tls_cipher_suite,omitempty"`
 	TLSALPN             string              `json:"tls_alpn,omitempty"`
 }
+
+type rankedTargetHoneypotReviewedCase struct {
+	item         targetHoneypotReviewedCase
+	score        int
+	order        int
+	sourceTaskID int64
+}
+
+const targetHoneypotReviewedCaseLimit = 3
 
 type targetHoneypotObservedService struct {
 	Port    int    `json:"port"`
@@ -1687,12 +1697,7 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 		log.Printf("[target-honeypot-llm] task=%d 读取同实例已复核案例失败: %v", taskID, err)
 		return nil
 	}
-	type rankedCase struct {
-		item  targetHoneypotReviewedCase
-		score int
-		order int
-	}
-	ranked := make([]rankedCase, 0, len(cases))
+	ranked := make([]rankedTargetHoneypotReviewedCase, 0, len(cases))
 	for index, reviewed := range cases {
 		var previous targetHoneypotLLMSummary
 		if len(reviewed.AssessmentInput) > 0 {
@@ -1720,7 +1725,8 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 			continue
 		}
 		item := targetHoneypotReviewedCase{
-			Label: label, TransportProtocol: previous.TransportProtocol,
+			sourceTaskID: reviewed.SourceTaskID,
+			Label:        label, TransportProtocol: previous.TransportProtocol,
 			ApplicationProtocol: previous.ApplicationProtocol, FeatureMatchKinds: featureMatchKinds,
 			ServiceType: targetHoneypotLLMText(previous.ServiceType, 64),
 			ServiceName: targetHoneypotLLMText(previous.ServiceName, 128),
@@ -1735,7 +1741,9 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 			item.TLSCipherSuite = targetHoneypotLLMText(previous.TCPProbeTLS.CipherSuite, 128)
 			item.TLSALPN = targetHoneypotLLMText(previous.TCPProbeTLS.ALPN, 128)
 		}
-		ranked = append(ranked, rankedCase{item: item, score: score, order: index})
+		ranked = append(ranked, rankedTargetHoneypotReviewedCase{
+			item: item, score: score, order: index, sourceTaskID: reviewed.SourceTaskID,
+		})
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
 		if ranked[i].score != ranked[j].score {
@@ -1743,15 +1751,40 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 		}
 		return ranked[i].order < ranked[j].order
 	})
-	result := make([]targetHoneypotReviewedCase, 0, 3)
+	return targetHoneypotDiverseReviewedCases(ranked)
+}
+
+func targetHoneypotDiverseReviewedCases(ranked []rankedTargetHoneypotReviewedCase) []targetHoneypotReviewedCase {
+	// A task is only a coarse source-diversity proxy; use distinct tasks first, then fill spare slots.
+	result := make([]targetHoneypotReviewedCase, 0, targetHoneypotReviewedCaseLimit)
 	labelCounts := map[string]int{}
-	for _, candidate := range ranked {
-		if labelCounts[candidate.item.Label] >= 2 {
-			continue
+	taskCounts := map[int64]int{}
+	selected := map[int]struct{}{}
+	appendCandidate := func(candidate rankedTargetHoneypotReviewedCase, allowTaskRepeat bool) {
+		if len(result) >= targetHoneypotReviewedCaseLimit || labelCounts[candidate.item.Label] >= 2 || candidate.sourceTaskID <= 0 {
+			return
 		}
+		if _, exists := selected[candidate.order]; exists {
+			return
+		}
+		if !allowTaskRepeat && taskCounts[candidate.sourceTaskID] > 0 {
+			return
+		}
+		selected[candidate.order] = struct{}{}
+		candidate.item.sourceTaskID = candidate.sourceTaskID
 		result = append(result, candidate.item)
 		labelCounts[candidate.item.Label]++
-		if len(result) == 3 {
+		taskCounts[candidate.sourceTaskID]++
+	}
+	for _, candidate := range ranked {
+		appendCandidate(candidate, false)
+		if len(result) == targetHoneypotReviewedCaseLimit {
+			return result
+		}
+	}
+	for _, candidate := range ranked {
+		appendCandidate(candidate, true)
+		if len(result) == targetHoneypotReviewedCaseLimit {
 			break
 		}
 	}
