@@ -61,3 +61,84 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 		t.Fatalf("unexpected token breakdown: %+v", usage)
 	}
 }
+
+func TestTaskLLMUsageReservationSettlesAndRecoversConservatively(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTaskWithOptions("token reservation", "settlement recovery", TaskCreateOptions{TokenLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := strconv.FormatInt(task.ID, 10)
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM task_llm_usage_reservations WHERE task_id=$1`, taskID); err != nil {
+			t.Errorf("delete test reservations: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, taskID); err != nil {
+			t.Errorf("delete test usage: %v", err)
+		}
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	if err := d.InsertLLMUsage(&LLMUsage{TaskID: taskID, InputTokens: 150, OutputTokens: 50, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	first, err := d.BeginTaskLLMUsageReservation(ctx, taskID, 800)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.BeginTaskLLMUsageReservation(ctx, taskID, 800); err == nil {
+		t.Fatal("a task admitted two simultaneous token reservations")
+	}
+	if err := d.SettleTaskLLMUsageReservation(ctx, first, &LLMUsage{TaskID: taskID, InputTokens: 30, OutputTokens: 20, Status: "ok"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 250 {
+		t.Fatalf("settled usage total=%d err=%v, want 250", total, err)
+	}
+	if reserved, err := d.TaskLLMTokenReservationTotal(ctx, taskID); err != nil || reserved != 0 {
+		t.Fatalf("settled uncertain reserve=%d err=%v, want 0", reserved, err)
+	}
+
+	partial, err := d.BeginTaskLLMUsageReservation(ctx, taskID, 750)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SettleTaskLLMUsageReservation(ctx, partial, &LLMUsage{TaskID: taskID, InputTokens: 100, Status: "ok"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1000 {
+		t.Fatalf("partial usage plus reserve total=%d err=%v, want 1000", total, err)
+	}
+	if reserved, err := d.TaskLLMTokenReservationTotal(ctx, taskID); err != nil || reserved != 650 {
+		t.Fatalf("partial usage reserve=%d err=%v, want 650", reserved, err)
+	}
+
+	crashed, err := d.BeginTaskLLMUsageReservation(ctx, taskID, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecoverTaskLLMUsageReservation(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1500 {
+		t.Fatalf("recovered usage total=%d err=%v, want 1500", total, err)
+	}
+	if reserved, err := d.TaskLLMTokenReservationTotal(ctx, taskID); err != nil || reserved != 1150 {
+		t.Fatalf("recovered reserve=%d err=%v, want 1150", reserved, err)
+	}
+	if err := d.SettleTaskLLMUsageReservation(ctx, crashed, &LLMUsage{TaskID: taskID, InputTokens: 10, OutputTokens: 10, Status: "ok"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1020 {
+		t.Fatalf("late successful settlement total=%d err=%v, want 1020", total, err)
+	}
+}

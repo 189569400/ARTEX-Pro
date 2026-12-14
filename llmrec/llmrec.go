@@ -70,11 +70,12 @@ type Recorder struct {
 	// thinkingType / reasoningEffort 是配置级思考参数(思考开关 / 思考强度)。它们在
 	// norma 的 buildBody() 里从 provider 配置注入真正的 HTTP body,不出现在
 	// CompletionRequest 上,故 Recorder 需在此单独带一份,序列化时写进录制。
-	thinkingType    string
-	reasoningEffort string
-	enabled         func() bool // reports whether recording is currently on; nil = always record
-	usageObserver   func(taskID string, recordErr error)
-	taskAdmission   func(context.Context, string, *llm.CompletionRequest) (func(), error)
+	thinkingType              string
+	reasoningEffort           string
+	enabled                   func() bool // reports whether recording is currently on; nil = always record
+	usageObserver             func(taskID string, recordErr error)
+	taskAdmission             func(context.Context, string, *llm.CompletionRequest) (func(), error)
+	usageReservationAdmission func(context.Context, string, *llm.CompletionRequest) (int64, func(), error)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -100,19 +101,42 @@ func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, pro
 	}
 }
 
-func (r *Recorder) admitTask(ctx context.Context, req *llm.CompletionRequest) (func(), error) {
+// WrapWithUsageObserverAndReservation keeps limited provider calls charged across
+// process interruptions by reserving budget before dispatch and settling afterward.
+func WrapWithUsageObserverAndReservation(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(context.Context, string, *llm.CompletionRequest) (int64, func(), error)) *Recorder {
+	return &Recorder{
+		inner: inner, pg: pg, model: model, prof: profName,
+		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer,
+		usageReservationAdmission: admission,
+	}
+}
+
+func (r *Recorder) admitTask(ctx context.Context, req *llm.CompletionRequest) (int64, func(), error) {
 	taskID := TaskIDFrom(ctx)
-	if taskID == "" || r.taskAdmission == nil {
-		return func() {}, nil
+	if taskID == "" {
+		return 0, func() {}, nil
+	}
+	if r.usageReservationAdmission != nil {
+		reservationID, release, err := r.usageReservationAdmission(ctx, taskID, req)
+		if err != nil {
+			return 0, nil, err
+		}
+		if release == nil {
+			release = func() {}
+		}
+		return reservationID, release, nil
+	}
+	if r.taskAdmission == nil {
+		return 0, func() {}, nil
 	}
 	release, err := r.taskAdmission(ctx, taskID, req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if release == nil {
 		release = func() {}
 	}
-	return release, nil
+	return 0, release, nil
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -168,7 +192,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	return func(yield func(llm.StreamEvent, error) bool) {
 		request := req
 		callCtx := ctx
-		release, err := r.admitTask(callCtx, &request)
+		reservationID, release, err := r.admitTask(callCtx, &request)
 		if err != nil {
 			yield(llm.StreamEvent{}, err)
 			return
@@ -202,7 +226,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput)
+			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(request, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -257,7 +281,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	release, err := r.admitTask(ctx, &req)
+	reservationID, release, err := r.admitTask(ctx, &req)
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
@@ -294,7 +318,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 			break
 		}
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput)
+	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -313,12 +337,29 @@ func thinkingText(msg llm.Message) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, hasOutput bool) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, hasOutput bool, reservationID int64) {
 	var err error
 	zeroUsage := usage.InputTokens == 0 && usage.OutputTokens == 0
+	usageComplete := !zeroUsage && !(hasOutput && usage.OutputTokens == 0)
 	switch {
 	case r.pg == nil:
 		err = errors.New("LLM usage database unavailable")
+	case reservationID > 0:
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = r.pg.SettleTaskLLMUsageReservation(ctx, reservationID, &db.LLMUsage{
+			TaskID:        taskID,
+			ExplorationID: expID,
+			Worker:        worker,
+			Model:         r.model,
+			ProfileName:   r.prof,
+			LatencyMs:     latencyMs,
+			InputTokens:   usage.InputTokens,
+			OutputTokens:  usage.OutputTokens,
+			CacheRead:     usage.CacheReadTokens,
+			CacheWrite:    usage.CacheWriteTokens,
+			Status:        status,
+		}, usageComplete)
 	case r.model != "" || !zeroUsage || usage.CacheReadTokens != 0 || usage.CacheWriteTokens != 0:
 		err = r.pg.InsertLLMUsage(&db.LLMUsage{
 			TaskID:        taskID,

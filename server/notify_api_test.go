@@ -319,6 +319,9 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
+				if _, err := f.pg.Exec(`DELETE FROM task_llm_usage_reservations WHERE task_id=$1`, dto.ID); err != nil {
+					t.Errorf("清理 Token 预留失败: %v", err)
+				}
 				if _, err := f.pg.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, dto.ID); err != nil {
 					t.Errorf("清理测试用量失败: %v", err)
 				}
@@ -348,8 +351,8 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				}
 			}
 			s.llmOn = true
-			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
-				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
+			s.llmProv = llmrec.WrapWithUsageObserverAndReservation(provider, f.pg, "fixture", "fixture", "", "",
+				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCallWithReservation)
 			runtime := &taskLLMRuntime{s: s, taskID: dto.ID, agentKey: "goals"}
 			req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("合成请求")}, MaxTokens: 100}
 			task, ok := s.m.Task(dto.ID)
@@ -396,7 +399,11 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				}
 			}
 			used, err := f.pg.TaskLLMTokenTotal(dto.ID)
-			if err != nil || used != tc.used || provider.calls != tc.calls {
+			wantUsed := int64(tc.used)
+			if tc.rejected == errTaskTokenUsageUnavailable && tc.calls > 0 {
+				wantUsed = tc.limit
+			}
+			if err != nil || used != wantUsed || provider.calls != tc.calls {
 				t.Fatalf("模型调用 %d 次，用量 %d，错误 %v", provider.calls, used, err)
 			}
 			f.deliver(t, channelID, "")

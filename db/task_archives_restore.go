@@ -77,6 +77,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM task_llm_usage_reservations WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+		return err
+	}
 	for _, table := range []string{"skill_usage", "tool_usage"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE task_id=$1 OR exploration_id=$2`, taskID, expID); err != nil {
 			return err
@@ -303,7 +306,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else if err := insertArchiveRows(tx, "llm_records", remappedTables["llm_records"]); err != nil {
 		return nil, fmt.Errorf("restore llm_records: %w", err)
 	}
-	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage"} {
+	for _, table := range []string{"llm_usage", "task_llm_usage_reservations", "skill_usage", "tool_usage"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -431,7 +434,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"finding_delivery_reports": true,
 		"task_cyberspace_evidence": true, "task_cyberspace_candidates": true, "task_cyberspace_reviews": true,
 		"task_redteam_authorization_scopes": true,
-		"llm_records":                       true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
+		"llm_records":                       true, "llm_usage": true, "task_llm_usage_reservations": true,
+		"skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}
 	if !allowed[table] {

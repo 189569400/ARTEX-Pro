@@ -171,6 +171,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatal(err)
 	}
 	defer func() {
+		_, _ = d.Exec(`DELETE FROM task_llm_usage_reservations WHERE task_id=$1`, fmt.Sprint(task.ID))
 		_, _ = d.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, fmt.Sprint(task.ID), task.ExplorationID)
 		_, _ = d.Exec(`DELETE FROM skill_usage WHERE task_id=$1 OR exploration_id=$2`, task.ID, task.ExplorationID)
 		_, _ = d.Exec(`DELETE FROM tool_usage WHERE task_id=$1 OR exploration_id=$2`, task.ID, task.ExplorationID)
@@ -227,6 +228,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.InsertLLMUsage(&LLMUsage{TaskID: fmt.Sprint(task.ID), ExplorationID: task.ExplorationID, Worker: "worker", Model: "test", ProfileName: profileName, InputTokens: 11, OutputTokens: 7}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.BeginTaskLLMUsageReservation(t.Context(), fmt.Sprint(task.ID), 700); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.InsertSkillUsage(&SkillUsage{Skill: skillName, AgentKey: "worker", TaskID: task.ID, ExplorationID: task.ExplorationID, Found: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +274,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if snapshot.DataCounts["task_cyberspace_candidates"] != 1 {
 		t.Fatal("snapshot omitted the pending cyberspace candidate")
 	}
+	if snapshot.DataCounts["task_llm_usage_reservations"] != 1 {
+		t.Fatal("snapshot omitted the unconfirmed token reservation")
+	}
 	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/test-task.tar.zst", "abc", 100, 50); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +293,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.QueryRow(`SELECT count(*) FROM task_cyberspace_candidates WHERE task_id=$1`, task.ID).Scan(&hotCandidates); err != nil || hotCandidates != 0 {
 		t.Fatalf("hot candidates were not archived: count=%d err=%v", hotCandidates, err)
 	}
-	var nodes, assets, usage int
+	var nodes, assets, usage, reservations int
 	if err := d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID).Scan(&nodes); err != nil {
 		t.Fatal(err)
 	}
@@ -296,8 +303,11 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&usage); err != nil {
 		t.Fatal(err)
 	}
-	if nodes != 0 || assets != 0 || usage != 0 {
-		t.Fatalf("hot compaction left nodes=%d assets=%d usage=%d", nodes, assets, usage)
+	if err := d.QueryRow(`SELECT count(*) FROM task_llm_usage_reservations WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&reservations); err != nil {
+		t.Fatal(err)
+	}
+	if nodes != 0 || assets != 0 || usage != 0 || reservations != 0 {
+		t.Fatalf("hot compaction left nodes=%d assets=%d usage=%d reservations=%d", nodes, assets, usage, reservations)
 	}
 	ready, err := d.GetTaskArchive(archive.ID)
 	if err != nil || ready == nil || ready.State != ArchiveReady {
@@ -393,8 +403,11 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&usage); err != nil {
 		t.Fatal(err)
 	}
-	if nodes < 2 || assets != 1 || usage != 1 {
-		t.Fatalf("restore incomplete nodes=%d assets=%d usage=%d", nodes, assets, usage)
+	if err := d.QueryRow(`SELECT count(*) FROM task_llm_usage_reservations WHERE task_id=$1 AND state='uncertain' AND reserved_tokens=700`, fmt.Sprint(task.ID)).Scan(&reservations); err != nil {
+		t.Fatal(err)
+	}
+	if nodes < 2 || assets != 1 || usage != 1 || reservations != 1 {
+		t.Fatalf("restore incomplete nodes=%d assets=%d usage=%d reservations=%d", nodes, assets, usage, reservations)
 	}
 	var restoredRawRequest, restoredRawResponse string
 	if err := d.QueryRow(`SELECT COALESCE(raw_request,''),COALESCE(raw_response,'') FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).
@@ -420,8 +433,8 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if live.TokenLimit != wantLimit {
 		t.Fatalf("restored token limit=%d want %d", live.TokenLimit, wantLimit)
 	}
-	if used, err := d.TaskLLMTokenTotal(fmt.Sprint(task.ID)); err != nil || used != 18 {
-		t.Fatalf("restored input + output tokens=%d want 18, err=%v", used, err)
+	if used, err := d.TaskLLMTokenTotal(fmt.Sprint(task.ID)); err != nil || used != 718 {
+		t.Fatalf("restored input + output tokens and reservation=%d want 718, err=%v", used, err)
 	}
 	if err := d.QueryRow(`SELECT status,COALESCE(last_error,''),exhausted_at,created_at FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`,
 		task.ID, llmProfileID).Scan(&restoredStatus, &restoredError, &restoredExhaustedAt, &restoredCreatedAt); err != nil {

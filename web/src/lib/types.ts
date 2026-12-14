@@ -53,6 +53,7 @@ export interface Task {
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
   token_limit?: number; // 0/absent = unlimited
+  token_usage_reserved?: number; // 未结算模型调用预留量，不代表已确认的实际用量
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call

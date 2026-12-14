@@ -361,7 +361,7 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，设置上限为 %d；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。", used, limit)
 	} else if errorKind == "token_usage_unavailable" {
 		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
-		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查用量记录后再继续。"
+		summary = "无法确认任务 Token 用量；未结算调用的保留额度已计入预算，任务已自动暂停。请检查用量记录，必要时调高上限后再继续。"
 	}
 	RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
 		Kind:         notify.EventTaskLLMError,

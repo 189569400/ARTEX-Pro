@@ -70,6 +70,48 @@ func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request 
 	return release, nil
 }
 
+func (s *Server) admitTaskTokenCallWithReservation(ctx context.Context, taskID string, request *llm.CompletionRequest) (int64, func(), error) {
+	task, exists := s.m.Task(taskID)
+	if !exists || task.currentTokenLimit() <= 0 {
+		return 0, nil, nil
+	}
+	release, err := s.acquireTaskTokenGate(ctx, taskID)
+	if err != nil {
+		return 0, nil, err
+	}
+	remaining, enabled, err := s.taskTokenBudgetRemaining(taskID)
+	if err != nil {
+		release()
+		return 0, nil, err
+	}
+	if !enabled {
+		return 0, release, nil
+	}
+	if !fitTaskLLMRequestToTokenBudget(request, remaining) {
+		used := task.currentTokenLimit() - remaining
+		if used < 0 {
+			used = 0
+		}
+		s.pauseTaskForTokenLimit(task, "token_budget_insufficient", used)
+		release()
+		return 0, nil, errTaskTokenBudgetInsufficient
+	}
+	if s.m.pg == nil {
+		s.pauseTaskForTokenLimit(task, "token_usage_unavailable", 0)
+		release()
+		return 0, nil, errTaskTokenUsageUnavailable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reservationID, err := s.m.pg.BeginTaskLLMUsageReservation(ctx, taskID, remaining)
+	if err != nil {
+		s.pauseTaskForTokenLimit(task, "token_usage_unavailable", 0)
+		release()
+		return 0, nil, errTaskTokenUsageUnavailable
+	}
+	return reservationID, release, nil
+}
+
 func fitTaskLLMRequestToTokenBudget(request *llm.CompletionRequest, remaining int64) bool {
 	if request == nil || remaining <= 0 {
 		return false

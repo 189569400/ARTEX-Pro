@@ -503,10 +503,31 @@ func validRunnerIntegritySignal(signal agent.RunnerIntegritySignal) bool {
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
+	uncertainUsageTasks := make(map[string]struct{})
+	usageReservationRecoveryFailed := false
+	if m.pg != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		taskIDs, err := m.pg.RecoverTaskLLMUsageReservations(ctx)
+		cancel()
+		if err != nil {
+			usageReservationRecoveryFailed = true
+			log.Printf("[task-token] 恢复未结算用量失败，启动时将暂停限额任务: %v", err)
+		} else {
+			for _, taskID := range taskIDs {
+				uncertainUsageTasks[taskID] = struct{}{}
+			}
+		}
+	}
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		_, hasUncertainUsage := uncertainUsageTasks[t.ID]
+		if t.currentTokenLimit() > 0 && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) &&
+			(hasUncertainUsage || usageReservationRecoveryFailed) {
+			s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
+			lifecycle = t.lifecycleSnapshot()
+		}
 		if lifecycle.Status == "stopping" {
 			s.goBackground(func() {
 				if _, err := s.stopTask(t); err != nil {
@@ -742,8 +763,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (func(), error) {
-			return s.admitTaskTokenCall(ctx, taskID, req)
+		prov = llmrec.WrapWithUsageObserverAndReservation(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (int64, func(), error) {
+			return s.admitTaskTokenCallWithReservation(ctx, taskID, req)
 		})
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
@@ -894,8 +915,8 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if p == nil {
 		return nil, agent.Config{}, false
 	}
-	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (func(), error) {
-		return s.admitTaskTokenCall(ctx, taskID, req)
+	prov = llmrec.WrapWithUsageObserverAndReservation(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (int64, func(), error) {
+		return s.admitTaskTokenCallWithReservation(ctx, taskID, req)
 	})
 	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()
@@ -2262,6 +2283,11 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
 			} else {
 				dto.Tokens = tokenTotalDTO(usage)
+			}
+			if reserved, reserveErr := pg.TaskLLMTokenReservationTotal(r.Context(), t.ID); reserveErr != nil {
+				log.Printf("[tasks] token reservation task=%s: %v", t.ID, reserveErr)
+			} else {
+				dto.TokenUsageReserved = reserved
 			}
 		}
 		if dto.Status == "paused" || db.IsTaskStopState(dto.Status) {

@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"time"
@@ -47,6 +49,17 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE TABLE IF NOT EXISTS task_llm_usage_reservations (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    reserved_tokens BIGINT NOT NULL CHECK (reserved_tokens >= 0),
+    state           TEXT NOT NULL CHECK (state IN ('in_flight','uncertain')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_llm_usage_reservations_task
+    ON task_llm_usage_reservations(task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_llm_usage_reservations_in_flight
+    ON task_llm_usage_reservations(task_id) WHERE state='in_flight';
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
@@ -83,6 +96,130 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 	return err
 }
 
+// BeginTaskLLMUsageReservation commits the task's remaining budget before a provider
+// call so a crash cannot make a potentially billed request look free.
+func (d *DB) BeginTaskLLMUsageReservation(ctx context.Context, taskID string, reservedTokens int64) (int64, error) {
+	parsedTaskID := mustPositiveTaskID(taskID)
+	if parsedTaskID <= 0 || reservedTokens <= 0 {
+		return 0, errors.New("invalid task token reservation")
+	}
+	taskID = strconv.FormatInt(parsedTaskID, 10)
+	var id int64
+	err := d.QueryRowContext(ctx, `INSERT INTO task_llm_usage_reservations(task_id,reserved_tokens,state)
+VALUES($1,$2,'in_flight') RETURNING id`, taskID, reservedTokens).Scan(&id)
+	return id, err
+}
+
+func mustPositiveTaskID(taskID string) int64 {
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// SettleTaskLLMUsageReservation writes measured usage and updates its reservation
+// atomically so a failed write cannot lose both the charge and its safety hold.
+func (d *DB) SettleTaskLLMUsageReservation(ctx context.Context, reservationID int64, usage *LLMUsage, complete bool) error {
+	if reservationID <= 0 || usage == nil || usage.InputTokens < 0 || usage.OutputTokens < 0 ||
+		int64(usage.OutputTokens) > int64(^uint64(0)>>1)-int64(usage.InputTokens) {
+		return errors.New("invalid task token reservation settlement")
+	}
+	parsedTaskID := mustPositiveTaskID(usage.TaskID)
+	if parsedTaskID <= 0 {
+		return errors.New("invalid task token reservation owner")
+	}
+	taskID := strconv.FormatInt(parsedTaskID, 10)
+	var expID any
+	if usage.ExplorationID > 0 {
+		expID = usage.ExplorationID
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
+		usage.TaskID, expID, usage.Worker, usage.Model, usage.ProfileName,
+		usage.LatencyMs, usage.InputTokens, usage.OutputTokens, usage.CacheRead, usage.CacheWrite, usage.Status); err != nil {
+		return err
+	}
+	var result sql.Result
+	if complete {
+		result, err = tx.ExecContext(ctx, `DELETE FROM task_llm_usage_reservations WHERE id=$1 AND task_id=$2`, reservationID, taskID)
+	} else {
+		known := int64(usage.InputTokens) + int64(usage.OutputTokens)
+		result, err = tx.ExecContext(ctx, `UPDATE task_llm_usage_reservations
+SET state='uncertain', reserved_tokens=GREATEST(reserved_tokens-$2,0)
+WHERE id=$1 AND task_id=$3`, reservationID, known, taskID)
+	}
+	if err != nil {
+		return err
+	}
+	if changed, rowsErr := result.RowsAffected(); rowsErr != nil {
+		return rowsErr
+	} else if changed != 1 {
+		return fmt.Errorf("task token reservation %d is missing", reservationID)
+	}
+	return tx.Commit()
+}
+
+// RecoverTaskLLMUsageReservations prevents a restarted process from treating
+// potentially billed calls as free and returns tasks that must start paused.
+func (d *DB) RecoverTaskLLMUsageReservations(ctx context.Context) ([]string, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	rows, err := tx.QueryContext(ctx, `UPDATE task_llm_usage_reservations SET state='uncertain'
+WHERE state='in_flight' RETURNING task_id`)
+	if err != nil {
+		return nil, err
+	}
+	var taskIDs []string
+	for rows.Next() {
+		var taskID string
+		if err := rows.Scan(&taskID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		taskIDs = append(taskIDs, taskID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return taskIDs, nil
+}
+
+// RecoverTaskLLMUsageReservation keeps an unsettled call inside the budget before
+// a paused task is admitted again.
+func (d *DB) RecoverTaskLLMUsageReservation(ctx context.Context, taskID string) error {
+	if mustPositiveTaskID(taskID) <= 0 {
+		return errors.New("invalid task id for token reservation recovery")
+	}
+	_, err := d.ExecContext(ctx, `UPDATE task_llm_usage_reservations SET state='uncertain'
+WHERE task_id=$1 AND state='in_flight'`, taskID)
+	return err
+}
+
+// TaskLLMTokenReservationTotal separates conservative holds from measured usage so
+// the UI can explain why unconfirmed calls still consume budget.
+func (d *DB) TaskLLMTokenReservationTotal(ctx context.Context, taskID string) (int64, error) {
+	var total int64
+	err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(reserved_tokens),0)
+FROM task_llm_usage_reservations WHERE task_id=$1 AND state='uncertain'`, taskID).Scan(&total)
+	return total, err
+}
+
 // TaskLLMTokenTotal returns the billable input + output token count from the
 // always-on ledger. Cache tokens are subsets of input tokens and must not be added
 // again.
@@ -92,8 +229,10 @@ func (d *DB) TaskLLMTokenTotal(taskID string) (int64, error) {
 
 func (d *DB) TaskLLMTokenTotalContext(ctx context.Context, taskID string) (int64, error) {
 	var total int64
-	err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens::bigint + output_tokens::bigint),0)
-FROM llm_usage WHERE task_id=$1 OR ($1='' AND task_id IS NULL)`, taskID).Scan(&total)
+	err := d.QueryRowContext(ctx, `SELECT
+	COALESCE((SELECT SUM(input_tokens::bigint + output_tokens::bigint)
+		FROM llm_usage WHERE task_id=$1 OR ($1='' AND task_id IS NULL)),0) +
+	COALESCE((SELECT SUM(reserved_tokens) FROM task_llm_usage_reservations WHERE task_id=$1),0)`, taskID).Scan(&total)
 	return total, err
 }
 
