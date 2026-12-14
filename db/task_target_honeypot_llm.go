@@ -843,19 +843,53 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 			WHERE task_label_rank <= $3
 		)
 		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
-			COALESCE((
-				SELECT jsonb_agg(snapshot.features ORDER BY snapshot.id DESC)
-				FROM (
-					SELECT feature.id, feature.features
-					FROM task_target_honeypot_feature_snapshots feature
-					JOIN task_target_honeypots risk ON risk.id=feature.risk_id AND risk.task_id=feature.task_id
-					WHERE feature.task_id=reviewed.task_id AND risk.asset_id=reviewed.asset_id
-					  AND risk.target_port=reviewed.target_port AND risk.target_scheme=reviewed.target_scheme
-					  AND feature.feature_version IN ('v1','v2','v3','v4','v5','v6','v7','v8','v9','v10','v11')
-					ORDER BY feature.id DESC
-					LIMIT 8
-				) snapshot
-			), '[]'::jsonb) AS feature_snapshots
+				COALESCE((
+					SELECT jsonb_agg(snapshot.features ORDER BY snapshot.context_rank, snapshot.feature_score DESC, snapshot.id DESC)
+					FROM (
+						SELECT ranked.*
+						FROM (
+							SELECT candidate.id, candidate.features, candidate.feature_score,
+								ROW_NUMBER() OVER (
+									PARTITION BY
+										COALESCE(candidate.features #>> '{endpoint,scheme}',''),
+										COALESCE(candidate.features #>> '{endpoint,application_protocol}',''),
+										COALESCE(candidate.features #>> '{http,method}',''),
+										COALESCE((candidate.features #> '{http,path_segment_shapes}')::text,'[]'),
+										COALESCE(candidate.features #>> '{http,path_has_trailing_slash}',''),
+										COALESCE(candidate.features #>> '{tcp,probe_kind}',''),
+										COALESCE(candidate.features #>> '{tcp,application_request_sent}',''),
+										COALESCE(candidate.features #>> '{tcp,response_phase}','')
+									ORDER BY candidate.feature_score DESC, candidate.id DESC
+								) AS context_rank
+							FROM (
+								SELECT feature.id, feature.features,
+									(CASE WHEN feature.features #>> '{http,response_body_hash_is_complete}'='true'
+										AND COALESCE(feature.features #>> '{http,response_body_sha256}','')<>'' THEN 8 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #>> '{http,response_body_structure_sha256}','')<>'' THEN 5 ELSE 0 END) +
+									(CASE WHEN feature.features #>> '{tcp,response_hash_is_complete}'='true'
+										AND COALESCE(feature.features #>> '{tcp,response_sha256}','')<>'' THEN 8 ELSE 0 END) +
+									(CASE WHEN feature.features #>> '{tcp,response_hash_is_complete}'='true'
+										AND COALESCE(feature.features #>> '{tcp,response_shape_sha256}','')<>'' THEN 5 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #>> '{tcp,tls_certificate_sha256}','')<>'' THEN 6 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #>> '{asset,favicon_mmh3}','')<>'' THEN 6 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #>> '{http,response_text_shape_sha256}','')<>'' THEN 1 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #> '{http,response_header_names}','[]'::jsonb)<>'[]'::jsonb THEN 1 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #> '{http,response_header_value_shapes_sha256}','[]'::jsonb)<>'[]'::jsonb THEN 1 ELSE 0 END) +
+									(CASE WHEN COALESCE(feature.features #> '{http,set_cookie_shape_sha256}','[]'::jsonb)<>'[]'::jsonb THEN 1 ELSE 0 END)
+								AS feature_score
+								FROM task_target_honeypot_feature_snapshots feature
+								JOIN task_target_honeypots risk ON risk.id=feature.risk_id AND risk.task_id=feature.task_id
+								WHERE feature.task_id=reviewed.task_id AND risk.asset_id=reviewed.asset_id
+								  AND risk.target_port=reviewed.target_port AND risk.target_scheme=reviewed.target_scheme
+								  AND feature.feature_version IN ('v1','v2','v3','v4','v5','v6','v7','v8','v9','v10','v11')
+								ORDER BY feature.id DESC
+								LIMIT 64
+							) candidate
+						) ranked
+						ORDER BY ranked.context_rank, ranked.feature_score DESC, ranked.id DESC
+						LIMIT 8
+					) snapshot
+				), '[]'::jsonb) AS feature_snapshots
 		FROM reviewed_diverse reviewed
 		ORDER BY reviewed.label_rank, reviewed.created_at DESC, reviewed.id DESC
 		LIMIT $2`, excludeTaskID, limit, maxTaskTargetHoneypotReviewedCasesPerTask)

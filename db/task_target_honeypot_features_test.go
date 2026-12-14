@@ -191,31 +191,31 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}
 	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
 		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
-		FeatureVersion: "v1", Features: []byte(`{"schema_version":1,"endpoint":{"port":9200}}`),
+		FeatureVersion: "v1", Features: []byte(`{"schema_version":1,"endpoint":{"port":9200,"scheme":"http","application_protocol":"earlier-variant"},"http":{"response_status":200,"response_body_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","response_body_structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","response_body_hash_is_complete":true}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
 		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
-		FeatureVersion: "v2", Features: []byte(`{"schema_version":2,"endpoint":{"port":9200}}`),
+		FeatureVersion: "v2", Features: []byte(`{"schema_version":2,"endpoint":{"port":9200,"scheme":"http","application_protocol":"current-variant"}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
 		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
-		FeatureVersion: "v5", Features: []byte(`{"schema_version":5,"endpoint":{"port":9200},"tcp":{"application_request_sent":false}}`),
+		FeatureVersion: "v5", Features: []byte(`{"schema_version":5,"endpoint":{"port":9200,"scheme":"http","application_protocol":"current-variant"},"tcp":{"application_request_sent":false}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
 		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
-		FeatureVersion: "v6", Features: []byte(`{"schema_version":6,"endpoint":{"port":9200},"tcp":{"application_request_sent":false,"response_shape_sha256":"fingerprint"}}`),
+		FeatureVersion: "v6", Features: []byte(`{"schema_version":6,"endpoint":{"port":9200,"scheme":"http","application_protocol":"current-variant"},"tcp":{"application_request_sent":false,"response_shape_sha256":"fingerprint"}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for version := 7; version <= 11; version++ {
 		featureVersion := fmt.Sprintf("v%d", version)
-		features := []byte(fmt.Sprintf(`{"schema_version":%d,"endpoint":{"port":9200},"http":{"response_text_shape_sha256":"fingerprint-%d"}}`, version, version))
+		features := []byte(fmt.Sprintf(`{"schema_version":%d,"endpoint":{"port":9200,"scheme":"http","application_protocol":"current-variant"},"http":{"response_text_shape_sha256":"fingerprint-%d"}}`, version, version))
 		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
 			TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
 			FeatureVersion: featureVersion, Features: features,
@@ -244,16 +244,21 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	if len(items) != 1 || items[0].RiskID != reviewedRisk.ID || items[0].State != TaskTargetHoneypotLLMAssessmentAccepted {
 		t.Fatalf("unexpected reviewed examples: %+v", items)
 	}
-	if !strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 1`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 2`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 5`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 6`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 7`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 8`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 9`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 10`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 11`) {
-		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
+	var selected []struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(items[0].FeatureSnapshots, &selected); err != nil {
+		t.Fatalf("decode reviewed feature snapshots: %v", err)
+	}
+	if len(selected) != 8 || selected[0].SchemaVersion != 1 {
+		t.Fatalf("selection should stay bounded and retain the earlier distinct protocol variant: %+v", selected)
+	}
+	versions := make(map[int]bool, len(selected))
+	for _, snapshot := range selected {
+		versions[snapshot.SchemaVersion] = true
+	}
+	if !versions[5] || !versions[6] || !versions[7] || !versions[8] || !versions[9] || !versions[10] || !versions[11] || versions[2] {
+		t.Fatalf("unexpected representative snapshot versions: %+v", selected)
 	}
 	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
 		t.Fatal(err)
