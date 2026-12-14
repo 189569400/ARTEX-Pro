@@ -485,7 +485,7 @@ func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errTaskTokenLimitReached) || errors.Is(err, errTaskTokenUsageUnavailable) {
+	if isTaskTokenBudgetError(err) {
 		return false
 	}
 	if isQuotaExhaustedError(err) {

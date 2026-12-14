@@ -74,11 +74,15 @@ func (f Filter) Validate() error {
 // 判定顺序：事件类型 → 级别门槛 → 任务/资产范围 → 漏洞类型关键词。
 func Match(f Filter, s Snapshot) bool {
 	if s.Kind == EventTaskLLMError {
-		tokenBudgetPause := s.LLMErrorKind == "token_limit_reached" || s.LLMErrorKind == "token_usage_unavailable"
-		if !f.OnLLMError && !tokenBudgetPause {
+		if len(f.TaskIDs) > 0 && !slices.Contains(f.TaskIDs, s.TaskID) {
 			return false
 		}
-		return len(f.TaskIDs) == 0 || slices.Contains(f.TaskIDs, s.TaskID)
+		switch s.LLMErrorKind {
+		case "token_limit_reached", "token_budget_insufficient", "token_usage_unavailable":
+			return true
+		default:
+			return f.OnLLMError
+		}
 	}
 	// 状态变更事件只有显式开启的渠道才接收。默认关，因为绝大多数使用者
 	// 期望「推送」指的是「发现新漏洞」，而不是流水账式地跟进每个状态流转。

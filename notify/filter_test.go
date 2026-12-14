@@ -171,7 +171,7 @@ func TestMatchLLMErrorRequiresOptInAndRespectsTaskScope(t *testing.T) {
 }
 
 func TestMatchTokenBudgetPauseNotifiesByDefaultAndRespectsTaskScope(t *testing.T) {
-	for _, kind := range []string{"token_limit_reached", "token_usage_unavailable"} {
+	for _, kind := range []string{"token_limit_reached", "token_usage_unavailable", "token_budget_insufficient"} {
 		t.Run(kind, func(t *testing.T) {
 			ev := Snapshot{
 				Kind:         EventTaskLLMError,

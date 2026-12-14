@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/wpsec/ARTEX-local/notify"
 )
 
@@ -280,47 +283,110 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 }
 
 func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T) {
-	f := newNotifyFixture(t)
-	hook := newFakeWebhook(t)
-	channelID := f.createChannel(t, map[string]any{
-		"name":   "Token 上限通知",
-		"kind":   notify.KindDingTalk,
-		"config": map[string]any{"webhook": hook.URL},
-	})
-	task, err := f.s.m.CreateTaskWithOptions("Token 上限通知用例", "触顶后投递通知", db.TaskCreateOptions{TokenLimit: 4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := f.pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
-			t.Errorf("delete token-limit task: %v", err)
-		}
-	})
-
-	changed, err := f.s.m.ApplyTaskTokenLimitPause(context.Background(), task.ID, 4, 4, "token_limit_reached")
-	if err != nil || !changed {
-		t.Fatalf("pause task at token limit: changed=%v err=%v", changed, err)
-	}
-	f.deliver(t, channelID, "")
-
-	if hook.count() != 1 {
-		t.Fatalf("configured channel should receive one token-limit alert, got %d", hook.count())
-	}
-	message := markdownText(t, hook.last(t))
-	for _, want := range []string{"Token 上限", "4 个输入与输出 Token", "任务已自动暂停"} {
-		if !strings.Contains(message, want) {
-			t.Fatalf("token-limit notification is missing %q: %s", want, message)
-		}
-	}
-	var state string
-	if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
+	for _, tc := range []struct {
+		name           string
+		limit, used    int64
+		calls          int
+		rejected       error
+		title, summary string
+	}{
+		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000"},
+		{"请求前余额不足", 1, 0, 0, errTaskTokenBudgetInsufficient, "剩余 Token 预算不足", "剩余额度不足"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNotifyFixture(t)
+			hook := newFakeWebhook(t)
+			channelID := f.createChannel(t, map[string]any{
+				"name":   "Token 上限通知",
+				"kind":   notify.KindDingTalk,
+				"config": map[string]any{"webhook": hook.URL},
+			})
+			body := fmt.Sprintf(`{"description":"合成任务","goal":"额度验证","token_limit":%d,"honeypot_avoidance_enabled":false}`, tc.limit)
+			response := f.request(http.MethodPost, "/api/tasks", body)
+			if response.Code != http.StatusCreated {
+				t.Fatalf("创建任务失败，状态码 %d", response.Code)
+			}
+			var dto TaskDTO
+			if err := json.Unmarshal(response.Body.Bytes(), &dto); err != nil {
+				t.Fatal(err)
+			}
+			id, err := parseTaskID(dto.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := f.pg.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, dto.ID); err != nil {
+					t.Errorf("清理测试用量失败: %v", err)
+				}
+				if err := f.pg.DeleteTask(id); err != nil {
+					t.Errorf("清理测试任务失败: %v", err)
+				}
+			})
+			if dto.TokenLimit != tc.limit {
+				t.Fatalf("创建返回上限 %d，期望 %d", dto.TokenLimit, tc.limit)
+			}
+			// HTTP 测试装置已取消后台执行，单独为计量和暂停提供有效的上下文。
+			s := &Server{m: f.s.m, engine: NewEngine(f.s.m), ctx: t.Context(), closing: true}
+			provider := &scriptedLLMProvider{events: []llm.StreamEvent{
+				{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 900, CacheReadTokens: 100}},
+				{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 100}},
+				{Type: llm.SEMessageStop},
+			}}
+			s.llmOn = true
+			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
+				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
+			runtime := &taskLLMRuntime{s: s, taskID: dto.ID, agentKey: "goals"}
+			req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("合成请求")}, MaxTokens: 100}
+			if tc.calls == 0 {
+				task, ok := s.m.Task(dto.ID)
+				if !ok {
+					t.Fatal("未找到新建任务")
+				}
+				s.taskAgents = map[string]*taskAgentBundle{dto.ID: {runtime: runtime}}
+				s.startTaskEngine(task)
+				policy, err := f.pg.TaskPortPolicy(id)
+				if err != nil || !policy.Pending() || policy.Allows(1234) || s.engine.Started(dto.ID) {
+					t.Fatalf("首次端口提取预算不足时应保持待确认且禁止启动: %v", err)
+				}
+			} else if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
+				t.Fatalf("首次调用结果异常: %v", err)
+			}
+			persisted, err := f.pg.GetTask(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted == nil || !persisted.Paused || persisted.TokenLimit != tc.limit || !s.engine.IsPaused(dto.ID) {
+				t.Fatal("首次调用后任务上限或暂停状态不一致")
+			}
+			if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
+				t.Fatalf("再次调用应拒绝，实际 %v", err)
+			}
+			used, err := f.pg.TaskLLMTokenTotal(dto.ID)
+			if err != nil || used != tc.used || provider.calls != tc.calls {
+				t.Fatalf("模型调用 %d 次，用量 %d，错误 %v", provider.calls, used, err)
+			}
+			f.deliver(t, channelID, "")
+			f.deliver(t, channelID, "")
+			if hook.count() != 1 {
+				t.Fatalf("应只收到一条通知，实际 %d 条", hook.count())
+			}
+			message := markdownText(t, hook.last(t))
+			for _, want := range []string{tc.title, fmt.Sprintf("%d 个输入与输出 Token", tc.used), tc.summary, "自动暂停"} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("通知缺少 %q", want)
+				}
+			}
+			var state string
+			if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
 JOIN notification_events e ON e.id=d.event_id
 WHERE d.channel_id=$1 AND e.kind=$2 AND e.snapshot->>'task_id'=$3
-ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, task.ID).Scan(&state); err != nil {
-		t.Fatalf("read token-limit delivery state: %v", err)
-	}
-	if state != db.NotifyStateSent {
-		t.Fatalf("token-limit notification delivery state=%q, want %q", state, db.NotifyStateSent)
+ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&state); err != nil {
+				t.Fatalf("读取通知投递状态失败: %v", err)
+			}
+			if state != db.NotifyStateSent {
+				t.Fatalf("投递状态 %q，期望 %q", state, db.NotifyStateSent)
+			}
+		})
 	}
 }
 

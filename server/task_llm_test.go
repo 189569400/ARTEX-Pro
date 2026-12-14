@@ -156,7 +156,7 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 
 func TestTaskTokenBudgetErrorsAreNotRetried(t *testing.T) {
 	t.Parallel()
-	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenUsageUnavailable} {
+	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenBudgetInsufficient, errTaskTokenUsageUnavailable} {
 		if isRetryableStreamError(err) {
 			t.Errorf("task token budget error %q must not be retried", err)
 		}

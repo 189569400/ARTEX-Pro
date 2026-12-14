@@ -3280,6 +3280,7 @@ function CreateTaskSheet({
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [tokenLimitM, setTokenLimitM] = React.useState(""); // Token 上限(M);空/0 = 不限
+  const tokenLimit = tokensFromMillions(tokenLimitM);
   const [runWindowEnabled, setRunWindowEnabled] = React.useState(false);
   const [runWindow, setRunWindow] = React.useState(defaultRunWindow);
   const [honeypotAvoidanceAvailable, setHoneypotAvoidanceAvailable] = React.useState(false);
@@ -3395,8 +3396,6 @@ function CreateTaskSheet({
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
-    const tokenLimitMValue = tokenLimitM.trim() === "" ? 0 : Number(tokenLimitM);
-    const tokenLimit = tokensFromMillions(tokenLimitMValue);
     if (tokenLimit === null) {
       toast.error("Token 上限无效，请填写非负且不超出安全范围的 M 值");
       return;
@@ -3767,24 +3766,42 @@ function CreateTaskSheet({
                 <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
                 高级设置
                 <span className="text-muted-foreground ml-auto text-xs font-normal">
-                  Token 上限 · 超时 · 心跳 · 首个意图
+                  {tokenLimit === null ? (
+                    <span className="text-destructive">Token 上限无效</span>
+                  ) : (
+                    "Token 上限 · 超时 · 心跳 · 首个意图"
+                  )}
                 </span>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
                 <div className="grid gap-2">
                   <Label htmlFor="token-limit-m">Token 上限（M，可选）</Label>
-                  <Input
-                    id="token-limit-m"
-                    type="number"
-                    min={0}
-                    step="any"
-                    className="w-40"
-                    placeholder="留空或 0 = 不限"
-                    value={tokenLimitM}
-                    onChange={(e) => setTokenLimitM(e.target.value)}
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id="token-limit-m"
+                      inputMode="decimal"
+                      aria-invalid={tokenLimit === null}
+                      aria-describedby="token-limit-preview"
+                      className="w-40"
+                      placeholder="留空或 0 = 不限"
+                      value={tokenLimitM}
+                      onChange={(e) => setTokenLimitM(e.target.value)}
+                    />
+                    <span
+                      id="token-limit-preview"
+                      aria-live="polite"
+                      className={tokenLimit === null ? "text-destructive text-xs" : "text-muted-foreground text-xs"}
+                    >
+                      {tokenLimit === null
+                        ? "请输入有效的非负数，或留空取消限制"
+                        : tokenLimit === 0
+                          ? "不限 Token"
+                          : `上限 ${tokenLimit.toLocaleString("zh-CN")} 个 Token`}
+                    </span>
+                  </div>
                   <p className="text-muted-foreground text-xs">
-                    1 M = 1,000,000 个输入与输出 Token。每次请求的输出上限受剩余预算约束；输入用量按模型返回值记账，因此最终总量仍可能超过上限，触顶后自动暂停。已启用任务异常通知时会发送通知。
+                    1 M 等于 1,000,000 个输入与输出
+                    Token。达到上限或余额不足以发起下次请求时自动暂停，并通知已启用且匹配本任务的渠道。实际用量以模型回报为准，最后一次请求可能超出上限。
                   </p>
                 </div>
                 <div className="grid gap-2">
@@ -3855,7 +3872,10 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">取消</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading || !honeypotAvoidanceSettingsLoaded}>
+          <Button
+            onClick={createTask}
+            disabled={creating || uploading || tokenLimit === null || !honeypotAvoidanceSettingsLoaded}
+          >
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? "创建中" : "创建"}
           </Button>

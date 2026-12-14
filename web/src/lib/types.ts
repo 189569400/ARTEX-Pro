@@ -1430,7 +1430,7 @@ export interface NotificationFilter {
   vulnclass_include?: string[]; // 空=全收；非空则要求漏洞类型命中任一关键词（大小写不敏感子串）
   vulnclass_exclude?: string[]; // 命中任一关键词即排除（排除优先于包含）
   on_status_change?: boolean; // 是否也接收漏洞处置状态变更事件
-  on_llm_error?: boolean; // 是否接收任务因 LLM 异常或 Token 上限自动暂停的告警
+  on_llm_error?: boolean; // 普通 LLM 异常告警开关，Token 预算暂停始终遵循渠道的任务范围
 }
 
 // NotificationChannel 是一个渠道实例。config 的字段随 kind 而异，

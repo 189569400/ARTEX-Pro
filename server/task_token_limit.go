@@ -19,6 +19,12 @@ var (
 	errTaskTokenBudgetInsufficient = errors.New("剩余 Token 预算不足以容纳下一次请求，任务已自动暂停")
 )
 
+func isTaskTokenBudgetError(err error) bool {
+	return errors.Is(err, errTaskTokenLimitReached) ||
+		errors.Is(err, errTaskTokenBudgetInsufficient) ||
+		errors.Is(err, errTaskTokenUsageUnavailable)
+}
+
 // Waiters retain the entry so one task cannot split across separate gates.
 type taskTokenGateEntry struct {
 	slot chan struct{}
@@ -144,7 +150,7 @@ func (s *Server) acquireTaskTokenGate(ctx context.Context, taskID string) (func(
 }
 
 func (s *Server) taskTokenUsageRecorded(taskID string, recordErr error) {
-	if err := s.checkTaskTokenBudget(taskID, recordErr); err != nil && !errors.Is(err, errTaskTokenLimitReached) && !errors.Is(err, errTaskTokenUsageUnavailable) {
+	if err := s.checkTaskTokenBudget(taskID, recordErr); err != nil && !isTaskTokenBudgetError(err) {
 		log.Printf("[task-token] task %s 检查 Token 上限失败: %v", taskID, err)
 	}
 }
