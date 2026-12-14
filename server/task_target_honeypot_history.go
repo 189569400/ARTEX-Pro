@@ -50,10 +50,11 @@ func targetHoneypotPriorObservationsFromHistory(items []db.TaskTargetHoneypotLLM
 func targetHoneypotRelatedEndpointObservationsFromHistory(items []db.TaskTargetHoneypotRelatedAssessmentHistoryItem) ([]targetHoneypotRelatedEndpointObservation, bool, bool) {
 	truncated := len(items) >= targetHoneypotLLMRelatedEndpointObservationFetchLimit
 	result := make([]targetHoneypotRelatedEndpointObservation, 0, min(len(items), targetHoneypotLLMRelatedEndpointObservationLimit))
-	seen := make(map[int64]struct{}, len(items))
+	seenAssessments := make(map[int64]struct{}, len(items))
 	type endpointKey struct {
-		port   int
-		scheme string
+		port                int
+		scheme              string
+		applicationProtocol string
 	}
 	seenEndpoints := make(map[endpointKey]struct{}, len(items))
 	historyUnavailable := false
@@ -63,15 +64,16 @@ func targetHoneypotRelatedEndpointObservationsFromHistory(items []db.TaskTargetH
 			historyUnavailable = true
 			continue
 		}
-		if _, exists := seen[item.RiskID]; exists {
+		if _, exists := seenAssessments[item.AssessmentID]; exists {
 			historyUnavailable = true
 			continue
 		}
-		seen[item.RiskID] = struct{}{}
+		seenAssessments[item.AssessmentID] = struct{}{}
 
 		var previous targetHoneypotLLMSummary
 		if len(item.Input) == 0 || json.Unmarshal(item.Input, &previous) != nil ||
-			previous.TransportProtocol != item.Scheme || previous.Port != item.Port {
+			previous.TransportProtocol != item.Scheme || previous.Port != item.Port ||
+			previous.ApplicationProtocol != item.ApplicationProtocol {
 			historyUnavailable = true
 			continue
 		}
@@ -85,7 +87,10 @@ func targetHoneypotRelatedEndpointObservationsFromHistory(items []db.TaskTargetH
 			historyUnavailable = true
 			continue
 		}
-		key := endpointKey{port: item.Port, scheme: item.Scheme}
+		key := endpointKey{
+			port: item.Port, scheme: item.Scheme,
+			applicationProtocol: strings.ToLower(strings.TrimSpace(item.ApplicationProtocol)),
+		}
 		if _, exists := seenEndpoints[key]; exists {
 			truncated = true
 			continue

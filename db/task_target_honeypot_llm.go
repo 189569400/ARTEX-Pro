@@ -82,14 +82,15 @@ type TaskTargetHoneypotLLMAssessmentRetryCandidate struct {
 }
 
 type TaskTargetHoneypotRelatedAssessmentHistoryItem struct {
-	RiskID       int64
-	Port         int
-	Scheme       string
-	ServiceType  string
-	ServiceName  string
-	AssessmentID int64
-	CreatedAt    time.Time
-	Input        []byte
+	RiskID              int64
+	Port                int
+	Scheme              string
+	ApplicationProtocol string
+	ServiceType         string
+	ServiceName         string
+	AssessmentID        int64
+	CreatedAt           time.Time
+	Input               []byte
 }
 
 const maxTaskTargetHoneypotLLMAssessmentHistoryLimit = 32
@@ -349,8 +350,12 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 	}
 	rows, err := d.Query(`
 		WITH latest AS (
-			SELECT DISTINCT ON (risk.target_port, risk.target_scheme)
+			SELECT DISTINCT ON (
+				risk.target_port, risk.target_scheme,
+				COALESCE(assessment.assessment_input::jsonb->>'application_protocol','')
+			)
 				risk.id AS risk_id, risk.target_port, risk.target_scheme,
+				COALESCE(assessment.assessment_input::jsonb->>'application_protocol','') AS application_protocol,
 				COALESCE(asset.service_type,'') AS service_type,
 				COALESCE(asset.service_name,'') AS service_name,
 				assessment.id AS assessment_id, assessment.created_at, assessment.assessment_input
@@ -364,10 +369,11 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 			  AND octet_length(assessment.assessment_input) <= 262144
 			  AND ((assessment.assessment_input::jsonb->>'http_exchange_available')='true'
 			       OR (assessment.assessment_input::jsonb->>'tcp_probe_available')='true')
-			ORDER BY risk.target_port, risk.target_scheme, assessment.created_at DESC,
+			ORDER BY risk.target_port, risk.target_scheme,
+				COALESCE(assessment.assessment_input::jsonb->>'application_protocol',''), assessment.created_at DESC,
 				assessment.id DESC, risk.id DESC
 		)
-		SELECT risk_id,target_port,target_scheme,service_type,service_name,assessment_id,created_at,assessment_input
+		SELECT risk_id,target_port,target_scheme,application_protocol,service_type,service_name,assessment_id,created_at,assessment_input
 		FROM latest
 		ORDER BY created_at DESC,assessment_id DESC
 		LIMIT $4`, taskID, riskID, assetIDs, limit)
@@ -379,7 +385,7 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 	items := make([]TaskTargetHoneypotRelatedAssessmentHistoryItem, 0, limit)
 	for rows.Next() {
 		var item TaskTargetHoneypotRelatedAssessmentHistoryItem
-		if err := rows.Scan(&item.RiskID, &item.Port, &item.Scheme, &item.ServiceType, &item.ServiceName,
+		if err := rows.Scan(&item.RiskID, &item.Port, &item.Scheme, &item.ApplicationProtocol, &item.ServiceType, &item.ServiceName,
 			&item.AssessmentID, &item.CreatedAt, &item.Input); err != nil {
 			return nil, err
 		}

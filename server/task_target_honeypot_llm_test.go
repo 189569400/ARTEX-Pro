@@ -453,6 +453,61 @@ func TestTargetHoneypotRelatedEndpointObservationsRetainCrossPortBehavior(t *tes
 	}
 }
 
+func TestTargetHoneypotRelatedEndpointObservationsPreserveApplicationProtocolVariants(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	applicationRequestSent := false
+	makeHistory := func(assessmentID int64, applicationProtocol string) db.TaskTargetHoneypotRelatedAssessmentHistoryItem {
+		t.Helper()
+		payload, err := json.Marshal(targetHoneypotLLMSummary{
+			TransportProtocol: "tcp", ApplicationProtocol: applicationProtocol, Port: 9000,
+			SignalIDs: []string{"target_honeypot:service_observation"}, Confidence: "low", SignalHitCount: 1,
+			RuleVersion: targetHoneypotLLMRuleVersion, TCPProbeAvailable: true, TCPProbeKind: "banner",
+			TCPApplicationRequestSent: &applicationRequestSent, TCPResponsePhase: "banner",
+			TCPResponseTermination: "peer_closed", TCPResponse: "service response",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.TaskTargetHoneypotRelatedAssessmentHistoryItem{
+			RiskID: 42, Port: 9000, Scheme: "tcp", ApplicationProtocol: applicationProtocol,
+			ServiceType: "service", ServiceName: applicationProtocol, AssessmentID: assessmentID,
+			CreatedAt: observedAt.Add(time.Duration(assessmentID) * time.Minute), Input: payload,
+		}
+	}
+	items := []db.TaskTargetHoneypotRelatedAssessmentHistoryItem{
+		makeHistory(102, "smtp"),
+		makeHistory(101, "redis"),
+	}
+	observations, truncated, unavailable := targetHoneypotRelatedEndpointObservationsFromHistory(items)
+	if len(observations) != 2 || truncated || unavailable {
+		t.Fatalf("protocol variants were not retained cleanly: observations=%+v truncated=%v unavailable=%v", observations, truncated, unavailable)
+	}
+	if observations[0].Observation.ApplicationProtocol != "smtp" || observations[1].Observation.ApplicationProtocol != "redis" {
+		t.Fatalf("application protocol variants were changed or lost: %+v", observations)
+	}
+	if !strings.Contains(targetHoneypotLLMRelatedEndpointBehaviorSystem, "不同 application_protocol 变体会分别保留") ||
+		!strings.Contains(targetHoneypotLLMRelatedEndpointBehaviorSystem, "不得只按条目数量累加置信度") {
+		t.Fatal("related-endpoint prompt does not distinguish protocol variants from independent evidence")
+	}
+
+	port := 8080
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http", Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		HTTPProbeAttempted: true, TargetURL: "http://target.example.test:8080/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusOK, ResponseBody: []byte("current response"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary.RelatedEndpointObservations = observations
+	if _, _, err := targetHoneypotLLMSummaryHash(summary); err != nil {
+		t.Fatalf("same endpoint risk with distinct protocol variants should validate: %v", err)
+	}
+}
+
 func TestTargetHoneypotHostServiceProfileSummarizesCrossPortDiversity(t *testing.T) {
 	primary := &db.Asset{ID: 1, IP: "192.0.2.10"}
 	assets := make([]db.TargetHoneypotRelatedAsset, 0, 92)

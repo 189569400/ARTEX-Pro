@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v54"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v55"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                 = 4 * time.Minute
@@ -396,7 +396,7 @@ const targetHoneypotLLMActivityEndpointSystem = `matched_endpoint 是控制面�
 
 const targetHoneypotLLMActivityMatchBasisSystem = `endpoint_match_basis=scheme_host_port 表示工具记录明确包含当前候选的协议、主机和端口；host_port 表示只明确包含主机和端口，记录没有写明协议，不能从这个字段单独推断 HTTP 与 HTTPS。若记录明确出现相同主机端口但使用另一协议，控制面不会将它关联到当前候选。`
 
-const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；Set-Cookie 形状只包含 Cookie 值的字符类别、长度区间和标准属性名称，不包含 Cookie 名称或值，仅在双方都有此类形状时比较。Cookie 形状重合是弱辅助相关性，不能单独确认蜜罐。Server 响应头值可跨请求路径比较，只表示同一主机不同 HTTP 端点返回了相同响应头值；可能由共享反向代理、默认站点或负载均衡造成，是弱相关线索，不能单独确认蜜罐。TCP 响应只比较相同探测类型、相同应用层请求状态、双方阶段均已知且相同、并且双方均有完整响应摘要的探测；阶段未知的一侧不参与跨端点 TCP 响应比较。TLS 只比较有效证书指纹。跨端点相似不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
+const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；Set-Cookie 形状只包含 Cookie 值的字符类别、长度区间和标准属性名称，不包含 Cookie 名称或值，仅在双方都有此类形状时比较。Cookie 形状重合是弱辅助相关性，不能单独确认蜜罐。Server 响应头值可跨请求路径比较，只表示同一主机不同 HTTP 端点返回了相同响应头值；可能由共享反向代理、默认站点或负载均衡造成，是弱相关线索，不能单独确认蜜罐。TCP 响应只比较相同探测类型、相同应用层请求状态、双方阶段均已知且相同、并且双方均有完整响应摘要的探测；阶段未知的一侧不参与跨端点 TCP 响应比较。TLS 只比较有效证书指纹。相同端口和传输协议下的不同 application_protocol 变体会分别保留；它们是不同观察上下文，不代表独立主机或独立证据，不得只按条目数量累加置信度。跨端点相似不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
 
 const targetHoneypotLLMTCPReadOutcomeSystem = `tcp_response_phase 标明 tcp_response_termination 所属的读取阶段：banner 表示未发送应用层请求时读取服务主动响应；application_protocol 表示发送固定只读应用协议请求后的读取。前者要求 tcp_application_request_sent=false，后者要求其为 true。若 Runner 后续尝试 TLS 握手并将 probe_kind 标为 tls，阶段和结束状态仍描述之前的 TCP 读取，不描述 TLS 握手；TLS 握手失败本身不生成 tcp_response_termination。历史记录缺少 tcp_response_phase 时阶段未知，不要推断。tcp_response_termination 描述 Runner 读取目标 TCP 响应时观察到的结束方式：frame_complete 表示固定长度协议帧已完整读取；peer_closed 表示对端关闭连接；timeout 表示在有界等待期内未读到更多数据；read_error 表示读取失败；size_limit 表示达到采集上限。阶段与响应字节数共同解释采集状态，不等同于协议语义结论。超时、关闭、读取失败或达到上限单独都不能支持蜜罐判定；跨任务只有相同探测类型、应用层请求状态和已知响应阶段下相同的结束方式才是一项弱相似线索。`
 
@@ -956,7 +956,12 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 			return errors.New("蜜罐 LLM 同主机跨端点行为统计无效")
 		}
 	}
-	seenRelatedEndpointRisks := make(map[int64]struct{}, len(summary.RelatedEndpointObservations))
+	type relatedEndpointKey struct {
+		port                int
+		scheme              string
+		applicationProtocol string
+	}
+	seenRelatedEndpoints := make(map[relatedEndpointKey]struct{}, len(summary.RelatedEndpointObservations))
 	for _, related := range summary.RelatedEndpointObservations {
 		if related.RiskID <= 0 || related.Port < 1 || related.Port > 65535 ||
 			(related.Scheme != "http" && related.Scheme != "https" && related.Scheme != "tcp") ||
@@ -964,10 +969,14 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 			validateTargetHoneypotPriorObservation(related.Observation) != nil {
 			return errors.New("蜜罐 LLM 同主机跨端点观察字段无效")
 		}
-		if _, exists := seenRelatedEndpointRisks[related.RiskID]; exists {
+		key := relatedEndpointKey{
+			port: related.Port, scheme: related.Scheme,
+			applicationProtocol: strings.ToLower(strings.TrimSpace(related.Observation.ApplicationProtocol)),
+		}
+		if _, exists := seenRelatedEndpoints[key]; exists {
 			return errors.New("蜜罐 LLM 同主机跨端点观察重复")
 		}
-		seenRelatedEndpointRisks[related.RiskID] = struct{}{}
+		seenRelatedEndpoints[key] = struct{}{}
 	}
 	seenPriorObservationIDs := make(map[int64]struct{}, len(summary.PriorObservations))
 	for i, observation := range summary.PriorObservations {

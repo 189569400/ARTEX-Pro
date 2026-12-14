@@ -1042,10 +1042,17 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 	if err != nil {
 		t.Fatal(err)
 	}
-	createRisk := func(assetID int64, port int) *TaskTargetHoneypot {
+	createRisk := func(assetID int64, port int, endpointDetails ...string) *TaskTargetHoneypot {
 		t.Helper()
+		scheme, applicationProtocol := "http", ""
+		if len(endpointDetails) > 0 {
+			scheme = endpointDetails[0]
+		}
+		if len(endpointDetails) > 1 {
+			applicationProtocol = endpointDetails[1]
+		}
 		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
-			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "http",
+			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: scheme, ApplicationProtocol: applicationProtocol,
 			Source: "detector", Signal: "service_observation", Confidence: "low",
 		})
 		if err != nil {
@@ -1068,6 +1075,18 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 			t.Fatalf("create endpoint assessment: created=%v err=%v", created, err)
 		}
 	}
+	createTCPAssessment := func(riskID int64, hash, applicationProtocol string) {
+		t.Helper()
+		payload := []byte(fmt.Sprintf(`{"transport_protocol":"tcp","application_protocol":%q,"port":9000,"tcp_probe_available":true,"tcp_probe_kind":"banner","tcp_application_request_sent":false,"tcp_response_phase":"banner","tcp_response_termination":"peer_closed","tcp_response":"service response"}`, applicationProtocol))
+		_, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: riskID, TaskID: task.ID, SummaryHash: strings.Repeat(hash, 64),
+			RuleVersion: "target-honeypot-rules-fixture", PromptVersion: "target-honeypot-assessment-fixture",
+			AssessmentInput: payload,
+		})
+		if err != nil || !created {
+			t.Fatalf("create TCP endpoint assessment: created=%v err=%v", created, err)
+		}
+	}
 	createAssessment(currentRisk.ID, "a", "http://"+domain+":8080/")
 	createAssessment(relatedRisk.ID, "b", "http://"+domain+":9000/")
 	createAssessment(unrelatedRisk.ID, "c", "http://other-"+domain+":9000/")
@@ -1079,7 +1098,20 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 	otherPortRisk := createRisk(otherPortAssetID, 9100)
 	createAssessment(otherPortRisk.ID, "d", "http://"+domain+":9100/")
 
-	relatedAssetIDs := []int64{relatedAssetID, otherPortAssetID}
+	redisAssetID, err := assets.UpsertOtherService(UpsertOtherServiceReq{Domain: domain, Port: 9000, ServiceName: "redis", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smtpAssetID, err := assets.UpsertOtherService(UpsertOtherServiceReq{Domain: domain, Port: 9000, ServiceName: "smtp", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redisRisk := createRisk(redisAssetID, 9000, "tcp", "redis")
+	smtpRisk := createRisk(smtpAssetID, 9000, "tcp", "smtp")
+	createTCPAssessment(redisRisk.ID, "f", "redis")
+	createTCPAssessment(smtpRisk.ID, "1", "smtp")
+
+	relatedAssetIDs := []int64{relatedAssetID, otherPortAssetID, redisAssetID, smtpAssetID}
 	for index := 0; index < 40; index++ {
 		endpointURL := fmt.Sprintf("http://%s:9000/path-%d", domain, index)
 		endpointAssetID, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: endpointURL, Method: "GET", TaskID: task.ID})
@@ -1092,22 +1124,28 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 	}
 
 	history, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, relatedAssetIDs, 8)
-	if err != nil || len(history) != 2 {
+	if err != nil || len(history) != 4 {
 		t.Fatalf("same-host history=%+v err=%v", history, err)
 	}
 	seenEndpoints := map[string]struct{}{}
 	for _, item := range history {
-		key := fmt.Sprintf("%d/%s", item.Port, item.Scheme)
+		key := fmt.Sprintf("%d/%s/%s", item.Port, item.Scheme, item.ApplicationProtocol)
 		if _, exists := seenEndpoints[key]; exists {
 			t.Fatalf("duplicate same-host endpoint history was returned: %+v", history)
 		}
 		seenEndpoints[key] = struct{}{}
 	}
-	if _, exists := seenEndpoints["9000/http"]; !exists {
+	if _, exists := seenEndpoints["9000/http/"]; !exists {
 		t.Fatalf("latest same-host endpoint history missing port 9000: %+v", history)
 	}
-	if _, exists := seenEndpoints["9100/http"]; !exists {
+	if _, exists := seenEndpoints["9100/http/"]; !exists {
 		t.Fatalf("duplicate port histories crowded out port 9100: %+v", history)
+	}
+	for _, applicationProtocol := range []string{"redis", "smtp"} {
+		key := "9000/tcp/" + applicationProtocol
+		if _, exists := seenEndpoints[key]; !exists {
+			t.Fatalf("same-port application protocol variant %s was dropped: %+v", applicationProtocol, history)
+		}
 	}
 	if _, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID, relatedAssetID}, 8); err != nil {
 		t.Fatalf("duplicate same-host asset ids should be accepted: %v", err)
