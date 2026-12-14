@@ -215,6 +215,21 @@ sys.exit(0 if status == 200 else 24)`
 	resolver.knownContainers[1], resolver.knownContainers[2] = a, b
 	resolver.endpoints[1], resolver.endpoints[2] = "http://"+ipA.String()+":8000", "http://"+ipB.String()+":8000"
 	resolver.metrics[1] = &sandboxTaskMetric{metric: runner.SandboxTaskMetric{TaskID: 1, CreatedAt: time.Now()}, containerID: a}
+	if err := resolver.Pause(ctx, 1); err != nil {
+		t.Fatalf("pause task Runner: %v", err)
+	}
+	paused, err := resolver.TaskRunnerState(ctx, 1)
+	if err != nil || !paused.Exists || !paused.Running || !paused.Paused {
+		t.Fatalf("paused task Runner state=%+v err=%v", paused, err)
+	}
+	if err := resolver.Resume(ctx, 1); err != nil {
+		t.Fatalf("resume task Runner: %v", err)
+	}
+	resumed, err := resolver.TaskRunnerState(ctx, 1)
+	if err != nil || !resumed.Exists || !resumed.Running || resumed.Paused {
+		t.Fatalf("resumed task Runner state=%+v err=%v", resumed, err)
+	}
+	waitReachable(a, sharedA)
 	keys := t.TempDir()
 	publicKey := filepath.Join(keys, "public", "runner.pub")
 	signer, err := runner.LoadOrCreateSigner(filepath.Join(keys, "private", "runner.key"), publicKey)
