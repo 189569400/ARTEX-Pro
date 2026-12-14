@@ -80,7 +80,11 @@ func (s *Server) stopTask(t *Task) (taskControlResult, error) {
 	// Release after draining so an in-flight Runner request cannot recreate
 	// the environment after a successful close. Still attempt release on timeout.
 	var releaseErr error
-	if t.AntiHoneypotEnabled || s.taskRunnerActive(taskID, time.Now()) {
+	_, hasCauseAwareCloser := s.workerCommandRunner.(agent.TaskCommandCloserWithCause)
+	_, hasCloser := s.workerCommandRunner.(agent.TaskCommandCloser)
+	needsRunnerRelease := t.AntiHoneypotEnabled || s.taskRunnerActive(taskID, time.Now()) ||
+		hasCauseAwareCloser || hasCloser || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)
+	if needsRunnerRelease {
 		if s.workerCommandRunner == nil {
 			releaseErr = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已释放，可重试停止")
 		} else if err := s.closeTaskRunner(ctx, taskID, runner.TaskDestructionCauseStoppedByUser); err != nil {

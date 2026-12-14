@@ -469,6 +469,81 @@ func TestDockerSupervisorStopOnlyRemovesTaskContainer(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T) {
+	paused := false
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		if args[0] != "container" {
+			t.Fatalf("unexpected Docker command: %#v", args)
+		}
+		if args[1] == "inspect" {
+			switch args[3] {
+			case taskContainerOwnershipFormat:
+				return []byte("runner-42-id|worker-runner|artex-supervisor|42"), nil
+			case "{{.State.Running}}|{{.State.Paused}}":
+				if paused {
+					return []byte("true|true"), nil
+				}
+				return []byte("true|false"), nil
+			default:
+				t.Fatalf("unexpected inspect format: %q", args[3])
+			}
+		}
+		if args[1] == "pause" {
+			paused = true
+			return nil, nil
+		}
+		if args[1] == "unpause" {
+			paused = false
+			return nil, nil
+		}
+		t.Fatalf("unexpected Docker command: %#v", args)
+		return nil, nil
+	}}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Pause(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Pause(context.Background(), 42); err != nil {
+		t.Fatalf("repeated pause was not idempotent: %v", err)
+	}
+	if err := supervisor.Resume(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	want := []commandCall{
+		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "pause", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "unpause", "runner-42-id"}},
+	}
+	if !reflect.DeepEqual(fake.calls, want) {
+		t.Fatalf("Docker lifecycle calls = %#v, want %#v", fake.calls, want)
+	}
+	if paused {
+		t.Fatal("task sandbox remained paused after resume")
+	}
+}
+
+func TestDockerSupervisorPauseRejectsContainerOwnedByAnotherTask(t *testing.T) {
+	fake := &fakeCommandRunner{output: []byte("runner-43-id|worker-runner|artex-supervisor|43")}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Pause(context.Background(), 42); err == nil {
+		t.Fatal("pause accepted a container owned by another task")
+	}
+	if len(fake.calls) != 1 {
+		t.Fatalf("unexpected commands after ownership mismatch: %#v", fake.calls)
+	}
+}
+
 func TestDockerSupervisorStopTreatsMissingTaskContainerAsAlreadyCleaned(t *testing.T) {
 	fake := &fakeCommandRunner{output: []byte("Error response from daemon: No such container"), err: errors.New("exit status 1")}
 	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)

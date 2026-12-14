@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -45,6 +46,28 @@ func (f *fakeResolver) Ready(context.Context) error { return f.readyErr }
 
 func (f *fakeResolver) SandboxMetrics(context.Context) (runner.SandboxMetrics, error) {
 	return f.metrics, nil
+}
+
+type lifecycleResolver struct {
+	*fakeResolver
+	state  taskRunnerContainerState
+	events *[]string
+}
+
+func (f *lifecycleResolver) Pause(_ context.Context, taskID int64) error {
+	*f.events = append(*f.events, "docker-pause")
+	f.state.Paused = true
+	return nil
+}
+
+func (f *lifecycleResolver) Resume(_ context.Context, taskID int64) error {
+	*f.events = append(*f.events, "docker-resume")
+	f.state.Paused = false
+	return nil
+}
+
+func (f *lifecycleResolver) TaskRunnerState(_ context.Context, _ int64) (taskRunnerContainerState, error) {
+	return f.state, nil
 }
 
 type profileResolver struct {
@@ -318,6 +341,95 @@ func TestSandboxGatewayIsCompatibleWithRunnerClient(t *testing.T) {
 	}
 	if len(resolver.ensure) != 1 || resolver.ensure[0] != 42 {
 		t.Fatalf("Ensure calls = %#v", resolver.ensure)
+	}
+}
+
+func TestSandboxGatewayFreezesAfterRunnerDrainAndUnfreezesBeforeRunnerResume(t *testing.T) {
+	var events []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/tasks/pause":
+			events = append(events, "runner-pause")
+		case "/v1/tasks/resume":
+			events = append(events, "runner-resume")
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+	resolver := &lifecycleResolver{
+		fakeResolver: &fakeResolver{endpoint: backend.URL},
+		state:        taskRunnerContainerState{Exists: true, Running: true},
+		events:       &events,
+	}
+	signer, gateway := newSandboxServer(t, resolver)
+	gatewayHTTP := httptest.NewServer(gateway)
+	t.Cleanup(gatewayHTTP.Close)
+	client, err := runner.NewClient(gatewayHTTP.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.PauseTask(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"runner-pause", "docker-pause"}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("pause order = %#v, want %#v", events, want)
+	}
+	if err := client.PauseTask(context.Background(), 42); err != nil {
+		t.Fatalf("repeated pause was not idempotent: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("repeated pause contacted an already frozen Runner: %#v", events)
+	}
+	if err := client.ResumeTask(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"runner-pause", "docker-pause", "docker-resume", "runner-resume"}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("resume order = %#v, want %#v", events, want)
+	}
+}
+
+func TestSandboxGatewayKeepsContainerPausedWhenRunnerLifecycleControlFails(t *testing.T) {
+	var events []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/tasks/pause" && r.URL.Path != "/v1/tasks/resume" {
+			http.NotFound(w, r)
+			return
+		}
+		events = append(events, r.URL.Path)
+		http.Error(w, "runner unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(backend.Close)
+	resolver := &lifecycleResolver{
+		fakeResolver: &fakeResolver{endpoint: backend.URL},
+		state:        taskRunnerContainerState{Exists: true, Running: true},
+		events:       &events,
+	}
+	signer, gateway := newSandboxServer(t, resolver)
+	gatewayHTTP := httptest.NewServer(gateway)
+	t.Cleanup(gatewayHTTP.Close)
+	client, err := runner.NewClient(gatewayHTTP.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.PauseTask(context.Background(), 42); err == nil {
+		t.Fatal("Runner pause failure was hidden")
+	}
+	if !resolver.state.Paused {
+		t.Fatal("Supervisor left the task container running after Runner pause failed")
+	}
+	if err := client.ResumeTask(context.Background(), 42); err == nil {
+		t.Fatal("Runner resume failure was hidden")
+	}
+	if !resolver.state.Paused {
+		t.Fatal("Supervisor did not refreeze the container after Runner resume failed")
+	}
+	if want := []string{"/v1/tasks/pause", "docker-pause", "docker-resume", "/v1/tasks/resume", "docker-pause"}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("lifecycle order = %#v, want %#v", events, want)
 	}
 }
 

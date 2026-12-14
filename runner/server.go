@@ -21,6 +21,7 @@ const (
 	maxCommandOutput       = 30000
 	defaultScratchTTL      = 24 * time.Hour
 	integrityCheckInterval = 250 * time.Millisecond
+	taskWorkDrainTimeout   = 5 * time.Second
 )
 
 // ServerConfig defines an isolated Runner process. The public key is the only
@@ -130,6 +131,7 @@ type Server struct {
 	// revoked stores the newest revocation cutoff by task. A newly issued
 	// capability naturally re-enables an explicitly resumed task.
 	revoked    map[int64]int64
+	paused     map[int64]bool
 	active     map[int64]map[*exec.Cmd]struct{}
 	activeHTTP map[int64]map[*activeHTTPRequest]struct{}
 	scratchTTL time.Duration
@@ -208,7 +210,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("load runner public key: %w", err)
 	}
 	return &Server{publicKey: publicKey, workspace: workspace, proxyAddr: proxyAddr, socksProxyAddr: socksProxy, proxyCA: proxyCA, egressCapabilityProxy: cfg.EnableEgressCapabilityProxy, skillsDir: skillsDir, requireNonRoot: cfg.RequireNonRoot, requireReadOnlyRoot: cfg.RequireReadOnlyRoot,
-		used: make(map[string]int64), revoked: make(map[int64]int64), active: make(map[int64]map[*exec.Cmd]struct{}), activeHTTP: make(map[int64]map[*activeHTTPRequest]struct{}), scratchTTL: defaultScratchTTL}, nil
+		used: make(map[string]int64), revoked: make(map[int64]int64), paused: make(map[int64]bool), active: make(map[int64]map[*exec.Cmd]struct{}), activeHTTP: make(map[int64]map[*activeHTTPRequest]struct{}), scratchTTL: defaultScratchTTL}, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -235,6 +237,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.tcpProbe(w, r)
 	case "/v1/tasks/revoke":
 		s.revoke(w, r)
+	case "/v1/tasks/pause":
+		s.pauseTask(w, r)
+	case "/v1/tasks/resume":
+		s.resumeTask(w, r)
 	case "/v1/tasks/close":
 		s.closeTask(w, r)
 	default:
@@ -303,6 +309,64 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.revokeTask(claim.TaskID, time.Now().UnixNano())
+	if err := s.waitForTaskIdle(r.Context(), claim.TaskID, taskWorkDrainTimeout); err != nil {
+		http.Error(w, "runner task work did not stop", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) pauseTask(w http.ResponseWriter, r *http.Request) {
+	var request revokeRequest
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		http.Error(w, "invalid pause request", http.StatusBadRequest)
+		return
+	}
+	claim, err := verifyCapability(s.publicKey, request.Capability, time.Now())
+	if err != nil || claim.Operation != operationPauseTask {
+		http.Error(w, "invalid pause capability", http.StatusUnauthorized)
+		return
+	}
+	if !s.consume(claim, time.Now()) {
+		http.Error(w, "runner capability already used or revoked", http.StatusConflict)
+		return
+	}
+	s.revokeTask(claim.TaskID, time.Now().UnixNano())
+	if err := s.waitForTaskIdle(r.Context(), claim.TaskID, taskWorkDrainTimeout); err != nil {
+		http.Error(w, "runner task work did not stop", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
+	var request revokeRequest
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		http.Error(w, "invalid resume request", http.StatusBadRequest)
+		return
+	}
+	claim, err := verifyCapability(s.publicKey, request.Capability, time.Now())
+	if err != nil || claim.Operation != operationResumeTask {
+		http.Error(w, "invalid resume capability", http.StatusUnauthorized)
+		return
+	}
+	if !s.consume(claim, time.Now()) {
+		http.Error(w, "runner capability already used or revoked", http.StatusConflict)
+		return
+	}
+	if s.taskPaused(claim.TaskID) {
+		// A sandbox can be frozen after the first drain attempt times out. Once
+		// Docker unfreezes it, finish terminating any residual work before opening
+		// the Runner gate for the newly admitted task run.
+		s.revokeTask(claim.TaskID, time.Now().UnixNano())
+		if err := s.waitForTaskIdle(r.Context(), claim.TaskID, taskWorkDrainTimeout); err != nil {
+			http.Error(w, "runner task work did not stop", http.StatusConflict)
+			return
+		}
+	}
+	s.mu.Lock()
+	s.paused[claim.TaskID] = false
+	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -342,8 +406,45 @@ func (s *Server) consume(claim Capability, now time.Time) bool {
 	if _, exists := s.used[claim.ID]; exists {
 		return false
 	}
+	if s.paused[claim.TaskID] && claim.Operation != operationPauseTask && claim.Operation != operationResumeTask &&
+		claim.Operation != operationRevokeTask && claim.Operation != operationCloseTask {
+		return false
+	}
+	switch claim.Operation {
+	case operationPauseTask:
+		s.paused[claim.TaskID] = true
+	}
 	s.used[claim.ID] = claim.ExpiresAt
 	return true
+}
+
+func (s *Server) taskPaused(taskID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused[taskID]
+}
+
+func (s *Server) waitForTaskIdle(ctx context.Context, taskID int64, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if !s.taskHasActiveWork(taskID) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("task work drain timed out")
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) taskHasActiveWorkLocked(taskID int64) bool {
+	return len(s.active[taskID]) > 0 || len(s.activeHTTP[taskID]) > 0
 }
 
 func (s *Server) trackCommand(claim Capability, cmd *exec.Cmd) bool {

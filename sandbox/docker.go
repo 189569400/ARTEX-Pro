@@ -38,6 +38,7 @@ const (
 
 	maxSkillSnapshotBytes       int64 = 64 << 20
 	maxRetainedDestroyedMetrics       = 256
+	taskRunnerControlTimeout          = 5 * time.Second
 )
 
 var dockerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -375,6 +376,110 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 	delete(s.desiredProfiles, taskID)
 	s.pruneDestroyedMetricsLocked()
 	return nil
+}
+
+func (s *DockerSupervisor) Pause(ctx context.Context, taskID int64) error {
+	return s.setTaskPaused(ctx, taskID, true)
+}
+
+func (s *DockerSupervisor) Resume(ctx context.Context, taskID int64) error {
+	return s.setTaskPaused(ctx, taskID, false)
+}
+
+func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (taskRunnerContainerState, error) {
+	if s == nil || s.command == nil {
+		return taskRunnerContainerState{}, fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	name, err := s.sandboxName(taskID)
+	if err != nil {
+		return taskRunnerContainerState{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return taskRunnerContainerState{}, fmt.Errorf("sandbox supervisor is closing")
+	}
+	id, err := s.findTaskContainer(ctx, name, taskID)
+	if err != nil {
+		return taskRunnerContainerState{}, err
+	}
+	if err := s.verifyTrackedContainerID(taskID, id); err != nil {
+		return taskRunnerContainerState{}, err
+	}
+	if id == "" {
+		return taskRunnerContainerState{}, nil
+	}
+	return s.inspectTaskRunnerState(ctx, id)
+}
+
+func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool) error {
+	if s == nil || s.command == nil {
+		return fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	name, err := s.sandboxName(taskID)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return fmt.Errorf("sandbox supervisor is closing")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, taskRunnerControlTimeout)
+	defer cancel()
+	id, err := s.findTaskContainer(opCtx, name, taskID)
+	if err != nil {
+		return err
+	}
+	if err := s.verifyTrackedContainerID(taskID, id); err != nil {
+		return err
+	}
+	if id == "" {
+		return nil
+	}
+	state, err := s.inspectTaskRunnerState(opCtx, id)
+	if err != nil {
+		return err
+	}
+	if !state.Running || state.Paused == paused {
+		return nil
+	}
+	action := "pause"
+	if !paused {
+		action = "unpause"
+	}
+	output, err := s.command.Run(opCtx, "docker", "container", action, id)
+	if err == nil {
+		return nil
+	}
+	state, inspectErr := s.inspectTaskRunnerState(opCtx, id)
+	if inspectErr == nil && state.Running && state.Paused == paused {
+		return nil
+	}
+	return fmt.Errorf("%s task sandbox: %w: %s", action, err, strings.TrimSpace(string(output)))
+}
+
+func (s *DockerSupervisor) inspectTaskRunnerState(ctx context.Context, id string) (taskRunnerContainerState, error) {
+	output, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", `{{.State.Running}}|{{.State.Paused}}`, id)
+	if err != nil {
+		if dockerContainerNotFound(output, err) {
+			return taskRunnerContainerState{}, nil
+		}
+		return taskRunnerContainerState{}, fmt.Errorf("inspect task sandbox state: %w", err)
+	}
+	fields := strings.Split(strings.TrimSpace(string(output)), "|")
+	if len(fields) != 2 {
+		return taskRunnerContainerState{}, fmt.Errorf("inspect task sandbox state: unexpected Docker response")
+	}
+	running, err := strconv.ParseBool(fields[0])
+	if err != nil {
+		return taskRunnerContainerState{}, fmt.Errorf("inspect task sandbox running state: %w", err)
+	}
+	paused, err := strconv.ParseBool(fields[1])
+	if err != nil {
+		return taskRunnerContainerState{}, fmt.Errorf("inspect task sandbox paused state: %w", err)
+	}
+	return taskRunnerContainerState{Exists: true, Running: running, Paused: paused}, nil
 }
 
 // RetryPendingCleanup keeps failed cleanup attempts from leaving task Runners

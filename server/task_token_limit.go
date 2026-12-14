@@ -208,6 +208,11 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	}
 	s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	s.cancelTaskChat(t.ID, agent.AbortChatLLMUnavailable)
+	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+		log.Printf("[task-token] task %s sandbox pause failed: %v", t.ID, err)
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+			Summary: "任务已暂停，但沙箱冻结未确认；请重试暂停或停止任务。"})
+	}
 	summary := "任务 Token 用量无法确认，已自动暂停。"
 	if errorKind == "token_limit_reached" {
 		summary = "任务已达到 Token 上限，已自动暂停。"
@@ -227,6 +232,9 @@ func (s *Server) pauseTaskInMemory(t *Task) {
 		s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	}
 	s.cancelTaskChat(t.ID, agent.AbortChatLLMUnavailable)
+	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+		log.Printf("[task-token] task %s in-memory sandbox pause failed: %v", t.ID, err)
+	}
 }
 
 func (s *Server) raiseTaskTokenLimit(w http.ResponseWriter, r *http.Request) {

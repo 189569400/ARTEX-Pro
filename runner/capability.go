@@ -36,6 +36,8 @@ const (
 	OperationEgress               = "egress"
 	OperationRevokeTask           = "revoke_task"
 	OperationCloseTask            = "close_task"
+	OperationPauseTask            = "pause_task"
+	OperationResumeTask           = "resume_task"
 	OperationUpdateSandboxProfile = "update_sandbox_profile"
 
 	operationCommand              = OperationCommand
@@ -46,6 +48,8 @@ const (
 	operationEgress               = OperationEgress
 	operationRevokeTask           = OperationRevokeTask
 	operationCloseTask            = OperationCloseTask
+	operationPauseTask            = OperationPauseTask
+	operationResumeTask           = OperationResumeTask
 	operationUpdateSandboxProfile = OperationUpdateSandboxProfile
 )
 
@@ -338,6 +342,22 @@ func (s *Signer) IssueTaskClose(taskID int64, lifetime time.Duration) (string, e
 	return s.issue(Capability{TaskID: taskID, Operation: operationCloseTask}, lifetime)
 }
 
+// IssueTaskPause authorizes freezing only the task's already-owned sandbox.
+func (s *Signer) IssueTaskPause(taskID int64, lifetime time.Duration) (string, error) {
+	if taskID <= 0 {
+		return "", fmt.Errorf("task id must be positive")
+	}
+	return s.issue(Capability{TaskID: taskID, Operation: operationPauseTask}, lifetime)
+}
+
+// IssueTaskResume authorizes unfreezing only the task's already-owned sandbox.
+func (s *Signer) IssueTaskResume(taskID int64, lifetime time.Duration) (string, error) {
+	if taskID <= 0 {
+		return "", fmt.Errorf("task id must be positive")
+	}
+	return s.issue(Capability{TaskID: taskID, Operation: operationResumeTask}, lifetime)
+}
+
 // IssueSandboxProfile authorizes the Supervisor to update only this task's
 // resource limits. The profile remains bound to the signed capability.
 func (s *Signer) IssueSandboxProfile(taskID int64, profile SandboxProfile, lifetime time.Duration) (string, error) {
@@ -436,7 +456,7 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 		if claim.IntentID <= 0 || claim.RequestHash == "" {
 			return Capability{}, fmt.Errorf("runner egress capability is invalid")
 		}
-	case operationRevokeTask, operationCloseTask:
+	case operationRevokeTask, operationCloseTask, operationPauseTask, operationResumeTask:
 		if claim.IntentID != 0 || claim.RequestHash != "" {
 			return Capability{}, fmt.Errorf("runner revocation capability is invalid")
 		}

@@ -450,6 +450,54 @@ func (c *Client) RevokeTask(ctx context.Context, taskID int64) error {
 	return nil
 }
 
+// PauseTask freezes the task's dedicated sandbox after the Runner drains its work.
+func (c *Client) PauseTask(ctx context.Context, taskID int64) error {
+	return c.taskLifecycleRequest(ctx, taskID, OperationPauseTask, "/v1/tasks/pause")
+}
+
+// ResumeTask unfreezes the task's dedicated sandbox before execution is admitted.
+func (c *Client) ResumeTask(ctx context.Context, taskID int64) error {
+	return c.taskLifecycleRequest(ctx, taskID, OperationResumeTask, "/v1/tasks/resume")
+}
+
+func (c *Client) taskLifecycleRequest(ctx context.Context, taskID int64, operation, path string) error {
+	if c == nil || c.signer == nil {
+		return fmt.Errorf("runner client is unavailable")
+	}
+	var capability string
+	var err error
+	switch operation {
+	case OperationPauseTask:
+		capability, err = c.signer.IssueTaskPause(taskID, 30*time.Second)
+	case OperationResumeTask:
+		capability, err = c.signer.IssueTaskResume(taskID, 30*time.Second)
+	default:
+		return fmt.Errorf("invalid task lifecycle operation")
+	}
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(clientRevokeRequest{Capability: capability})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("runner task lifecycle request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("runner rejected task lifecycle request: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // CloseTask stops a task boundary and removes its Runner-only scratch tree.
 func (c *Client) CloseTask(ctx context.Context, taskID int64) error {
 	return c.CloseTaskWithCause(ctx, taskID, TaskDestructionCauseClosed)

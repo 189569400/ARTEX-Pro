@@ -566,8 +566,16 @@ func (s *Server) restoreTaskRuntimes() {
 				s.engine.Pause(t.ID, agent.AbortHoneypotDetected)
 			}
 		}
-		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		if lifecycle.Paused || lifecycle.Queued {
+			cause := agent.AbortPausedOnReload
+			if lifecycle.Queued && !lifecycle.Paused {
+				cause = agent.Causef("queued_for_admission", "任务等待运行准入",
+					"任务在服务重启后仍处于等待队列，沙箱保持冻结直到获得运行槽")
+			}
+			s.engine.Pause(t.ID, cause)
+			if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+				log.Printf("[task] task %s startup pause could not freeze sandbox: %v", t.ID, err)
+			}
 		}
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
@@ -584,10 +592,18 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		window := t.windowSnapshot()
 		if !(lifecycle.Status == "created" && !window.startsAt.IsZero()) && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) && window.allowed(time.Now()) {
-			if t.Store != nil && !lifecycle.Paused {
+			if !lifecycle.Paused && !s.engine.IsPaused(t.ID) && t.Store != nil {
 				pending, err := t.Store.PortScopePending()
 				if err != nil || pending {
-					s.startAdmittedTask(t, "bootstrap")
+					if err := s.startAdmittedTask(t, "bootstrap"); err != nil {
+						log.Printf("[task] task %s bootstrap restore failed: %v", t.ID, err)
+					}
+					continue
+				}
+			}
+			if !lifecycle.Paused && !s.engine.IsPaused(t.ID) {
+				if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+					log.Printf("[task] task %s sandbox resume during startup failed: %v", t.ID, err)
 					continue
 				}
 			}

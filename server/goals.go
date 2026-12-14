@@ -267,7 +267,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, false); err != nil {
 			return false, err
 		}
-		s.startAdmittedTask(t, "resume")
+		if err := s.startAdmittedTask(t, "resume"); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 
@@ -321,9 +323,16 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 			}
 			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 		}
+		if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+			log.Printf("[concurrency] task %s queued but sandbox pause failed: %v", t.ID, err)
+			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: "任务已进入等待队列，但沙箱冻结未确认；请重试暂停或停止任务。"})
+		}
 		return true, nil
 	}
-	s.startAdmittedTask(t, mode)
+	if err := s.startAdmittedTask(t, mode); err != nil {
+		return false, err
+	}
 	return false, nil
 }
 
@@ -339,9 +348,13 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	return false
 }
 
-func (s *Server) startAdmittedTask(t *Task, mode string) {
+func (s *Server) startAdmittedTask(t *Task, mode string) error {
 	if !t.windowSnapshot().allowed(time.Now()) {
-		return
+		return nil
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.preserveAdmittedTaskPause(t, "shutdown")
+		return fmt.Errorf("task engine is shutting down")
 	}
 	if mode != "bootstrap" && t.Store != nil {
 		pending, err := t.Store.PortScopePending()
@@ -351,7 +364,11 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
-			return
+			return fmt.Errorf("task is being deleted")
+		}
+		if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+			s.engine.decInflight(t.ID)
+			return err
 		}
 		// A first-run task may have kept the Engine pause barrier while waiting
 		// in the concurrency queue. Clear it only after operation admission, or
@@ -364,9 +381,14 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
 		}) {
+			s.preserveAdmittedTaskPause(t, "bootstrap rollback")
 			s.engine.decInflight(t.ID)
+			return fmt.Errorf("task engine is shutting down")
 		}
-		return
+		return nil
+	}
+	if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+		return err
 	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
@@ -374,6 +396,30 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.
 	s.engine.startDeadlineCoordinator(s.ctx, t)
+	return nil
+}
+
+func (s *Server) resumeAdmittedTaskSandbox(t *Task) error {
+	if err := s.resumeTaskSandbox(context.Background(), t); err != nil {
+		s.preserveAdmittedTaskPause(t, "resume rollback")
+		return fmt.Errorf("任务沙箱恢复失败，任务保持暂停: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) preserveAdmittedTaskPause(t *Task, reason string) {
+	s.engine.Pause(t.ID, agent.Causef("sandbox_resume_failed", "任务未能恢复", "任务保持暂停，检查执行环境后再继续"))
+	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+		log.Printf("[concurrency] task %s %s could not freeze sandbox: %v", t.ID, reason, err)
+	}
+	if err := s.m.ApplyTaskPause(t.ID); err != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+		})
+		log.Printf("[concurrency] task %s %s could not persist paused state: %v", t.ID, reason, err)
+	}
 }
 
 func (s *Server) reconcileConcurrency() {
@@ -398,6 +444,11 @@ func (s *Server) reconcileConcurrency() {
 				s.engine.Resume(task)
 				log.Printf("[concurrency] task %s 因 LLM 不可用入队失败: %v", task.ID, err)
 				continue
+			}
+			if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
+				log.Printf("[concurrency] task %s queued but sandbox pause failed: %v", task.ID, err)
+				s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text", IsError: true,
+					Summary: "任务已进入等待队列，但沙箱冻结未确认；请重试暂停或停止任务。"})
 			}
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
 				Summary: "已排队：当前没有可运行的 LLM 配置，配置恢复后自动开始"})
@@ -467,7 +518,11 @@ func (s *Server) reconcileConcurrency() {
 			s.engine.decInflight(task.ID)
 			continue
 		}
-		s.startAdmittedTask(task, mode)
+		if err := s.startAdmittedTask(task, mode); err != nil {
+			log.Printf("[concurrency] task %s admitted but Runner resume failed: %v", task.ID, err)
+			s.engine.decInflight(task.ID)
+			continue
+		}
 		s.engine.decInflight(task.ID)
 		slots--
 	}

@@ -669,6 +669,109 @@ func TestRunnerRevocationStopsActiveTaskAndRejectsOlderCapabilities(t *testing.T
 	}
 }
 
+func TestRunnerPauseDrainsWorkAndRequiresResumeBeforeNewCapabilities(t *testing.T) {
+	signer, server, httpServer := newRunnerTestServer(t)
+	stale, err := signer.IssueCommand(17, 2, CommandRequest{Command: "printf stale"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := signer.IssueCommand(17, 2, CommandRequest{Command: "sleep 10"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := make(chan int, 1)
+	go func() {
+		status <- runnerCommandStatus(httpServer.URL, running, "sleep 10")
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		server.mu.Lock()
+		active := len(server.active[17])
+		server.mu.Unlock()
+		if active > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner command did not become active")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client, err := NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PauseTask(context.Background(), 17); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-status; got != http.StatusOK {
+		t.Fatalf("paused command status=%d, want %d", got, http.StatusOK)
+	}
+	if server.taskHasActiveWork(17) {
+		t.Fatal("Runner reported pause before active work drained")
+	}
+	if got := runnerCommandStatus(httpServer.URL, stale, "printf stale"); got != http.StatusConflict {
+		t.Fatalf("pre-pause capability status=%d, want %d", got, http.StatusConflict)
+	}
+	if _, err := client.Execute(context.Background(), 17, 2, "printf blocked", 1000); err == nil {
+		t.Fatal("Runner accepted a new command while paused")
+	}
+	if err := client.ResumeTask(context.Background(), 17); err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Execute(context.Background(), 17, 2, "printf resumed", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Output != "resumed" || result.ExitCode != 0 {
+		t.Fatalf("resumed command result=%+v", result)
+	}
+}
+
+func TestRunnerResumeDrainsResidualWorkBeforeOpeningTaskGate(t *testing.T) {
+	signer, server, httpServer := newRunnerTestServer(t)
+	running, err := signer.IssueCommand(18, 3, CommandRequest{Command: "sleep 10"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := make(chan int, 1)
+	go func() {
+		status <- runnerCommandStatus(httpServer.URL, running, "sleep 10")
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		server.mu.Lock()
+		active := len(server.active[18])
+		server.mu.Unlock()
+		if active > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner command did not become active")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	server.mu.Lock()
+	server.paused[18] = true
+	server.mu.Unlock()
+
+	client, err := NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ResumeTask(context.Background(), 18); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-status; got != http.StatusOK {
+		t.Fatalf("residual command status=%d, want %d", got, http.StatusOK)
+	}
+	if server.taskPaused(18) || server.taskHasActiveWork(18) {
+		t.Fatal("Runner opened the task gate before residual work drained")
+	}
+	if _, err := client.Execute(context.Background(), 18, 3, "printf resumed", 1000); err != nil {
+		t.Fatalf("Runner did not accept work after resume: %v", err)
+	}
+}
+
 func TestRunnerCloseRemovesOnlyTaskScratch(t *testing.T) {
 	signer, server, httpServer := newRunnerTestServer(t)
 	client, err := NewClient(httpServer.URL, signer)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -54,7 +55,70 @@ func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string
 	if closer, ok := s.workerCommandRunner.(agent.TaskCommandCloser); ok {
 		return closer.CloseTask(ctx, taskID)
 	}
+	if agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
+		return errors.New("dedicated Runner does not support sandbox release")
+	}
 	return nil
+}
+
+func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
+	if s == nil || taskID <= 0 || s.workerCommandRunner == nil {
+		return nil
+	}
+	pauser, ok := s.workerCommandRunner.(agent.TaskCommandPauser)
+	if !ok {
+		if agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
+			return errors.New("dedicated Runner does not support sandbox pause")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, taskRunnerCloseTimeout)
+	defer cancel()
+	if err := pauser.PauseTask(ctx, taskID); err != nil {
+		return fmt.Errorf("pause task sandbox: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
+	if s == nil || s.workerCommandRunner == nil || task == nil {
+		return nil
+	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return fmt.Errorf("invalid task id for sandbox pause")
+	}
+	return s.pauseTaskRunner(ctx, taskID)
+}
+
+func (s *Server) resumeTaskRunner(ctx context.Context, taskID int64) error {
+	if s == nil || taskID <= 0 || s.workerCommandRunner == nil {
+		return nil
+	}
+	resumer, ok := s.workerCommandRunner.(agent.TaskCommandResumer)
+	if !ok {
+		if agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
+			return errors.New("dedicated Runner does not support sandbox resume")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, taskRunnerCloseTimeout)
+	defer cancel()
+	if err := resumer.ResumeTask(ctx, taskID); err != nil {
+		return fmt.Errorf("resume task sandbox: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) resumeTaskSandbox(ctx context.Context, task *Task) error {
+	if s == nil || s.workerCommandRunner == nil || task == nil {
+		return nil
+	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return fmt.Errorf("invalid task id for sandbox resume")
+	}
+	return s.resumeTaskRunner(ctx, taskID)
 }
 
 func (s *Server) confirmIntegrityRunnerRelease(taskID int64) error {

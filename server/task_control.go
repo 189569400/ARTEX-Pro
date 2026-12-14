@@ -119,28 +119,39 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
 			return out, fmt.Errorf("任务已结束或正在停止，无法暂停")
 		}
+		if pauseCause == nil {
+			pauseCause = agent.AbortPausedByUser
+		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("任务已经暂停")
-		}
-		if !lifecycle.Paused {
-			wasQueued := lifecycle.Queued
-			wasEnginePaused := s.engine.IsPaused(t.ID)
-			if pauseCause == nil {
-				pauseCause = agent.AbortPausedByUser
+			if !s.engine.IsPaused(t.ID) {
+				s.engine.Pause(t.ID, pauseCause)
 			}
-			s.engine.Pause(t.ID, pauseCause)
-			if err := s.m.ApplyTaskPause(t.ID); err != nil {
-				if !wasEnginePaused && !wasQueued {
-					s.engine.Resume(t)
-				}
-				return out, err
-			}
-			// Main Agent is independently cancellable. Only cancel its current turn
-			// after the persistent pause commits, so a failed control request is fully
-			// compensated and does not lose an otherwise valid conversation turn.
 			s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+			if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+				return out, fmt.Errorf("任务已暂停，但沙箱冻结失败，可重试暂停: %w", err)
+			}
 			s.goBackground(s.reconcileConcurrency)
+			out.Paused, out.Status = true, "paused"
+			return out, nil
 		}
+		wasQueued := lifecycle.Queued
+		wasEnginePaused := s.engine.IsPaused(t.ID)
+		s.engine.Pause(t.ID, pauseCause)
+		if err := s.m.ApplyTaskPause(t.ID); err != nil {
+			if !wasEnginePaused && !wasQueued {
+				s.engine.Resume(t)
+			}
+			return out, err
+		}
+		// Main Agent is independently cancellable, so stop its turn only after the
+		// paused state is committed and visible to the operator.
+		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+		if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+			s.goBackground(s.reconcileConcurrency)
+			out.Paused, out.Status = true, "paused"
+			return out, fmt.Errorf("任务已暂停，但沙箱冻结失败，可重试暂停: %w", err)
+		}
+		s.goBackground(s.reconcileConcurrency)
 		out.Paused, out.Status = true, "paused"
 	case "resume":
 		queued, err := s.admitPausedTask(t)

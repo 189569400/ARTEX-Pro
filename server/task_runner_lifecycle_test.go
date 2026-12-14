@@ -37,10 +37,28 @@ func TestTaskRunnerActiveUsesLatestSupervisorSnapshot(t *testing.T) {
 
 type taskRunnerLifecycleFake struct {
 	agent.DirectWorkerCommandRunner
-	closedTaskID int64
-	cause        string
-	err          error
-	onClose      func()
+	closedTaskID  int64
+	pausedTaskID  int64
+	resumedTaskID int64
+	cause         string
+	err           error
+	onClose       func()
+}
+
+type dedicatedRunnerWithoutCloser struct {
+	agent.DirectWorkerCommandRunner
+}
+
+func (dedicatedRunnerWithoutCloser) UsesDedicatedWorkerRunner() bool { return true }
+
+func (f *taskRunnerLifecycleFake) PauseTask(_ context.Context, taskID int64) error {
+	f.pausedTaskID = taskID
+	return f.err
+}
+
+func (f *taskRunnerLifecycleFake) ResumeTask(_ context.Context, taskID int64) error {
+	f.resumedTaskID = taskID
+	return f.err
 }
 
 func (f *taskRunnerLifecycleFake) CloseTaskWithCause(_ context.Context, taskID int64, cause string) error {
@@ -63,6 +81,13 @@ func TestCloseTaskRunnerPreservesUserStopCause(t *testing.T) {
 	}
 }
 
+func TestCloseTaskRunnerRejectsDedicatedRunnerWithoutReleaseSupport(t *testing.T) {
+	s := &Server{workerCommandRunner: dedicatedRunnerWithoutCloser{}}
+	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
+		t.Fatal("dedicated Runner without release support was accepted")
+	}
+}
+
 func TestCloseTaskRunnerPreservesScheduledPauseCause(t *testing.T) {
 	fake := &taskRunnerLifecycleFake{}
 	s := &Server{workerCommandRunner: fake}
@@ -79,6 +104,24 @@ func TestCloseTaskRunnerReturnsCleanupFailure(t *testing.T) {
 	s := &Server{workerCommandRunner: &taskRunnerLifecycleFake{err: want}}
 	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); !errors.Is(err, want) {
 		t.Fatalf("close error=%v, want %v", err, want)
+	}
+}
+
+func TestTaskRunnerPauseAndResumeUseDedicatedLifecycleController(t *testing.T) {
+	fake := &taskRunnerLifecycleFake{}
+	s := &Server{workerCommandRunner: fake}
+	task := &Task{ID: "29"}
+	if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	if fake.pausedTaskID != 29 {
+		t.Fatalf("pause task id=%d, want 29", fake.pausedTaskID)
+	}
+	if err := s.resumeTaskSandbox(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	if fake.resumedTaskID != 29 {
+		t.Fatalf("resume task id=%d, want 29", fake.resumedTaskID)
 	}
 }
 

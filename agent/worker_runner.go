@@ -61,6 +61,14 @@ type TaskCommandRevoker interface {
 	RevokeTask(context.Context, int64) error
 }
 
+type TaskCommandPauser interface {
+	PauseTask(context.Context, int64) error
+}
+
+type TaskCommandResumer interface {
+	ResumeTask(context.Context, int64) error
+}
+
 // TaskCommandCloser destroys the remote task scratch after a critical signal.
 type TaskCommandCloser interface {
 	CloseTask(context.Context, int64) error
@@ -302,6 +310,24 @@ func (r *RemoteWorkerCommandRunner) BashEnv(WorkerCommandRun) []string { return 
 
 func (r *RemoteWorkerCommandRunner) RevokeTask(ctx context.Context, taskID int64) error {
 	return r.client.RevokeTask(ctx, taskID)
+}
+
+func (r *RemoteWorkerCommandRunner) PauseTask(ctx context.Context, taskID int64) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("runner client is unavailable")
+	}
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
+	return r.client.PauseTask(ctx, taskID)
+}
+
+func (r *RemoteWorkerCommandRunner) ResumeTask(ctx context.Context, taskID int64) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("runner client is unavailable")
+	}
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
+	return r.client.ResumeTask(ctx, taskID)
 }
 
 func (r *RemoteWorkerCommandRunner) CloseTask(ctx context.Context, taskID int64) error {

@@ -13,7 +13,6 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestTaskRunWindowStopsWithoutConfirmation(t *testing.T) {
@@ -174,8 +173,8 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 	if err != nil || stored == nil || !stored.Paused || stored.Queued || stored.QueuedAt != nil || task.windowSnapshot().allowed(time.Now()) {
 		t.Fatalf("expired task state = %+v, err = %v", stored, err)
 	}
-	if runnerFake.closedTaskID != taskID || runnerFake.cause != runner.TaskDestructionCauseScheduledPause {
-		t.Fatalf("close call=(%d,%q), want (%d,%q)", runnerFake.closedTaskID, runnerFake.cause, taskID, runner.TaskDestructionCauseScheduledPause)
+	if runnerFake.pausedTaskID != taskID || runnerFake.closedTaskID != 0 {
+		t.Fatalf("scheduled pause must freeze task %d without closing its sandbox: paused=%d closed=%d", taskID, runnerFake.pausedTaskID, runnerFake.closedTaskID)
 	}
 	dto := taskDTO(task, s.resolvedTaskStatus(task))
 	s.fillWindowDrainState(&dto, task)

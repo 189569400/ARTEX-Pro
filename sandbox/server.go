@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"time"
 
@@ -34,6 +35,21 @@ type taskRunnerProfileResolver interface {
 
 type taskRunnerProfileUpdater interface {
 	UpdateSandboxProfile(context.Context, int64, runner.SandboxProfile) (bool, error)
+}
+
+type taskRunnerLifecycleController interface {
+	Pause(context.Context, int64) error
+	Resume(context.Context, int64) error
+}
+
+type taskRunnerContainerState struct {
+	Exists  bool
+	Running bool
+	Paused  bool
+}
+
+type taskRunnerStateResolver interface {
+	TaskRunnerState(context.Context, int64) (taskRunnerContainerState, error)
 }
 
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
@@ -126,6 +142,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.forward(w, r, endpoint, body)
+	case "/v1/tasks/pause", "/v1/tasks/resume":
+		s.controlTaskRunner(w, r, claim, body)
 	case "/v1/tasks/close":
 		var request struct {
 			Cause string `json:"cause"`
@@ -247,6 +265,10 @@ func pathMatchesOperation(path, operation string) bool {
 		return operation == runner.OperationRevokeTask
 	case "/v1/tasks/close":
 		return operation == runner.OperationCloseTask
+	case "/v1/tasks/pause":
+		return operation == runner.OperationPauseTask
+	case "/v1/tasks/resume":
+		return operation == runner.OperationResumeTask
 	case "/v1/tasks/profile":
 		return operation == runner.OperationUpdateSandboxProfile
 	default:
@@ -308,37 +330,129 @@ func (s *Server) forwardArtifact(w http.ResponseWriter, original *http.Request, 
 	}
 }
 
-func (s *Server) forward(w http.ResponseWriter, original *http.Request, endpoint string, body []byte) {
+func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim runner.Capability, body []byte) {
+	controller, ok := s.resolver.(taskRunnerLifecycleController)
+	if !ok {
+		http.Error(w, "task Runner lifecycle control is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	pausing := r.URL.Path == "/v1/tasks/pause"
+	requiresEndpoint := false
+	if stateResolver, ok := s.resolver.(taskRunnerStateResolver); ok {
+		state, err := stateResolver.TaskRunnerState(r.Context(), claim.TaskID)
+		if err != nil {
+			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
+			return
+		}
+		if !state.Exists || (pausing && (!state.Running || state.Paused)) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !pausing && !state.Running {
+			http.Error(w, "task Runner container is not running", http.StatusConflict)
+			return
+		}
+		requiresEndpoint = true
+	}
+
+	endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
+	if err != nil {
+		if pausing && requiresEndpoint {
+			if pauseErr := controller.Pause(r.Context(), claim.TaskID); pauseErr != nil {
+				http.Error(w, "task Runner pause failed", http.StatusBadGateway)
+				return
+			}
+		}
+		http.Error(w, "task Runner endpoint lookup failed", http.StatusBadGateway)
+		return
+	}
+	if requiresEndpoint && !found {
+		if pausing {
+			if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
+				http.Error(w, "task Runner pause failed", http.StatusBadGateway)
+				return
+			}
+		}
+		http.Error(w, "task Runner endpoint is unavailable", http.StatusBadGateway)
+		return
+	}
+	if !found {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if pausing {
+		forwarded := httptest.NewRecorder()
+		forwardStatus := s.forward(forwarded, r, endpoint, body)
+		if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
+			http.Error(w, "task Runner pause failed", http.StatusBadGateway)
+			return
+		}
+		if forwardStatus != http.StatusNoContent {
+			copyResponse(w, forwarded)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if err := controller.Resume(r.Context(), claim.TaskID); err != nil {
+		http.Error(w, "task Runner resume failed", http.StatusBadGateway)
+		return
+	}
+	forwarded := httptest.NewRecorder()
+	if s.forward(forwarded, r, endpoint, body) != http.StatusNoContent {
+		if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
+			log.Printf("[sandbox] task %d resume failed and sandbox rollback failed: %v", claim.TaskID, err)
+		}
+		copyResponse(w, forwarded)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func copyResponse(w http.ResponseWriter, response *httptest.ResponseRecorder) {
+	for key, values := range response.Header() {
+		w.Header()[key] = append([]string(nil), values...)
+	}
+	w.WriteHeader(response.Code)
+	if _, err := w.Write(response.Body.Bytes()); err != nil {
+		log.Printf("[sandbox] task lifecycle error response forwarding failed: %v", err)
+	}
+}
+
+func (s *Server) forward(w http.ResponseWriter, original *http.Request, endpoint string, body []byte) int {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if endpoint == "" {
 		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	req, err := http.NewRequestWithContext(original.Context(), http.MethodPost, endpoint+original.URL.Path, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.http.Do(req)
 	if err != nil {
 		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	defer resp.Body.Close()
 	if resp.ContentLength > maxRunnerResponseBytes {
 		http.Error(w, "task Runner response exceeds the Supervisor limit", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerResponseBytes+1))
 	if err != nil {
 		log.Printf("[sandbox] Runner response read failed for %s: %v", original.URL.Path, err)
 		http.Error(w, "task Runner response is unavailable", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	if len(responseBody) > maxRunnerResponseBytes {
 		http.Error(w, "task Runner response exceeds the Supervisor limit", http.StatusBadGateway)
-		return
+		return http.StatusBadGateway
 	}
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
@@ -347,4 +461,5 @@ func (s *Server) forward(w http.ResponseWriter, original *http.Request, endpoint
 	if _, err := w.Write(responseBody); err != nil {
 		log.Printf("[sandbox] Runner response forwarding failed for %s: %v", original.URL.Path, err)
 	}
+	return resp.StatusCode
 }
