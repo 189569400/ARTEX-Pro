@@ -30,7 +30,7 @@ try {
   const task = await response.json();
   expect(task.token_limit).toBe(4000);
   await page.goto(`/function/tasks/detail/?id=${task.id}&tab=overview`);
-  await expect(page.getByText("已记账 4,000 / 上限 4,000 个 Token")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("已记账 4.0k / 上限 4.0k Token")).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole("button", { name: "调高上限" })).toBeVisible({ timeout: 12_000 });
   process.stdout.write(task.id);
 } finally {
