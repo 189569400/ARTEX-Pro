@@ -56,6 +56,8 @@ scripts/deploy.sh
 
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
+每个任务 Runner 以非 root 用户运行，移除全部 Linux capabilities、启用 `no-new-privileges`，并显式使用 Docker 内置 seccomp profile。该隔离仍共享宿主 Linux 内核；若需要抵御容器运行时或内核漏洞，应将沙箱放在专用虚拟机或 microVM 中，并及时更新宿主内核、Docker Engine 与运行时。
+
 部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。`scripts/deploy.sh doctor` 可查看当前运行状态；本地镜像模式在启动和诊断命令中都加 `--local`，并让 ARTEX、egress、Supervisor 与任务 Runner 使用同一工作树构建结果。生产模式继续使用固定 digest。
 
 沙箱部署使用控制网络的固定地址解析内部服务名，原有 mTLS 继续校验服务身份。Docker 恢复后，常驻容器按重启策略启动，Supervisor 清理遗留 Runner 并重新检查依赖。创建隔离任务时，控制面会为临时连接故障或 Supervisor 尚未就绪等待最多 30 秒。只有就绪检查通过才会创建任务。Docker 停机期间沙箱无法执行，已经中断的 Runner 命令需要按任务状态处理。

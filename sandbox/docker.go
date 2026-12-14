@@ -1141,6 +1141,7 @@ func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillS
 		"--read-only",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
+		"--security-opt", "seccomp=builtin",
 		"--pids-limit", fmt.Sprintf("%d", s.cfg.PIDs),
 		"--memory", s.cfg.Memory,
 		"--memory-swap", s.cfg.Memory,

@@ -155,6 +155,7 @@ func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 	args := fake.calls[0].args
 	for _, required := range []string{
 		"--detach", "--rm", "--pull=never", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+		"--security-opt", "seccomp=builtin",
 		"--user", runnerUID, "--network", testConfig().Network, "--pids-limit", "256", "--memory", "1g", "--memory-swap", "1g", "--cpus", "1.0",
 		"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
 		"/workspace:rw,nosuid,nodev,mode=0777,size=512m", runnerEmptyDataMount, "-runner", "-runner-public-key", publicKeyMount,

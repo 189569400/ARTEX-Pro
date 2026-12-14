@@ -84,6 +84,7 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		}
 		args := []string{"run", "--detach", "--rm", "--pull=never", "--network", network, "--name", name,
 			"--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+			"--security-opt", "seccomp=builtin",
 			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m",
 			"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3"}
 		args = append(args, labels...)
@@ -187,6 +188,10 @@ sys.exit(0 if status == 200 else 24)`
 	assertIsolated(a, outsideIP)
 	assertIsolated(b, outsideIP)
 	for _, id := range []string{a, b} {
+		security := run(ctx, "container", "inspect", "--format", "{{.HostConfig.SecurityOpt}}", id)
+		if !strings.Contains(security, "seccomp=builtin") {
+			t.Fatalf("container security options = %q, missing built-in seccomp profile", security)
+		}
 		limits := run(ctx, "container", "inspect", "--format", "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}", id)
 		if limits != fmt.Sprintf("%d|%d", 64<<20, 64<<20) {
 			t.Fatalf("container memory and swap limits = %q, want both at 64 MiB", limits)
