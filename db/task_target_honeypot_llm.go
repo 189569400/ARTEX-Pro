@@ -333,7 +333,8 @@ func (d *DB) TaskTargetHoneypotLLMAssessmentHistory(taskID, riskID int64, limit 
 
 // TaskTargetHoneypotRelatedAssessmentHistory returns recent direct exchanges
 // from other task-local endpoint risks whose assets were already resolved as
-// same-host context by the caller.
+// same-host context by the caller. Rotating protocol groups prevents common
+// services from consuming the entire model-input budget.
 func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, assetIDs []int64, limit int) ([]TaskTargetHoneypotRelatedAssessmentHistoryItem, error) {
 	if taskID <= 0 || riskID <= 0 || len(assetIDs) == 0 || len(assetIDs) > maxTaskTargetHoneypotRelatedAssessmentAssetIDs || limit <= 0 || limit > maxTaskTargetHoneypotLLMAssessmentHistoryLimit {
 		return nil, fmt.Errorf("%w: invalid related LLM assessment history query", ErrTaskTargetHoneypotInvalid)
@@ -369,14 +370,21 @@ func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, as
 			  AND octet_length(assessment.assessment_input) <= 262144
 			  AND ((assessment.assessment_input::jsonb->>'http_exchange_available')='true'
 			       OR (assessment.assessment_input::jsonb->>'tcp_probe_available')='true')
-			ORDER BY risk.target_port, risk.target_scheme,
-				COALESCE(assessment.assessment_input::jsonb->>'application_protocol',''), assessment.created_at DESC,
-				assessment.id DESC, risk.id DESC
-		)
-		SELECT risk_id,target_port,target_scheme,application_protocol,service_type,service_name,assessment_id,created_at,assessment_input
-		FROM latest
-		ORDER BY created_at DESC,assessment_id DESC
-		LIMIT $4`, taskID, riskID, assetIDs, limit)
+				ORDER BY risk.target_port, risk.target_scheme,
+					COALESCE(assessment.assessment_input::jsonb->>'application_protocol',''), assessment.created_at DESC,
+					assessment.id DESC, risk.id DESC
+			), ranked AS (
+				SELECT latest.*,
+					ROW_NUMBER() OVER (
+						PARTITION BY latest.target_scheme, latest.application_protocol
+						ORDER BY latest.created_at DESC, latest.assessment_id DESC
+					) AS context_rank
+				FROM latest
+			)
+			SELECT risk_id,target_port,target_scheme,application_protocol,service_type,service_name,assessment_id,created_at,assessment_input
+			FROM ranked
+			ORDER BY context_rank,created_at DESC,assessment_id DESC
+			LIMIT $4`, taskID, riskID, assetIDs, limit)
 	if err != nil {
 		return nil, err
 	}

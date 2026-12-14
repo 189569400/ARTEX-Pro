@@ -1153,6 +1153,35 @@ func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(
 	if _, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID}, 0); err == nil {
 		t.Fatal("zero related-history limit must be rejected")
 	}
+
+	for index := 0; index < 20; index++ {
+		port := 9101 + index
+		endpointURL := fmt.Sprintf("http://%s:%d/", domain, port)
+		assetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: endpointURL, TaskID: task.ID})
+		if err != nil {
+			t.Fatalf("create common-protocol asset at port %d: %v", port, err)
+		}
+		risk := createRisk(assetID, port)
+		createAssessment(risk.ID, string("0123456789abcdef"[index%16]), endpointURL)
+		relatedAssetIDs = append(relatedAssetIDs, assetID)
+	}
+	history, err = d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, relatedAssetIDs, 16)
+	if err != nil || len(history) != 16 {
+		t.Fatalf("protocol-diverse context history=%+v err=%v", history, err)
+	}
+	seenEndpoints = map[string]struct{}{}
+	for _, item := range history {
+		key := fmt.Sprintf("%d/%s/%s", item.Port, item.Scheme, item.ApplicationProtocol)
+		if _, exists := seenEndpoints[key]; exists {
+			t.Fatalf("protocol-diverse history returned a duplicate endpoint: %+v", history)
+		}
+		seenEndpoints[key] = struct{}{}
+	}
+	for _, applicationProtocol := range []string{"redis", "smtp"} {
+		if _, exists := seenEndpoints["9000/tcp/"+applicationProtocol]; !exists {
+			t.Fatalf("low-frequency protocol %s was crowded out by common-protocol endpoints: %+v", applicationProtocol, history)
+		}
+	}
 }
 
 func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidence(t *testing.T) {
