@@ -116,8 +116,8 @@ func parseTaskPortPolicy(description, goal string) (TaskPortPolicy, error) {
 		return TaskPortPolicy{}, err
 	}
 	excluded, hasExcludeList, err := taskPortLists(text, []string{
-		"排除端口", "不测试端口", "不访问端口", "禁止访问端口", "除了以下端口", "除以下端口", "除下列端口",
-		"excluded ports", "excluding ports", "except ports",
+		"排除 tcp 端口", "排除tcp端口", "排除端口", "不测试端口", "不访问端口", "禁止访问端口", "除了以下端口", "除以下端口", "除下列端口",
+		"excluded tcp ports", "excluding tcp ports", "except tcp ports", "excluded ports", "excluding ports", "except ports",
 	}, false)
 	if err != nil {
 		return TaskPortPolicy{}, err
@@ -236,7 +236,7 @@ func taskPortMarkerIsNegated(text string, start int) bool {
 	prefix := strings.TrimRight(strings.ToLower(text[:start]), " \t\r\n:：")
 	for _, negation := range []string{
 		"未", "未经", "未授权", "未经授权", "没有", "没有授权", "无", "无授权", "非", "非授权",
-		"不", "不允许", "不准", "不可以",
+		"不", "不允许", "不准", "不可以", "排除",
 	} {
 		if strings.HasSuffix(prefix, negation) {
 			return true

@@ -40,6 +40,23 @@ func TestParseTaskPortPolicyExclusionList(t *testing.T) {
 	}
 }
 
+func TestParseTaskPortPolicyAllowedAndExcludedTCPPortLists(t *testing.T) {
+	policy, err := parseTaskPortPolicy("", "允许 TCP 端口：80,443,9200。排除 TCP 端口：22,2121。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{80, 443, 9200} {
+		if !policy.Allows(port) {
+			t.Errorf("authorized TCP port %d was denied", port)
+		}
+	}
+	for _, port := range []int{22, 2121, 8080} {
+		if policy.Allows(port) {
+			t.Errorf("unauthorized TCP port %d was allowed", port)
+		}
+	}
+}
+
 func TestParseTaskPortPolicyTargetTCPPortScope(t *testing.T) {
 	policy, err := parseTaskPortPolicy(
 		"目标仅限该单一 IP 的 TCP 端口：80,443,9200-9201。禁止访问该 IP 的其他端口及任何其他主机。",
