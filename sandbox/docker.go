@@ -1282,8 +1282,8 @@ func (s *DockerSupervisor) startArgsForNetworkWithProfile(name string, taskID in
 		"--log-driver", "local",
 		"--log-opt", "max-size=10m",
 		"--log-opt", "max-file=3",
-		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
-		"--tmpfs", "/workspace:rw,nosuid,nodev,mode=0777,size=512m",
+		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=256m",
+		"--tmpfs", "/workspace:rw,nosuid,nodev,mode=0777,size=1g",
 		// Override the shared image VOLUME so Runners get no persistent data volume.
 		"--tmpfs", runnerEmptyDataMount,
 		"--mount", "type=bind,src=" + filepath.Clean(s.cfg.PublicKeyPath) + ",dst=" + publicKeyMount + ",readonly",
