@@ -273,6 +273,30 @@ func TestWorkerProbesLLMSelectedHTTPSPath(t *testing.T) {
 	}
 }
 
+func TestWorkerConfiguresTaskBoundHoneypotPathProbe(t *testing.T) {
+	httpProbe := &targetHoneypotHTTPProbeFake{response: runnerpkg.HTTPResponse{Status: 200, Body: `{"service":"fixture"}`}}
+	worker := &Worker{targetHoneypotReporter: func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		return TargetHoneypotReportResult{Status: "suspected"}, nil
+	}}
+	tools := NewToolSet(nil, "worker")
+	worker.configureTargetHoneypotServiceProbes(tools, 71, 9, WorkerCommandRun{}, httpProbe, true, nil, false)
+	if tools.targetHoneypotServicePathProbe == nil {
+		t.Fatal("worker did not configure the task-bound HTTP path probe")
+	}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 42, AssetID: 13, Host: "192.0.2.10", Port: 8443, Scheme: "https"}
+	result, err := tools.targetHoneypotServicePathProbe(context.Background(), target, "/robots.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(httpProbe.requests) != 1 || httpProbe.requests[0].Method != "GET" ||
+		httpProbe.requests[0].URL != "https://192.0.2.10:8443/robots.txt" || !httpProbe.requests[0].AllowInvalidTLSCert {
+		t.Fatalf("configured HTTPS path probe request=%+v", httpProbe.requests)
+	}
+	if result["http_status"] != 200 {
+		t.Fatalf("configured HTTPS path probe result=%+v", result)
+	}
+}
+
 func TestTargetHoneypotProbePathRejectsUnsafePaths(t *testing.T) {
 	for _, rawPath := range []string{
 		"", "https://example.test/login", "//example.test/login", "/../admin", "/a/./b",

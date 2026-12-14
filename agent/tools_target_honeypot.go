@@ -187,7 +187,7 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。HTTP 路径补充探测需传 risk_id 和 1-4 个只读路径。页面线索不足、空响应、通用 404 或默认错误页时，可使用 /robots.txt、/favicon.ico、/login、/.well-known/security.txt；判断软 404 时可另加随机唯一的不存在路径。路径仅用于观察，不是蜜罐判定规则。同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
+		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回预检结果；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。HTTP(S) 端点的初始响应为空、状态码为 404 或 5xx 时，预检会自动使用只读 GET 观察 /robots.txt、/favicon.ico、/login、/.well-known/security.txt，响应只作为模型证据，不按路径分类。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。需要进一步观察 HTTP 行为时，可传 risk_id 和最多 4 个只读路径；软 404 对照可使用随机唯一的不存在路径。同一服务最多探测 8 个不同补充路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
@@ -418,6 +418,16 @@ const (
 	maxTargetHoneypotServiceAttempts = db.MaxTaskTargetHoneypotProbeAttempts
 	maxTargetHoneypotPathAttempts    = 2
 )
+
+func targetHoneypotHTTPBaselineNeeded(result map[string]any) bool {
+	status, _ := result["http_status"].(int)
+	body, _ := result["response_body"].(string)
+	return status <= 0 || status == 404 || status >= 500 || strings.TrimSpace(body) == ""
+}
+
+func targetHoneypotHTTPBaselinePaths() []string {
+	return []string{"/robots.txt", "/favicon.ico", "/login", "/.well-known/security.txt"}
+}
 
 var errTargetHoneypotProbeFailedObservation = errors.New("service probe returned a failed observation")
 
@@ -723,6 +733,18 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 				return
 			}
 			jobs[index].result, jobs[index].err = t.targetHoneypotServiceProbe(ctx, jobs[index].target)
+			if jobs[index].err == nil && t.targetHoneypotServicePathProbe != nil &&
+				(jobs[index].target.Scheme == "http" || jobs[index].target.Scheme == "https") {
+				if jobs[index].result == nil {
+					jobs[index].result = make(map[string]any)
+				}
+				if status, ok := jobs[index].result["observation_status"].(string); (!ok || status != "failed") && targetHoneypotHTTPBaselineNeeded(jobs[index].result) {
+					observations, completed, failed := t.runTargetHoneypotServicePathProbes(ctx, jobs[index].target, targetHoneypotHTTPBaselinePaths())
+					jobs[index].result["http_path_observations"] = compactTargetHoneypotProbeResults(observations)
+					jobs[index].result["http_path_probes_completed"] = completed
+					jobs[index].result["http_path_probes_failed"] = failed
+				}
+			}
 		}(i)
 	}
 	wg.Wait()

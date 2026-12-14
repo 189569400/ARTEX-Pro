@@ -570,6 +570,64 @@ func TestPreflightTargetHoneypotServicesProbesAllTargetsAndRetriesFailures(t *te
 	}
 }
 
+func TestPreflightAutomaticallyCollectsHTTPBaselinePaths(t *testing.T) {
+	target := db.TaskTargetHoneypotProbeTarget{
+		RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8080, Scheme: "http",
+	}
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.as = &db.AssetStore{}
+	tools.targetHoneypotServiceTargets = func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		return []db.TaskTargetHoneypotProbeTarget{target}, nil
+	}
+	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		return map[string]any{"observation_status": "observed", "http_status": 404}, nil
+	})
+	var observed []string
+	tools.setTargetHoneypotServicePathProbe(func(_ context.Context, _ db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+		observed = append(observed, path)
+		return map[string]any{"http_status": 200, "response_body": "fixture"}, nil
+	})
+
+	completed, failed, err := tools.preflightTargetHoneypotServices(context.Background())
+	if err != nil || completed != 1 || failed != 0 {
+		t.Fatalf("preflight=(%d completed, %d failed), err=%v", completed, failed, err)
+	}
+	want := targetHoneypotHTTPBaselinePaths()
+	if !reflect.DeepEqual(observed, want) {
+		t.Fatalf("automatic HTTP baseline paths=%v, want %v", observed, want)
+	}
+	result, ok := tools.cachedTargetHoneypotServiceProbeResult(target.RiskID)
+	if !ok {
+		t.Fatal("HTTP preflight result was not cached for the Worker")
+	}
+	observations, ok := result["http_path_observations"].([]map[string]any)
+	if !ok || len(observations) != len(want) {
+		t.Fatalf("cached HTTP path observations=%T %v, want %d observations", result["http_path_observations"], result["http_path_observations"], len(want))
+	}
+}
+
+func TestTargetHoneypotHTTPBaselineNeeded(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		result map[string]any
+		want   bool
+	}{
+		{name: "无响应", result: nil, want: true},
+		{name: "空正文", result: map[string]any{"http_status": 200}, want: true},
+		{name: "404", result: map[string]any{"http_status": 404, "response_body": "not found"}, want: true},
+		{name: "5xx", result: map[string]any{"http_status": 503, "response_body": "temporary failure"}, want: true},
+		{name: "有内容的正常响应", result: map[string]any{"http_status": 200, "response_body": "service page"}, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := targetHoneypotHTTPBaselineNeeded(test.result); got != test.want {
+				t.Fatalf("targetHoneypotHTTPBaselineNeeded(%v)=%v, want %v", test.result, got, test.want)
+			}
+		})
+	}
+}
+
 func TestRunTargetHoneypotServiceProbesReturnsProbeResults(t *testing.T) {
 	tools := NewToolSet(nil, "worker")
 	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {

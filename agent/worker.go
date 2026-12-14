@@ -554,11 +554,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if !verificationIntent && w.targetHoneypotReporter != nil {
 		httpProbe, canProbeHTTP := runner.(TaskHTTPExecutor)
 		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
-		if canProbeHTTP || canProbeTCP {
-			tsx.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
-				return w.probeTargetHoneypotService(probeCtx, taskID, intent.ID, commandRun, target, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
-			})
-		}
+		w.configureTargetHoneypotServiceProbes(tsx, taskID, intent.ID, commandRun, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
 	}
 	if verificationIntent && w.targetHoneypotReporter != nil {
 		tsx.SetTargetHoneypotVerificationRiskID(verificationRiskID)
@@ -807,6 +803,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 func (w *Worker) probeTargetHoneypotService(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
 	return w.probeTargetHoneypotServiceWithPath(ctx, taskID, intentID, commandRun, target, "", httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
+}
+
+func (w *Worker) configureTargetHoneypotServiceProbes(tools *ToolSet, taskID, intentID int64, commandRun WorkerCommandRun, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) {
+	if tools == nil || w.targetHoneypotReporter == nil || !canProbeHTTP && !canProbeTCP {
+		return
+	}
+	tools.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		return w.probeTargetHoneypotService(probeCtx, taskID, intentID, commandRun, target, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
+	})
+	if canProbeHTTP && httpProbe != nil {
+		tools.setTargetHoneypotServicePathProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+			return w.probeTargetHoneypotServiceAtPath(probeCtx, taskID, intentID, commandRun, target, path, httpProbe, tcpProbe, canProbeTCP)
+		})
+	}
 }
 
 func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, requestedPath string, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
