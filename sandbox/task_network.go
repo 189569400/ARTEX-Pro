@@ -240,6 +240,56 @@ func (m *taskNetworkManager) connect(ctx context.Context, network taskNetwork) (
 	return ip.Addr(), nil
 }
 
+func (m *taskNetworkManager) attachTrustedMembers(ctx context.Context, network taskNetwork, runnerID string) error {
+	if !validDockerID(runnerID) {
+		return errors.New("task Runner identity is invalid")
+	}
+	info, exists, err := m.inspect(ctx, network)
+	if err != nil || !exists {
+		if err == nil {
+			err = errors.New("task network is missing")
+		}
+		return err
+	}
+	for id := range info.Containers {
+		if id != runnerID && id != m.supervisorID && id != m.egressID {
+			return errors.New("task network has an unexpected member")
+		}
+	}
+	if _, ok := info.Containers[runnerID]; !ok {
+		return errors.New("Runner is not attached to task network")
+	}
+	for _, id := range []string{m.supervisorID, m.egressID} {
+		if _, attached := info.Containers[id]; attached {
+			continue
+		}
+		if _, err := m.command.Run(ctx, "docker", "network", "connect", info.ID, id); err != nil {
+			return fmt.Errorf("reattach trusted task network member: %w", err)
+		}
+	}
+	info, exists, err = m.inspect(ctx, network)
+	if err != nil || !exists {
+		if err == nil {
+			err = errors.New("task network disappeared during recovery")
+		}
+		return err
+	}
+	if len(info.Containers) != 3 {
+		return errors.New("task network has unexpected members")
+	}
+	for _, id := range []string{runnerID, m.supervisorID, m.egressID} {
+		member, ok := info.Containers[id]
+		if !ok {
+			return errors.New("trusted task network member is missing")
+		}
+		ip, err := netip.ParsePrefix(member.IPv4Address)
+		if err != nil || !ip.Addr().Is4() || !network.Subnet.Contains(ip.Addr()) {
+			return errors.New("trusted task network address is invalid")
+		}
+	}
+	return nil
+}
+
 // discover rechecks the name, ID and labels after listing so a replacement
 // cannot be mistaken for the resource observed by the listing operation.
 func (m *taskNetworkManager) discover(ctx context.Context) ([]taskNetwork, error) {

@@ -256,9 +256,8 @@ func (c Config) prepareSkillsSnapshotRoot() error {
 	return nil
 }
 
-// Reconcile removes orphaned task containers created by the same Supervisor
-// instance before it starts accepting requests. A restart must not leave a
-// previously trusted execution boundary running without its control path.
+// Reconcile adopts only paused task containers and removes all other orphans
+// before the Supervisor starts accepting requests.
 func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
@@ -274,21 +273,46 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 	if s.taskNetworks != nil {
 		return s.reconcileTaskNetworks(ctx)
 	}
-	output, err := s.command.Run(ctx, "docker", "ps", "--all", "--no-trunc", "--format", "{{.ID}}|{{.State}}", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
+	output, err := s.command.Run(ctx, "docker", "ps", "--all", "--no-trunc", "--format", `{{.ID}}|{{.State}}|{{.Label "io.artex.task-id"}}`, "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
 	if err != nil {
 		return fmt.Errorf("list orphaned task sandboxes: %w", err)
 	}
 	var orphans []string
+	var paused []pausedTaskRunner
 	for _, entry := range strings.Fields(string(output)) {
-		containerID, state, ok := strings.Cut(entry, "|")
-		if !ok || containerID == "" || state == "" {
+		fields := strings.Split(entry, "|")
+		if len(fields) != 3 || !validDockerID(fields[0]) || fields[1] == "" {
 			return fmt.Errorf("list orphaned task sandboxes: unexpected container state")
 		}
-		orphans = append(orphans, containerID)
-		switch state {
-		case "created", "exited", "dead":
-		default:
-			if err := s.disconnectSandboxNetwork(ctx, containerID); err != nil {
+		taskID, parseErr := strconv.ParseInt(fields[2], 10, 64)
+		if parseErr != nil || taskID <= 0 {
+			return errors.New("list orphaned task sandboxes: invalid task ID")
+		}
+		name, err := s.sandboxName(taskID)
+		if err != nil {
+			return err
+		}
+		id, err := s.findTaskContainer(ctx, name, taskID)
+		if err != nil || id != fields[0] {
+			return errors.Join(errors.New("list orphaned task sandboxes: container identity changed"), err)
+		}
+		if fields[1] == "paused" {
+			state, stateErr := s.inspectTaskRunnerState(ctx, id)
+			if stateErr == nil && state.Exists && state.Running && state.Paused {
+				endpoint, endpointErr := s.inspectEndpointOnNetwork(ctx, id, s.cfg.Network)
+				if endpointErr != nil {
+					return endpointErr
+				}
+				if err := s.verifyNetwork(ctx, s.cfg.Network); err != nil {
+					return err
+				}
+				paused = append(paused, pausedTaskRunner{taskID: taskID, containerID: id, endpoint: endpoint})
+				continue
+			}
+		}
+		orphans = append(orphans, id)
+		if fields[1] != "created" && fields[1] != "exited" && fields[1] != "dead" {
+			if err := s.disconnectSandboxNetwork(ctx, id); err != nil {
 				return fmt.Errorf("disconnect orphaned task sandbox network: %w", err)
 			}
 		}
@@ -301,10 +325,10 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 			return fmt.Errorf("remove orphaned task sandbox: %w", err)
 		}
 	}
-	if err := s.clearSkillSnapshots(); err != nil {
+	if err := s.clearSkillSnapshotsExcept(pausedTaskIDs(paused)); err != nil {
 		return err
 	}
-	return nil
+	return s.adoptPausedTaskRunners(ctx, paused)
 }
 
 // Start creates one non-root Runner container for taskID. It reuses the pinned
@@ -601,9 +625,8 @@ func (s *DockerSupervisor) DiscoverOrphanedRunners(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// Close removes every Runner container this Supervisor started before its own
-// graceful exit. It never runs a global Docker prune and therefore cannot touch
-// another deployment's images or containers.
+// Close preserves frozen Runner containers for the next Supervisor instance and
+// removes every other Runner this instance started. It never runs a global prune.
 func (s *DockerSupervisor) Close(ctx context.Context) error {
 	if s == nil || s.command == nil {
 		return nil
@@ -633,20 +656,26 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	var failures []error
 	for _, taskID := range taskIDs {
 		cause := s.pendingCleanup[taskID]
-		if cause == "" {
-			cause = runner.TaskDestructionCauseSupervisorShutdown
-			s.pendingCleanup[taskID] = cause
-		}
 		name, err := s.sandboxName(taskID)
+		var id string
 		if err == nil {
-			var id string
 			id, err = s.findTaskContainer(ctx, name, taskID)
 			if err == nil {
 				err = s.verifyTrackedContainerID(taskID, id)
 			}
-			if err == nil {
-				err = s.destroyTaskContainerLocked(ctx, taskID, id)
+			if err == nil && cause == "" && id != "" {
+				state, stateErr := s.inspectTaskRunnerState(ctx, id)
+				if stateErr == nil && state.Exists && state.Running && state.Paused {
+					continue
+				}
 			}
+		}
+		if cause == "" {
+			cause = runner.TaskDestructionCauseSupervisorShutdown
+			s.pendingCleanup[taskID] = cause
+		}
+		if err == nil {
+			err = s.destroyTaskContainerLocked(ctx, taskID, id)
 		}
 		if err != nil {
 			failures = append(failures, fmt.Errorf("task %d: %w", taskID, err))
@@ -661,6 +690,42 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 		delete(s.desiredProfiles, taskID)
 	}
 	return errors.Join(failures...)
+}
+
+type pausedTaskRunner struct {
+	taskID      int64
+	containerID string
+	endpoint    string
+	network     *taskNetwork
+}
+
+func pausedTaskIDs(runners []pausedTaskRunner) map[int64]struct{} {
+	ids := make(map[int64]struct{}, len(runners))
+	for _, taskRunner := range runners {
+		ids[taskRunner.taskID] = struct{}{}
+	}
+	return ids
+}
+
+func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners []pausedTaskRunner) error {
+	for _, taskRunner := range runners {
+		if err := s.registerEgressLocked(ctx, taskRunner.taskID, taskRunner.endpoint); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	for _, taskRunner := range runners {
+		s.endpoints[taskRunner.taskID] = taskRunner.endpoint
+		s.knownContainers[taskRunner.taskID] = taskRunner.containerID
+		if taskRunner.network != nil {
+			s.ownedNetworks[taskRunner.taskID] = *taskRunner.network
+		}
+		s.metrics[taskRunner.taskID] = &sandboxTaskMetric{
+			metric:      runner.SandboxTaskMetric{TaskID: taskRunner.taskID, CreatedAt: now, Paused: true},
+			containerID: taskRunner.containerID,
+		}
+	}
+	return nil
 }
 
 // Ready confirms that the deployment-owned prerequisites needed to create a
@@ -1503,6 +1568,10 @@ func (s *DockerSupervisor) removeSkillSnapshot(taskID int64) error {
 }
 
 func (s *DockerSupervisor) clearSkillSnapshots() error {
+	return s.clearSkillSnapshotsExcept(nil)
+}
+
+func (s *DockerSupervisor) clearSkillSnapshotsExcept(preserved map[int64]struct{}) error {
 	if !s.cfg.skillsSnapshotEnabled() {
 		return nil
 	}
@@ -1516,6 +1585,9 @@ func (s *DockerSupervisor) clearSkillSnapshots() error {
 		}
 		taskID, err := strconv.ParseInt(strings.TrimPrefix(entry.Name(), "task-"), 10, 64)
 		if err != nil || taskID <= 0 {
+			continue
+		}
+		if _, keep := preserved[taskID]; keep {
 			continue
 		}
 		if err := s.removeSkillSnapshot(taskID); err != nil {

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -432,7 +433,21 @@ func TestDockerSupervisorReconcileRemovesOnlyTaskSkillSnapshots(t *testing.T) {
 }
 
 func TestDockerSupervisorReconcilesOnlyOwnOrphans(t *testing.T) {
-	fake := &fakeCommandRunner{output: []byte("abc123|running\ndef456|exited\n")}
+	runningID, exitedID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "ps":
+			return []byte(fmt.Sprintf("%s|running|42\n%s|exited|43\n", runningID, exitedID)), nil
+		case "container":
+			id, taskID := runningID, "42"
+			if args[4] == "artex-sandbox-artex-supervisor-43" {
+				id, taskID = exitedID, "43"
+			}
+			return []byte(fmt.Sprintf("%s|worker-runner|artex-supervisor|%s", id, taskID)), nil
+		default:
+			return nil, nil
+		}
+	}}
 	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
@@ -441,13 +456,100 @@ func TestDockerSupervisorReconcilesOnlyOwnOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commandCall{
-		{name: "docker", args: []string{"ps", "--all", "--no-trunc", "--format", "{{.ID}}|{{.State}}", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor=artex-supervisor"}},
-		{name: "docker", args: []string{"network", "disconnect", "--force", "artex-egress-task-net", "abc123"}},
-		{name: "docker", args: []string{"rm", "--force", "abc123"}},
-		{name: "docker", args: []string{"rm", "--force", "def456"}},
+		{name: "docker", args: []string{"ps", "--all", "--no-trunc", "--format", `{{.ID}}|{{.State}}|{{.Label "io.artex.task-id"}}`, "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor=artex-supervisor"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
+		{name: "docker", args: []string{"network", "disconnect", "--force", "artex-egress-task-net", runningID}},
+		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-43"}},
+		{name: "docker", args: []string{"rm", "--force", runningID}},
+		{name: "docker", args: []string{"rm", "--force", exitedID}},
 	}
 	if !reflect.DeepEqual(fake.calls, want) {
 		t.Fatalf("Docker calls = %#v, want %#v", fake.calls, want)
+	}
+}
+
+func TestDockerSupervisorReconcilesPausedSharedNetworkRunner(t *testing.T) {
+	runnerID := strings.Repeat("a", 64)
+	egress := &recordingEgressAdmin{}
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "ps":
+			return []byte(runnerID + "|paused|42\n"), nil
+		case "container":
+			switch args[3] {
+			case taskContainerOwnershipFormat:
+				return []byte(runnerID + "|worker-runner|artex-supervisor|42"), nil
+			case `{{.State.Running}}|{{.State.Paused}}`:
+				return []byte("true|true"), nil
+			default:
+				return []byte("192.0.2.42"), nil
+			}
+		case "network":
+			if args[1] == "inspect" && args[3] == sandboxNetworkIsolationFormat {
+				return []byte("true|isolated|false|<no value>|192.0.2.0/24,"), nil
+			}
+			return nil, nil
+		default:
+			return nil, nil
+		}
+	}}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), fake, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.endpoints[42] = "http://192.0.2.42:8790"
+	supervisor.knownContainers[42] = runnerID
+	if err := supervisor.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := newDockerSupervisorWithEgress(testConfig(), fake, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	endpoint, found, err := restarted.Lookup(context.Background(), 42)
+	if err != nil || !found || endpoint != "http://192.0.2.42:8790" {
+		t.Fatalf("recovered endpoint=%q found=%t err=%v", endpoint, found, err)
+	}
+	if len(egress.registered) != 1 || egress.registered[0].taskID != 42 || egress.registered[0].ip != "192.0.2.42" {
+		t.Fatalf("paused Runner egress identity = %#v", egress.registered)
+	}
+	if len(restarted.metrics) != 1 || !restarted.metrics[42].metric.Paused {
+		t.Fatalf("paused Runner metrics = %#v", restarted.metrics)
+	}
+	for _, call := range fake.calls {
+		if call.args[0] == "rm" || call.args[0] == "network" && call.args[1] == "disconnect" {
+			t.Fatalf("reconciliation destroyed or detached the paused Runner: %#v", call)
+		}
+	}
+}
+
+func TestDockerSupervisorReconcileRemovesRunnerWhenPauseStateCannotBeConfirmed(t *testing.T) {
+	runnerID := strings.Repeat("d", 64)
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "ps":
+			return []byte(runnerID + "|paused|42\n"), nil
+		case "container":
+			if args[3] == taskContainerOwnershipFormat {
+				return []byte(runnerID + "|worker-runner|artex-supervisor|42"), nil
+			}
+			return nil, errors.New("Docker state unavailable")
+		default:
+			return nil, nil
+		}
+	}}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.calls) == 0 || fake.calls[len(fake.calls)-1].args[0] != "rm" {
+		t.Fatalf("unverified Runner was not removed: %#v", fake.calls)
 	}
 }
 
@@ -991,6 +1093,9 @@ func TestDockerSupervisorRetryPendingCleanupContinuesAfterFailure(t *testing.T) 
 func TestDockerSupervisorCloseRemovesOnlyTrackedTaskSandboxes(t *testing.T) {
 	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
 		if args[0] == "container" {
+			if args[3] == `{{.State.Running}}|{{.State.Paused}}` {
+				return []byte("true|false"), nil
+			}
 			taskID := strings.TrimPrefix(args[len(args)-1], "artex-sandbox-artex-supervisor-")
 			return []byte("runner-" + taskID + "-id|worker-runner|artex-supervisor|" + taskID), nil
 		}
@@ -1007,8 +1112,10 @@ func TestDockerSupervisorCloseRemovesOnlyTrackedTaskSandboxes(t *testing.T) {
 	}
 	want := []commandCall{
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-7"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", `{{.State.Running}}|{{.State.Paused}}`, "runner-7-id"}},
 		{name: "docker", args: []string{"rm", "--force", "runner-7-id"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", `{{.State.Running}}|{{.State.Paused}}`, "runner-42-id"}},
 		{name: "docker", args: []string{"rm", "--force", "runner-42-id"}},
 	}
 	if !reflect.DeepEqual(fake.calls, want) {
@@ -1019,9 +1126,39 @@ func TestDockerSupervisorCloseRemovesOnlyTrackedTaskSandboxes(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorCloseRemovesRunnerWhenPauseStateCannotBeConfirmed(t *testing.T) {
+	runnerID := strings.Repeat("c", 64)
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		if args[0] == "container" {
+			if args[3] == `{{.State.Running}}|{{.State.Paused}}` {
+				return nil, errors.New("Docker state unavailable")
+			}
+			return []byte(runnerID + "|worker-runner|artex-supervisor|42"), nil
+		}
+		return nil, nil
+	}}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.knownContainers[42] = runnerID
+	if err := supervisor.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.calls) == 0 || fake.calls[len(fake.calls)-1].args[0] != "rm" {
+		t.Fatalf("Runner was not removed after its frozen state could not be verified: %#v", fake.calls)
+	}
+	if supervisor.knownContainers[42] != "" {
+		t.Fatalf("removed Runner remains tracked: %#v", supervisor.knownContainers)
+	}
+}
+
 func TestDockerSupervisorCloseKeepsFailedCleanupPending(t *testing.T) {
 	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
 		if args[0] == "container" {
+			if args[3] == `{{.State.Running}}|{{.State.Paused}}` {
+				return []byte("true|false"), nil
+			}
 			taskID := strings.TrimPrefix(args[len(args)-1], "artex-sandbox-artex-supervisor-")
 			return []byte("runner-" + taskID + "-id|worker-runner|artex-supervisor|" + taskID), nil
 		}

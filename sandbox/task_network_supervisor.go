@@ -47,6 +47,9 @@ func (s *DockerSupervisor) verifyTaskNetworkRunner(ctx context.Context, taskID i
 	if !ok || !validDockerID(network.ID) || !validDockerID(runnerID) {
 		return errors.New("task network or runner ID is not tracked")
 	}
+	if err := s.taskNetworks.attachTrustedMembers(ctx, network, runnerID); err != nil {
+		return err
+	}
 	info, exists, err := s.taskNetworks.inspect(ctx, network)
 	if err != nil {
 		return err
@@ -76,6 +79,7 @@ func (s *DockerSupervisor) verifyTaskNetworkRunner(ctx context.Context, taskID i
 }
 
 func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
+	clear(s.ownedNetworks)
 	networks, err := s.taskNetworks.discover(ctx)
 	if err != nil {
 		return fmt.Errorf("list orphan task networks: %w", err)
@@ -90,6 +94,8 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 		return fmt.Errorf("list orphan task runners: %w", err)
 	}
 	var orphans []string
+	var paused []pausedTaskRunner
+	preservedTaskIDs := make(map[int64]struct{})
 	for _, entry := range strings.Fields(string(output)) {
 		parts := strings.Split(entry, "|")
 		if len(parts) != 3 || !validDockerID(parts[0]) || parts[1] == "" {
@@ -112,6 +118,25 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 		}
 		if id != parts[0] {
 			return errors.New("orphan task runner ID changed")
+		}
+		if parts[1] == "paused" {
+			network, ok := byTask[taskID]
+			if ok {
+				s.ownedNetworks[taskID] = network
+				state, stateErr := s.inspectTaskRunnerState(ctx, id)
+				if stateErr == nil && state.Exists && state.Running && state.Paused {
+					endpoint, endpointErr := s.inspectEndpointOnNetwork(ctx, id, network.Name)
+					if endpointErr != nil {
+						return endpointErr
+					}
+					if err := s.verifyTaskNetworkRunner(ctx, taskID, id, endpoint); err != nil {
+						return fmt.Errorf("recover paused task %d sandbox: %w", taskID, err)
+					}
+					paused = append(paused, pausedTaskRunner{taskID: taskID, containerID: id, endpoint: endpoint, network: &network})
+					preservedTaskIDs[taskID] = struct{}{}
+					continue
+				}
+			}
 		}
 		orphans = append(orphans, id)
 		if network, ok := byTask[taskID]; ok && parts[1] != "created" && parts[1] != "exited" && parts[1] != "dead" {
@@ -137,11 +162,18 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 		}
 	}
 	for _, network := range networks {
+		if _, keep := preservedTaskIDs[network.TaskID]; keep {
+			continue
+		}
 		if err := s.taskNetworks.remove(ctx, network); err != nil {
 			return fmt.Errorf("remove orphan task network: %w", err)
 		}
+		delete(s.ownedNetworks, network.TaskID)
 	}
-	return s.clearSkillSnapshots()
+	if err := s.clearSkillSnapshotsExcept(pausedTaskIDs(paused)); err != nil {
+		return err
+	}
+	return s.adoptPausedTaskRunners(ctx, paused)
 }
 
 func (s *DockerSupervisor) discoverOrphanedTaskNetworks(ctx context.Context) error {

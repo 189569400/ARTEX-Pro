@@ -363,7 +363,7 @@ function TaskDetailInner() {
       );
       taskLoadInFlight.current = null;
       void load();
-      toast.success(result.runner_released ? "任务已停止，执行环境已释放" : "任务已停止");
+      toast.success(result.runner_released ? "任务已停止，沙箱已关闭" : "任务已停止");
     } catch (e) {
       toast.error(`停止并释放执行环境失败：${(e as Error).message}`);
       taskLoadInFlight.current = null;
@@ -492,7 +492,7 @@ function TaskDetailInner() {
           )}
           {task.runner_released && (
             <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
-              执行环境已释放
+              沙箱已关闭
             </span>
           )}
           {task.runner_paused && (

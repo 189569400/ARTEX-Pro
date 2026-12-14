@@ -15,13 +15,15 @@ import (
 )
 
 type taskRunnerDockerFixture struct {
-	network     *taskNetworkDockerFixture
-	runnerID    string
-	runnerName  string
-	runnerIP    string
-	taskID      int64
-	runnerArgs  []string
-	extraMember bool
+	network                *taskNetworkDockerFixture
+	runnerID               string
+	runnerName             string
+	runnerIP               string
+	taskID                 int64
+	runnerArgs             []string
+	runnerPaused           bool
+	runnerStateUnavailable bool
+	extraMember            bool
 }
 
 func (f *taskRunnerDockerFixture) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -57,6 +59,12 @@ func (f *taskRunnerDockerFixture) Run(ctx context.Context, name string, args ...
 			}
 			return []byte(fmt.Sprintf("%s|worker-runner|artex-supervisor|%d", f.runnerID, f.taskID)), nil
 		}
+		if args[3] == `{{.State.Running}}|{{.State.Paused}}` {
+			if f.runnerStateUnavailable {
+				return nil, errors.New("Docker state unavailable")
+			}
+			return []byte(fmt.Sprintf("true|%t", f.runnerPaused)), nil
+		}
 		return []byte(f.runnerIP), nil
 	case "run":
 		if f.network.info == nil {
@@ -85,7 +93,11 @@ func (f *taskRunnerDockerFixture) Run(ctx context.Context, name string, args ...
 			return nil, nil
 		}
 		if strings.Contains(args[4], ".State") {
-			return []byte(fmt.Sprintf("%s|running|%d\n", f.runnerID, f.taskID)), nil
+			state := "running"
+			if f.runnerPaused {
+				state = "paused"
+			}
+			return []byte(fmt.Sprintf("%s|%s|%d\n", f.runnerID, state, f.taskID)), nil
 		}
 		return []byte(fmt.Sprintf("%s|%d\n", f.runnerID, f.taskID)), nil
 	case "rm":
@@ -197,6 +209,72 @@ func TestTaskNetworkSupervisorReconcilesAfterRestart(t *testing.T) {
 	}
 	if f.runnerID != "" || f.network.info != nil || egress.clearCount != 1 {
 		t.Fatal("restart reconciliation left resources or registrations")
+	}
+}
+
+func TestTaskNetworkSupervisorPreservesPausedRunnerAcrossRestart(t *testing.T) {
+	s, f, egress := newTaskRunnerFixture(t)
+	endpoint, err := s.Ensure(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runnerPaused = true
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.runnerID == "" || f.network.info == nil {
+		t.Fatal("Supervisor shutdown removed the frozen Runner or its task network")
+	}
+
+	delete(f.network.info.Containers, f.network.supervisor)
+	f.network.supervisor = strings.Repeat("e", 64)
+	restarted, err := newDockerSupervisorWithEgress(testConfig(), f, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.taskNetworks, err = newTaskNetworkManager(f, egress, testConfig().Instance, "10.128.0.0/16", f.network.supervisor, f.network.egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotEndpoint, found, err := restarted.Lookup(context.Background(), 42)
+	if err != nil || !found || gotEndpoint != endpoint {
+		t.Fatalf("recovered endpoint=%q found=%t err=%v", gotEndpoint, found, err)
+	}
+	state, err := restarted.TaskRunnerState(context.Background(), 42)
+	if err != nil || !state.Exists || !state.Running || !state.Paused {
+		t.Fatalf("recovered Runner state=%+v err=%v", state, err)
+	}
+	if len(f.network.info.Containers) != 3 {
+		t.Fatalf("recovered task network members = %d, want 3", len(f.network.info.Containers))
+	}
+	if _, ok := f.network.info.Containers[f.network.supervisor]; !ok {
+		t.Fatal("new Supervisor was not attached to the retained task network")
+	}
+	if len(egress.registered) != 2 || egress.registered[1].taskID != 42 || egress.registered[1].ip != f.runnerIP {
+		t.Fatalf("egress identity was not restored: %#v", egress.registered)
+	}
+}
+
+func TestTaskNetworkSupervisorRemovesUnverifiedPausedRunner(t *testing.T) {
+	s, f, egress := newTaskRunnerFixture(t)
+	if _, err := s.Ensure(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	f.runnerPaused = true
+	f.runnerStateUnavailable = true
+	restarted, err := newDockerSupervisorWithEgress(testConfig(), f, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.taskNetworks = s.taskNetworks
+	if err := restarted.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.runnerID != "" || f.network.info != nil || len(restarted.ownedNetworks) != 0 {
+		t.Fatal("unverified paused Runner or its task network remains after reconciliation")
 	}
 }
 
