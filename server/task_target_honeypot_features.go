@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v6"
-	targetHoneypotFeatureSchemaVersion    = 6
+	targetHoneypotFeatureVersion          = "v7"
+	targetHoneypotFeatureSchemaVersion    = 7
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -83,6 +83,7 @@ type targetHoneypotTCPFeatureSnapshot struct {
 	Available              bool   `json:"available"`
 	ProbeKind              string `json:"probe_kind,omitempty"`
 	ApplicationRequestSent *bool  `json:"application_request_sent,omitempty"`
+	ResponseTermination    string `json:"response_termination,omitempty"`
 	ResponseBytes          int    `json:"response_bytes"`
 	ResponseSHA256         string `json:"response_sha256,omitempty"`
 	ResponseShapeSHA256    string `json:"response_shape_sha256,omitempty"`
@@ -154,6 +155,14 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 	if evidence, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary); err == nil && available {
 		snapshot.HTTP = targetHoneypotHTTPFeatures(evidence)
 		snapshot.TCP = targetHoneypotTCPFeatures(evidence)
+	} else if err == nil && summary.TCPProbeAvailable && validTargetHoneypotTCPResponseTermination(summary.TCPResponseTermination) {
+		snapshot.TCP = &targetHoneypotTCPFeatureSnapshot{
+			Available: true, ProbeKind: targetHoneypotFeatureSafeToken(summary.TCPProbeKind, 64),
+			ApplicationRequestSent: summary.TCPApplicationRequestSent,
+			ResponseHashFull:       !summary.TCPResponseTruncated,
+			ResponseTermination:    summary.TCPResponseTermination,
+			Failed:                 summary.TCPProbeError != "",
+		}
 	}
 	if summary.AssetType != "" || summary.ServiceType != "" || summary.ServiceName != "" || summary.PageTitle != "" ||
 		summary.FaviconMMH3 != "" || len(summary.Technologies) > 0 {
@@ -208,6 +217,8 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 			left.ResponseContentClass != "" && left.ResponseContentClass == right.ResponseContentClass &&
 			targetHoneypotFeatureHashMatch(left.ResponseShapeSHA256, right.ResponseShapeSHA256),
 			"tcp.response_shape_match", 2)
+		add(shapeContextMatches && left.ResponseTermination != "" && left.ResponseTermination == right.ResponseTermination,
+			"tcp.response_termination_match", 1)
 		add(left.ProbeKind != "" && left.ProbeKind == right.ProbeKind, "tcp.probe_kind_match", 1)
 		add(left.TLSVersion != "" && left.TLSVersion == right.TLSVersion, "tls.version_match", 1)
 		add(left.TLSCipherSuite != "" && left.TLSCipherSuite == right.TLSCipherSuite, "tls.cipher_suite_match", 1)
@@ -486,7 +497,7 @@ func validTargetHoneypotFeatureMatchKind(value string) bool {
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
-		"tcp.response_shape_match", "tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
+		"tcp.response_shape_match", "tcp.response_termination_match", "tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
 		"asset.technology_overlap":
 		return true
 	default:
@@ -829,12 +840,14 @@ func targetHoneypotFeatureHTMLStructure(body []byte) (string, []string) {
 }
 
 func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotTCPFeatureSnapshot {
-	if !evidence.TCPProbeAvailable && evidence.TCPProbeKind == "" && len(evidence.TCPProbeResponse) == 0 && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil {
+	if !evidence.TCPProbeAvailable && evidence.TCPProbeKind == "" && len(evidence.TCPProbeResponse) == 0 &&
+		evidence.TCPResponseTermination == "" && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil {
 		return nil
 	}
 	features := &targetHoneypotTCPFeatureSnapshot{
 		Available: evidence.TCPProbeAvailable, ProbeKind: targetHoneypotFeatureSafeToken(evidence.TCPProbeKind, 64),
 		ApplicationRequestSent: evidence.TCPApplicationRequestSent,
+		ResponseTermination:    targetHoneypotTCPResponseTermination(evidence.TCPResponseTermination),
 		ResponseBytes:          len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
 		Failed: evidence.TCPProbeError != "",
 	}
@@ -852,6 +865,22 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 		features.TLSCertSHA256 = targetHoneypotFeatureFingerprint(tls.SHA256Fingerprint)
 	}
 	return features
+}
+
+func validTargetHoneypotTCPResponseTermination(value string) bool {
+	switch value {
+	case "frame_complete", "peer_closed", "timeout", "read_error", "size_limit":
+		return true
+	default:
+		return false
+	}
+}
+
+func targetHoneypotTCPResponseTermination(value string) string {
+	if validTargetHoneypotTCPResponseTermination(value) {
+		return value
+	}
+	return ""
 }
 
 func targetHoneypotTCPResponseShape(response []byte) (string, string, string) {

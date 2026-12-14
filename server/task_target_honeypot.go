@@ -106,6 +106,7 @@ type targetHoneypotAssessmentEvidence struct {
 	TCPApplicationRequestSent *bool
 	TCPProbeResponse          []byte
 	TCPProbeTruncated         bool
+	TCPResponseTermination    string
 	TCPProbeError             string
 	TCPProbeTLS               *targetHoneypotTLSObservation
 	Asset                     *targetHoneypotAssetContext
@@ -1312,7 +1313,8 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 			TCPProbeAvailable: detection.ProbeKind != "" || len(detection.Response) > 0 || detection.TLS != nil,
 			TCPProbeKind:      detection.ProbeKind, TCPApplicationRequestSent: detection.ApplicationRequestSent,
 			TCPProbeResponse:  append([]byte(nil), detection.Response...),
-			TCPProbeTruncated: detection.Truncated, TCPProbeError: detection.ProbeError,
+			TCPProbeTruncated: detection.Truncated, TCPResponseTermination: detection.ResponseTermination,
+			TCPProbeError:      detection.ProbeError,
 			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
 			HTTPAllowInvalidTLSCert: detection.HTTPAllowInvalidTLSCert,
 		}

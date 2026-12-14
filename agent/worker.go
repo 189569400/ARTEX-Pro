@@ -917,7 +917,8 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 		ApplicationProtocol: target.ApplicationProtocol,
 		ProbeKind:           response.Kind, ApplicationRequestSent: response.ApplicationRequestSent,
 		Response: response.Data, Truncated: response.Truncated,
-		ProbeError: response.Error, TLS: response.TLS,
+		ResponseTermination: response.ResponseTermination,
+		ProbeError:          response.Error, TLS: response.TLS,
 	}
 	probeFailed := response.IsError || response.Error != "" || response.IntegrityEvent != nil
 	connectedWithoutTLSResponse := response.Kind == "tls" && response.IsError &&
@@ -931,7 +932,8 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 		"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
 		"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
 		"probe_kind": response.Kind, "response": response.Data, "truncated": response.Truncated,
-		"tls": response.TLS, "error": response.Error,
+		"response_termination": response.ResponseTermination,
+		"tls":                  response.TLS, "error": response.Error,
 	}
 	if target.ApplicationProtocol == "" && canProbeHTTP {
 		if scheme, shouldProbe := targetHoneypotHTTPFallbackScheme(response); shouldProbe {

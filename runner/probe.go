@@ -48,6 +48,7 @@ type ProbeResponse struct {
 	Kind                   string          `json:"kind"`
 	Data                   []byte          `json:"data,omitempty"`
 	Truncated              bool            `json:"truncated,omitempty"`
+	ResponseTermination    string          `json:"response_termination,omitempty"`
 	TLS                    *ProbeTLSInfo   `json:"tls,omitempty"`
 	ApplicationRequestSent *bool           `json:"application_request_sent,omitempty"`
 	IsError                bool            `json:"is_error"`
@@ -176,16 +177,17 @@ func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequ
 	_ = conn.SetReadDeadline(time.Now().Add(window))
 	data, readErr := io.ReadAll(io.LimitReader(conn, maxTCPProbeResponseBytes+1))
 	if len(data) > maxTCPProbeResponseBytes {
-		return ProbeResponse{Kind: "banner", Data: data[:maxTCPProbeResponseBytes], Truncated: true, ApplicationRequestSent: boolPointer(false)}
+		return ProbeResponse{Kind: "banner", Data: data[:maxTCPProbeResponseBytes], Truncated: true, ResponseTermination: "size_limit", ApplicationRequestSent: boolPointer(false)}
 	}
 	if len(data) > 0 {
-		return ProbeResponse{Kind: "banner", Data: data, ApplicationRequestSent: boolPointer(false)}
+		return ProbeResponse{Kind: "banner", Data: data, ResponseTermination: probeReadTermination(readErr), ApplicationRequestSent: boolPointer(false)}
 	}
+	readTermination := probeReadTermination(readErr)
 	if request.Kind == "banner" {
 		if readErr != nil && !isNetworkTimeout(readErr) && !errors.Is(readErr, io.EOF) {
-			return ProbeResponse{Kind: "banner", ApplicationRequestSent: boolPointer(false), IsError: true, Error: "服务响应读取失败"}
+			return ProbeResponse{Kind: "banner", ResponseTermination: readTermination, ApplicationRequestSent: boolPointer(false), IsError: true, Error: "服务响应读取失败"}
 		}
-		return ProbeResponse{Kind: "banner", ApplicationRequestSent: boolPointer(false)}
+		return ProbeResponse{Kind: "banner", ResponseTermination: readTermination, ApplicationRequestSent: boolPointer(false)}
 	}
 	applicationRequestSent := boolPointer(false)
 	if request.ApplicationProtocol != "" {
@@ -194,13 +196,28 @@ func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequ
 		if len(response.Data) > 0 || response.TLS != nil || response.IsError {
 			return response
 		}
+		if response.ResponseTermination != "" {
+			readTermination = response.ResponseTermination
+		}
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return ProbeResponse{Kind: "tls", ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "TLS 探测连接不可用"}
+		return ProbeResponse{Kind: "tls", ResponseTermination: readTermination, ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "TLS 探测连接不可用"}
 	}
 	response := probeTLS(ctx, conn, request.Host)
 	response.ApplicationRequestSent = applicationRequestSent
+	response.ResponseTermination = readTermination
 	return response
+}
+
+func probeReadTermination(err error) string {
+	switch {
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "peer_closed"
+	case isNetworkTimeout(err):
+		return "timeout"
+	default:
+		return "read_error"
+	}
 }
 
 func probeApplicationProtocol(ctx context.Context, conn net.Conn, host, protocol string, timeout time.Duration) ProbeResponse {
@@ -222,35 +239,39 @@ func probeApplicationProtocol(ctx context.Context, conn net.Conn, host, protocol
 	applicationRequestSent := boolPointer(written > 0)
 	if protocol == "postgresql" {
 		var response [1]byte
-		if _, err := io.ReadFull(conn, response[:]); err != nil {
-			return ProbeResponse{ApplicationRequestSent: applicationRequestSent}
+		n, err := io.ReadFull(conn, response[:])
+		if err != nil {
+			return ProbeResponse{Kind: "banner", Data: response[:n], ResponseTermination: probeReadTermination(err), ApplicationRequestSent: applicationRequestSent}
 		}
 		if response[0] != 'S' {
-			return ProbeResponse{Kind: "banner", Data: response[:], ApplicationRequestSent: applicationRequestSent}
+			return ProbeResponse{Kind: "banner", Data: response[:], ResponseTermination: "frame_complete", ApplicationRequestSent: applicationRequestSent}
 		}
 		tlsResponse := probeTLS(ctx, conn, host)
 		tlsResponse.Data = response[:]
+		tlsResponse.ResponseTermination = "frame_complete"
 		tlsResponse.ApplicationRequestSent = applicationRequestSent
 		return tlsResponse
 	}
 	if protocol == "mqtt" {
 		var response [4]byte
-		if _, err := io.ReadFull(conn, response[:]); err != nil {
-			return ProbeResponse{ApplicationRequestSent: applicationRequestSent}
+		n, err := io.ReadFull(conn, response[:])
+		if err != nil {
+			return ProbeResponse{Kind: "banner", Data: response[:n], ResponseTermination: probeReadTermination(err), ApplicationRequestSent: applicationRequestSent}
 		}
 		if _, err := conn.Write([]byte{0xe0, 0x00}); err != nil {
-			return ProbeResponse{Kind: "banner", Data: response[:], ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "MQTT 探测连接断开失败"}
+			return ProbeResponse{Kind: "banner", Data: response[:], ResponseTermination: "frame_complete", ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "MQTT 探测连接断开失败"}
 		}
-		return ProbeResponse{Kind: "banner", Data: response[:], ApplicationRequestSent: applicationRequestSent}
+		return ProbeResponse{Kind: "banner", Data: response[:], ResponseTermination: "frame_complete", ApplicationRequestSent: applicationRequestSent}
 	}
 	data, err := io.ReadAll(io.LimitReader(conn, maxTCPProbeResponseBytes+1))
 	if len(data) > maxTCPProbeResponseBytes {
-		return ProbeResponse{Kind: "banner", Data: data[:maxTCPProbeResponseBytes], Truncated: true, ApplicationRequestSent: applicationRequestSent}
+		return ProbeResponse{Kind: "banner", Data: data[:maxTCPProbeResponseBytes], Truncated: true, ResponseTermination: "size_limit", ApplicationRequestSent: applicationRequestSent}
 	}
+	readTermination := probeReadTermination(err)
 	if len(data) == 0 && err != nil && !isNetworkTimeout(err) && !errors.Is(err, io.EOF) {
-		return ProbeResponse{Kind: "banner", ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "服务协议探测未完成"}
+		return ProbeResponse{Kind: "banner", ResponseTermination: readTermination, ApplicationRequestSent: applicationRequestSent, IsError: true, Error: "服务协议探测未完成"}
 	}
-	return ProbeResponse{Kind: "banner", Data: data, ApplicationRequestSent: applicationRequestSent}
+	return ProbeResponse{Kind: "banner", Data: data, ResponseTermination: readTermination, ApplicationRequestSent: applicationRequestSent}
 }
 
 func applicationProbeRequest(protocol string) ([]byte, bool) {

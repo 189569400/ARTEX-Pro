@@ -59,6 +59,11 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 			probe:       runnerpkg.ProbeResponse{Kind: "tls", IsError: true, Error: "TLS 握手未完成"},
 		},
 		{
+			name:        "known application protocol read timeout",
+			application: "redis",
+			probe:       runnerpkg.ProbeResponse{Kind: "banner", ResponseTermination: "timeout"},
+		},
+		{
 			name:  "non HTTP ALPN",
 			probe: runnerpkg.ProbeResponse{Kind: "tls", TLS: &runnerpkg.ProbeTLSInfo{Version: "TLS 1.3", ALPN: "custom/1"}},
 		},
@@ -96,6 +101,9 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 			}
 			if reports != 1 {
 				t.Fatalf("TCP evidence reports=%d, want 1", reports)
+			}
+			if reported.ResponseTermination != test.probe.ResponseTermination || result["response_termination"] != test.probe.ResponseTermination {
+				t.Fatalf("TCP response termination was not propagated: detection=%q result=%v", reported.ResponseTermination, result["response_termination"])
 			}
 			if len(httpProbe.requests) != 1 && test.wantHTTPCall || len(httpProbe.requests) != 0 && !test.wantHTTPCall {
 				t.Fatalf("HTTP calls=%d, wantHTTPCall=%v", len(httpProbe.requests), test.wantHTTPCall)

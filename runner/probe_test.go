@@ -113,6 +113,40 @@ func TestRunTCPProbeMarksUnsolicitedBannerAsBeforeApplicationRequest(t *testing.
 	}
 }
 
+func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
+	t.Run("peer closed after response", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		serverDone := make(chan error, 1)
+		go func() {
+			_, err := server.Write([]byte("banner"))
+			closeErr := server.Close()
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			serverDone <- closeErr
+		}()
+		response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "banner", TimeoutMS: 1000})
+		if response.ResponseTermination != "peer_closed" || string(response.Data) != "banner" {
+			t.Fatalf("probe response=%+v", response)
+		}
+		if err := <-serverDone; err != nil {
+			t.Fatalf("server write failed: %v", err)
+		}
+	})
+
+	t.Run("read timed out with no bytes", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "banner", TimeoutMS: 1000})
+		if response.ResponseTermination != "timeout" || len(response.Data) != 0 {
+			t.Fatalf("probe response=%+v", response)
+		}
+	})
+}
+
 func TestProbeApplicationProtocolDisconnectsMQTTCleanSession(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
@@ -151,5 +185,33 @@ func TestProbeApplicationProtocolDisconnectsMQTTCleanSession(t *testing.T) {
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatalf("MQTT fixture failed: %v", err)
+	}
+}
+
+func TestProbeApplicationProtocolRetainsPartialMQTTFrame(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		request := make([]byte, 25)
+		if _, err := io.ReadFull(server, request); err != nil {
+			serverDone <- err
+			return
+		}
+		_, err := server.Write([]byte{0x20, 0x02})
+		serverDone <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	response := probeApplicationProtocol(ctx, client, "fixture.invalid", "mqtt", time.Second)
+	if response.IsError || response.ResponseTermination != "peer_closed" || !bytes.Equal(response.Data, []byte{0x20, 0x02}) {
+		t.Fatalf("partial MQTT response=%+v", response)
+	}
+	if response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent {
+		t.Fatalf("application request status=%v", response.ApplicationRequestSent)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server fixture failed: %v", err)
 	}
 }
