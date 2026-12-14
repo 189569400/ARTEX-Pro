@@ -1961,8 +1961,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
-	if req.TokenLimit < 0 {
-		writeErr(w, http.StatusBadRequest, "Token 上限不能为负数")
+	if !validTaskTokenLimit(req.TokenLimit) {
+		writeErr(w, http.StatusBadRequest, "Token 上限须为 0 到 9007199254740991 之间的整数")
 		return
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {

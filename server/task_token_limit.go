@@ -15,7 +15,10 @@ import (
 	"github.com/wpsec/ARTEX-local/sidequestion"
 )
 
-const minTaskTokenReserve = 256
+const (
+	minTaskTokenReserve = 256
+	maxExactTaskTokens  = 1<<53 - 1
+)
 
 var (
 	errTaskTokenLimitReached       = errors.New("任务 Token 上限已达到，任务已自动暂停")
@@ -27,6 +30,10 @@ func (t *Task) currentTokenLimit() int64 {
 	t.lifecycleMu.RLock()
 	defer t.lifecycleMu.RUnlock()
 	return t.TokenLimit
+}
+
+func validTaskTokenLimit(limit int64) bool {
+	return limit >= 0 && limit <= maxExactTaskTokens
 }
 
 func isTaskTokenBudgetError(err error) bool {
@@ -344,8 +351,7 @@ func (s *Server) raiseTaskTokenLimit(w http.ResponseWriter, r *http.Request) {
 		Expected int64 `json:"expected_token_limit"`
 		Limit    int64 `json:"token_limit"`
 	}
-	const maxExactTokens = 1<<53 - 1
-	if err := decode(r, &req); err != nil || req.Expected <= 0 || req.Limit <= req.Expected || req.Limit > maxExactTokens {
+	if err := decode(r, &req); err != nil || req.Expected <= 0 || req.Limit <= req.Expected || req.Limit > maxExactTaskTokens {
 		writeErr(w, http.StatusBadRequest, "请填写高于当前上限的有效 Token 总额度")
 		return
 	}

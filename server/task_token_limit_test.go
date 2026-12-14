@@ -29,6 +29,27 @@ func TestTaskTokenUsageUnavailablePausesInMemory(t *testing.T) {
 	}
 }
 
+func TestValidTaskTokenLimitMatchesJavaScriptIntegerRange(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int64
+		want  bool
+	}{
+		{name: "unlimited", limit: 0, want: true},
+		{name: "positive", limit: 1, want: true},
+		{name: "maximum exact integer", limit: maxExactTaskTokens, want: true},
+		{name: "negative", limit: -1, want: false},
+		{name: "above maximum exact integer", limit: maxExactTaskTokens + 1, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := validTaskTokenLimit(tt.limit); got != tt.want {
+				t.Fatalf("validTaskTokenLimit(%d)=%t want %t", tt.limit, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFitTaskLLMRequestToTokenBudget(t *testing.T) {
 	t.Parallel()
 	baseRequest := llm.CompletionRequest{
