@@ -20,6 +20,7 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 	EvidenceQuotes        []FindingEvidenceQuote
+	HoneypotSuspected     bool
 
 	ID                  int64
 	TaskID              *int64

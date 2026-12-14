@@ -2793,6 +2793,15 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		if finding == nil {
 			continue
 		}
+		if finding.TaskID != nil && finding.NodeID != nil {
+			suspected, err := s.m.pg.FindingTargetHoneypotSuspected(finding.ID)
+			if err != nil {
+				log.Printf("[findings-export] finding=%d 蜜罐疑似状态查询失败，已停止导出: %v", finding.ID, err)
+				writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在蜜罐疑似状态")
+				return
+			}
+			finding.HoneypotSuspected = suspected
+		}
 		suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(finding.ID)
 		if err != nil {
 			log.Printf("[findings-export] finding=%d 蜜罐报告状态查询失败，已停止导出: %v", finding.ID, err)
@@ -2851,7 +2860,9 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 				f.TrafficBindings[i].Snapshot.ReqHead = ""
 				f.TrafficBindings[i].Snapshot.RespHead = ""
 			}
-			out = append(out, findingFromDB(f, assets))
+			dto := findingFromDB(f, assets)
+			dto.HoneypotSuspected = f.HoneypotSuspected
+			out = append(out, dto)
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)

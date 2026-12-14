@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -282,5 +283,12 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	}
 	if !strings.Contains(response.Body.String(), "【疑似蜜罐】"+reportableSummary) {
 		t.Fatalf("report omits suspected target warning: %s", response.Body.String())
+	}
+	exportReq := httptest.NewRequest(http.MethodGet,
+		"/api/exploration/findings/export?scope=selected&ids="+strconv.FormatInt(reportable.FindingID, 10)+"&format=md-single", nil)
+	exportResponse := httptest.NewRecorder()
+	s.findingsExport(exportResponse, exportReq)
+	if exportResponse.Code != http.StatusOK || !strings.Contains(exportResponse.Body.String(), "【疑似蜜罐】"+reportableSummary) {
+		t.Fatalf("findings export omits suspected honeypot title: status=%d body=%s", exportResponse.Code, exportResponse.Body.String())
 	}
 }

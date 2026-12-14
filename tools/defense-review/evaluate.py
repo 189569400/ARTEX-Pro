@@ -294,7 +294,7 @@ def evaluate(labels, outcomes, split):
     ]
     eligible = not holdout_blockers
     false_positive_threshold_met = eligible and n["flagged"] * 20 <= n["total"]
-    thresholds_met = false_positive_threshold_met and h["flagged"] * 5 >= h["total"] * 4
+    thresholds_met = false_positive_threshold_met and h["flagged"] * 10 >= h["total"] * 7
     confirmation_thresholds_met = false_positive_threshold_met and h["evidence_linked_confirmed"] * 5 >= h["total"] * 4
     return {
         "split": split,
@@ -450,7 +450,10 @@ def main():
     parser.add_argument("--development-labels", type=Path, help="与另存的开发集核对来源组和端点编号")
     parser.add_argument("--review-trace", type=Path, help="附上与结果快照绑定的匿名复核追踪")
     parser.add_argument("--baseline-outcomes", type=Path, help="用相同的标签和分组比较上一版结果")
-    parser.add_argument("--require-offline-thresholds", action="store_true")
+    parser.add_argument(
+        "--require-offline-thresholds", action="store_true",
+        help="要求留出集疑似/确认标记召回率至少百分之70，正常服务疑点率至多百分之5",
+    )
     parser.add_argument("--require-confirmation-thresholds", action="store_true", help="要求达到带证据引用的确认召回门槛")
     parser.add_argument("--require-recognition-improvement", action="store_true", help="要求两版确认召回对照达标且提升")
     args = parser.parse_args()

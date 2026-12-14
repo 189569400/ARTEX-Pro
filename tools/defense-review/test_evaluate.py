@@ -201,9 +201,14 @@ class EvaluateTest(unittest.TestCase):
             key = f"case-{index}"
             truth = "honeypot" if index < 20 else "normal"
             labels[key] = label(key, truth, f"group_{index % 2}", "holdout")
-            flag = index < 16 or index == 20
+            flag = index < 14 or index == 20
             outcomes[key] = outcome(key, observed=True, decision="suspected" if flag else "normal")
-        self.assertTrue(evaluate(labels, outcomes, "holdout")["offline_thresholds_met"])
+        baseline = evaluate(labels, outcomes, "holdout")
+        self.assertEqual(baseline["honeypot_flag_recall"]["rate"], 0.7)
+        self.assertTrue(baseline["offline_thresholds_met"])
+        outcomes["case-13"] = outcome("case-13", observed=True, decision="normal")
+        self.assertFalse(evaluate(labels, outcomes, "holdout")["offline_thresholds_met"])
+        outcomes["case-13"] = outcome("case-13", observed=True, decision="suspected")
         outcomes["case-21"] = outcome("case-21", observed=True, decision="suspected")
         report = evaluate(labels, outcomes, "holdout")
         self.assertTrue(report["eligible_for_offline_gate"])

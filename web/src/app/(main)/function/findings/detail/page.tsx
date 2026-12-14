@@ -415,6 +415,7 @@ function FindingDetailInner() {
             currentEvidenceVersion={finding.delivery_report_current_evidence_version}
             stale={finding.delivery_report_stale}
             hasDetailedReport={Boolean(finding.report)}
+            honeypotSuspected={Boolean(finding.honeypot_suspected)}
           />
         </TabsContent>
       </div>

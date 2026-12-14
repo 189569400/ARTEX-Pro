@@ -15,6 +15,7 @@ export function DeliveryReportSection({
   currentEvidenceVersion,
   stale,
   hasDetailedReport,
+  honeypotSuspected,
 }: {
   content?: string;
   name?: string;
@@ -26,6 +27,7 @@ export function DeliveryReportSection({
   currentEvidenceVersion?: number;
   stale?: boolean;
   hasDetailedReport: boolean;
+  honeypotSuspected: boolean;
 }) {
   const { markdown: report, issues } = prepareDeveloperDeliveryReport(content ?? "", {
     name,
@@ -36,6 +38,7 @@ export function DeliveryReportSection({
     reportEvidenceVersion,
     currentEvidenceVersion,
     hasDetailedReport,
+    honeypotSuspected,
     stale,
   });
   const checkNotice = issues.length ? `交付检查提示：${issues.join("、")}。` : "";
@@ -45,11 +48,7 @@ export function DeliveryReportSection({
     <Card>
       {report ? (
         <CardHeader className="flex-row flex-wrap items-center justify-start gap-2">
-          <CopyButton
-            text={copyText}
-            label="复制交付报告"
-            successMessage="已复制交付报告"
-          />
+          <CopyButton text={copyText} label="复制交付报告" successMessage="已复制交付报告" />
         </CardHeader>
       ) : null}
       <CardContent className="space-y-3">

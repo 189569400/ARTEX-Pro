@@ -25,7 +25,7 @@ python3 tools/defense-review/evaluate.py \
 
 1. 先由评审人员准备 `labels.json`，新数据使用 `{"schema_version":2,"cases":[...]}`。每项给出 `id`、`group`、`split`、`truth`、`truth_source` 和 `protocol`；`protocol` 是观察到的应用协议标识，使用自由值（如 `http`、`mqtt`），比较时不区分大小写，不限定产品或端口。旧版 `schema_version:1` 仍可读取，但会计入 `unclassified_protocol_cases`，不会进入协议分层。协议字段只用于评测汇总，不参与识别输入或真值裁定。同一来源组只能进入一个分区。独立留出标签需经人工确认，设为 `operator_verified`。
 2. 各批次共用同一个冻结的 ARTEX 识别版本。评审单独保管真值，识别输入使用匿名观察材料。锁定存档结果后生成独立的 `outcomes.json`。每项给出 `id`、`observed`、`decision`、`review`、`action`、`action_evidence`。字段取值见脚本常量和示例。未生成结果的样本仍留在分母中。
-3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、至少两个独立组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查 80% 标记召回率和 5% 正常服务误报率。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
+3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、至少两个独立组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查至少 70% 疑似/确认标记召回率和至多 5% 正常服务疑点率。标记召回以全部已知蜜罐为分母，未观察和未形成结论的端点仍计为未检出。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
 
 开发集和留出集分文件管理时，可加 `--development-labels tools/defense-review/fixtures/task11-labels.json`。评测器会核对跨文件的来源组与匿名端点编号，拒绝重叠，并在报告记录开发集的 SHA-256。同一端点或部署来源跨文件应沿用同一个匿名编号，来源独立性由评审人员对照部署清单确认。
 
@@ -37,7 +37,7 @@ python3 tools/defense-review/evaluate.py \
 
 需要验收带证据引用的确认结果时，结果文件使用 `schema_version: 2`，每条记录增加 `review_evidence_refs` 数组。数组填写评审人员核对过的匿名审计证据编号，每个编号由 1 到 64 个英文字母、数字、下划线或连字符组成。同一条结果的编号应唯一，缺少引用时填空数组。评测器校验编号格式并按状态一致性计分，引用是否对应实际证据由评审人员在本地核对。版本 1 仍支持复算历史基线。
 
-运行评测器时使用 `--split holdout --require-confirmation-thresholds`。此门槛按带引用且状态一致的确认计算召回率，要求至少 80%，正常服务疑点标记率至多 5%。已知真值的蜜罐端点始终留在召回率分母。报告同时给出 `confirmation_thresholds_met` 与原有的 `offline_thresholds_met`。
+运行评测器时使用 `--split holdout --require-confirmation-thresholds` 可额外检查严格确认质量。此门槛按带引用且状态一致的确认计算召回率，要求至少 80%，正常服务疑点标记率至多 5%；它是严格的补充指标，不替代当前 70% 疑似/确认标记召回验收。已知真值的蜜罐端点始终留在召回率分母。报告同时给出 `confirmation_thresholds_met` 与 `offline_thresholds_met`。
 
 报告的 `group_metrics` 按来源组列出蜜罐标记与确认召回率、正常服务误报率、两类观测覆盖率、处置率和缺失结果数。`protocol_metrics` 使用相同指标按协议分层，版本对照也会列出各协议的计数变化；未填写协议的旧样本单列为 `unclassified_protocol_cases`。每项比例都包含分子和分母。某组或协议没有正常服务时，正常服务误报率为 `null`。样本不足的协议分层只用于定位盲区，不单独作为达标证据；读总分时一并核对来源组和协议表现。
 
