@@ -286,6 +286,58 @@ func TestRunnerClientUsesSignedCapabilities(t *testing.T) {
 	}
 }
 
+func TestCommandOutputBufferRetainsOnlyBoundedPrefix(t *testing.T) {
+	exact := make([]byte, maxCommandOutput)
+	var exactOutput commandOutputBuffer
+	if written, err := exactOutput.Write(exact); err != nil || written != len(exact) {
+		t.Fatalf("exact-limit write returned n=%d err=%v", written, err)
+	}
+	if got, truncated := exactOutput.snapshot(); len(got) != maxCommandOutput || truncated {
+		t.Fatalf("exact-limit snapshot length=%d truncated=%t, want %d bytes without truncation", len(got), truncated, maxCommandOutput)
+	}
+
+	var output commandOutputBuffer
+	payload := bytes.Repeat([]byte("x"), maxCommandOutput*4)
+	written, err := output.Write(payload)
+	if err != nil || written != len(payload) {
+		t.Fatalf("write returned n=%d err=%v, want n=%d and no error", written, err, len(payload))
+	}
+	got, truncated := output.snapshot()
+	if len(got) != maxCommandOutput || got != string(payload[:maxCommandOutput]) || !truncated {
+		t.Fatalf("snapshot length=%d truncated=%t, want bounded prefix of %d bytes", len(got), truncated, maxCommandOutput)
+	}
+}
+
+func TestRunnerCommandMarksLargeOutputTruncated(t *testing.T) {
+	base := t.TempDir()
+	signer, err := LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewServer(ServerConfig{
+		PublicKeyPath: base + "/public/runner.pub", Workspace: base + "/workspace", RequireNonRoot: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := CommandRequest{Command: "printf '%60000s' ''", TimeoutMS: 5000}
+	capability, err := signer.IssueCommand(12, 34, request, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := verifyCapability(handler.publicKey, capability, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := handler.runCommand(context.Background(), claim, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Output) != maxCommandOutput || !result.Truncated {
+		t.Fatalf("large command output length=%d truncated=%t, want %d bytes and truncated", len(result.Output), result.Truncated, maxCommandOutput)
+	}
+}
+
 func TestRunnerClientTCPProbeUsesSignedTaskEgressAndCapturesBanner(t *testing.T) {
 	base := t.TempDir()
 	signer, err := LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")

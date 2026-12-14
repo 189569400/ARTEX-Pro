@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -46,14 +45,44 @@ type CommandRequest struct {
 	TimeoutMS  int    `json:"timeout_ms"`
 }
 
-// CommandResponse is deliberately compact: complete raw output belongs in the
-// isolated scratch space, not in a control-plane audit or request log.
+// CommandResponse keeps a bounded output prefix; scratch files need a separate
+// transfer path to become persistent task artifacts.
 type CommandResponse struct {
 	Output         string          `json:"output"`
 	ExitCode       int             `json:"exit_code"`
 	TimedOut       bool            `json:"timed_out"`
 	Truncated      bool            `json:"truncated"`
 	IntegrityEvent *IntegrityEvent `json:"integrity_event,omitempty"`
+}
+
+type commandOutputBuffer struct {
+	mu        sync.Mutex
+	data      [maxCommandOutput]byte
+	size      int
+	truncated bool
+}
+
+func (b *commandOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	remaining := len(b.data) - b.size
+	if remaining > 0 {
+		written := copy(b.data[b.size:], p)
+		b.size += written
+		if written < len(p) {
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *commandOutputBuffer) snapshot() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.data[:b.size]), b.truncated
 }
 
 // IntegrityEvent is a short, fixed classification of a Runner self-integrity
@@ -506,7 +535,7 @@ func (s *Server) runCommand(ctx context.Context, claim Capability, request Comma
 		cmd.Env = append(cmd.Env, "ARTEX_TCP_PROXY_CONFIG="+proxyPath)
 	}
 	prepareCommandGroup(cmd)
-	var output bytes.Buffer
+	var output commandOutputBuffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
 		return CommandResponse{}, err
@@ -520,7 +549,8 @@ func (s *Server) runCommand(ctx context.Context, claim Capability, request Comma
 	wait := make(chan error, 1)
 	go func() { wait <- cmd.Wait() }()
 	finish := func(err error, detected *IntegrityEvent) (CommandResponse, error) {
-		response := commandResponse(output.String())
+		text, truncated := output.snapshot()
+		response := CommandResponse{Output: text, Truncated: truncated}
 		if detected != nil {
 			response.IntegrityEvent = detected
 			return response, nil
@@ -625,11 +655,4 @@ func runnerEnv(workDir, tempDir, proxyAddr, proxyCA, skillsDir, socksProxyAddr s
 		)
 	}
 	return env
-}
-
-func commandResponse(output string) CommandResponse {
-	if len(output) <= maxCommandOutput {
-		return CommandResponse{Output: output}
-	}
-	return CommandResponse{Output: output[:maxCommandOutput], Truncated: true}
 }
