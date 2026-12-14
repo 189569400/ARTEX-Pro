@@ -23,8 +23,8 @@ import (
 const (
 	// ProtocolVersion prevents control-plane and Runner binaries with incompatible
 	// capability claims from being paired during a rolling deployment.
-	ProtocolVersion = 5
-	commandAudience = "artex-worker-command/v5"
+	ProtocolVersion = 6
+	commandAudience = "artex-worker-command/v6"
 )
 
 const (
@@ -55,15 +55,49 @@ const EgressCapabilityHeader = "X-Artex-Egress-Capability"
 // only a public-key-verifiable claim; issuing it requires the private key that
 // remains in the control plane data directory.
 type Capability struct {
-	Version     int    `json:"v"`
-	Audience    string `json:"aud"`
-	ID          string `json:"jti"`
-	TaskID      int64  `json:"task_id"`
-	IntentID    int64  `json:"intent_id"`
-	Operation   string `json:"op"`
-	RequestHash string `json:"req_hash,omitempty"`
-	IssuedAt    int64  `json:"iat"`
-	ExpiresAt   int64  `json:"exp"`
+	Version     int             `json:"v"`
+	Audience    string          `json:"aud"`
+	ID          string          `json:"jti"`
+	TaskID      int64           `json:"task_id"`
+	IntentID    int64           `json:"intent_id"`
+	Operation   string          `json:"op"`
+	RequestHash string          `json:"req_hash,omitempty"`
+	Sandbox     *SandboxProfile `json:"sandbox,omitempty"`
+	IssuedAt    int64           `json:"iat"`
+	ExpiresAt   int64           `json:"exp"`
+}
+
+// SandboxProfile carries operator-approved limits in the signed capability so
+// the Docker-owning Supervisor can enforce them without control-plane access.
+type SandboxProfile struct {
+	CPUCores         int `json:"cpu_cores"`
+	MemoryGiB        int `json:"memory_gib"`
+	PIDs             int `json:"pids"`
+	ArtifactTotalGiB int `json:"artifact_total_gib"`
+	ArtifactMaxFiles int `json:"artifact_max_files"`
+}
+
+func DefaultSandboxProfile() SandboxProfile {
+	return SandboxProfile{CPUCores: 1, MemoryGiB: 1, PIDs: 256, ArtifactTotalGiB: 2, ArtifactMaxFiles: 256}
+}
+
+func (p SandboxProfile) Validate() error {
+	if p.CPUCores < 1 || p.CPUCores > 8 {
+		return fmt.Errorf("CPU 核数须在 1 到 8 之间")
+	}
+	if p.MemoryGiB < 1 || p.MemoryGiB > 16 {
+		return fmt.Errorf("内存须在 1 到 16 GiB 之间")
+	}
+	if p.PIDs < 128 || p.PIDs > 4096 {
+		return fmt.Errorf("最大进程/线程数须在 128 到 4096 之间")
+	}
+	if p.ArtifactTotalGiB < 1 || p.ArtifactTotalGiB > 16 {
+		return fmt.Errorf("单任务产物总量须在 1 到 16 GiB 之间")
+	}
+	if p.ArtifactMaxFiles < 1 || p.ArtifactMaxFiles > 4096 {
+		return fmt.Errorf("单任务产物文件数须在 1 到 4096 之间")
+	}
+	return nil
 }
 
 // EgressRequest is the connection identity bound to a capability used at the
@@ -75,7 +109,10 @@ type EgressRequest struct {
 }
 
 // Signer issues command capabilities for a configured remote Runner.
-type Signer struct{ private ed25519.PrivateKey }
+type Signer struct {
+	private ed25519.PrivateKey
+	sandbox *SandboxProfile
+}
 
 // Verifier is the public-key-only half of the capability protocol. A Sandbox
 // Supervisor uses it to route an already-signed request to the correct task
@@ -299,6 +336,13 @@ func (s *Signer) issue(claim Capability, lifetime time.Duration) (string, error)
 	if s == nil || len(s.private) != ed25519.PrivateKeySize {
 		return "", fmt.Errorf("runner signer is unavailable")
 	}
+	if s.sandbox != nil {
+		if err := s.sandbox.Validate(); err != nil {
+			return "", err
+		}
+		profile := *s.sandbox
+		claim.Sandbox = &profile
+	}
 	if lifetime <= 0 || lifetime > 11*time.Minute {
 		lifetime = 11 * time.Minute
 	}
@@ -352,6 +396,11 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 	if claim.Version != ProtocolVersion || claim.Audience != commandAudience || claim.ID == "" || claim.TaskID <= 0 ||
 		claim.IssuedAt <= 0 || claim.ExpiresAt <= now.UnixNano() {
 		return Capability{}, fmt.Errorf("runner capability is invalid or expired")
+	}
+	if claim.Sandbox != nil {
+		if err := claim.Sandbox.Validate(); err != nil {
+			return Capability{}, fmt.Errorf("runner sandbox profile is invalid: %w", err)
+		}
 	}
 	switch claim.Operation {
 	case operationCommand, operationFile, operationArtifact, operationHTTP, operationProbe:

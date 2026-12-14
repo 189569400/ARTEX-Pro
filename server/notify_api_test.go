@@ -932,6 +932,55 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSandboxProfileSettingsValidatePersistAndReturn(t *testing.T) {
+	f := newNotifyFixture(t)
+	body, err := json.Marshal(map[string]any{
+		"sandbox_profile": map[string]int{
+			"cpu_cores": 2, "memory_gib": 4, "pids": 512,
+			"artifact_total_gib": 3, "artifact_max_files": 128,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.request("PUT", "/api/settings", string(body)); r.Code != http.StatusOK {
+		t.Fatalf("保存沙箱配置失败 %d: %s", r.Code, r.Body)
+	}
+	t.Cleanup(func() {
+		if _, err := f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingSandboxProfile); err != nil {
+			t.Errorf("清理沙箱配置失败: %v", err)
+		}
+	})
+	response := f.request("GET", "/api/settings", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("读取沙箱配置失败 %d: %s", response.Code, response.Body)
+	}
+	var settings struct {
+		SandboxProfile struct {
+			CPUCores         int `json:"cpu_cores"`
+			MemoryGiB        int `json:"memory_gib"`
+			PIDs             int `json:"pids"`
+			ArtifactTotalGiB int `json:"artifact_total_gib"`
+			ArtifactMaxFiles int `json:"artifact_max_files"`
+		} `json:"sandbox_profile"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &settings); err != nil {
+		t.Fatal(err)
+	}
+	profile := settings.SandboxProfile
+	if profile.CPUCores != 2 || profile.MemoryGiB != 4 || profile.PIDs != 512 || profile.ArtifactTotalGiB != 3 || profile.ArtifactMaxFiles != 128 {
+		t.Fatalf("returned sandbox profile=%+v", profile)
+	}
+	for _, invalid := range []string{
+		`{"sandbox_profile":{"cpu_cores":0,"memory_gib":1,"pids":256,"artifact_total_gib":2,"artifact_max_files":256}}`,
+		`{"sandbox_profile":{"cpu_cores":1,"memory_gib":1,"pids":64,"artifact_total_gib":2,"artifact_max_files":256}}`,
+	} {
+		if r := f.request("PUT", "/api/settings", invalid); r.Code != http.StatusBadRequest {
+			t.Errorf("非法沙箱配置应返回 400，得到 %d: %s", r.Code, r.Body)
+		}
+	}
+}
+
 // TestNotifyDeepLinkUsesPublicBaseURL 覆盖回链拼接：配了 public_base_url 时
 // 单条 Markdown 消息应包含指向漏洞详情页的链接。
 func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {

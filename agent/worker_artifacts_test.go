@@ -81,3 +81,41 @@ func TestTaskArtifactsDirRequiresTaskWorkspace(t *testing.T) {
 		t.Fatalf("artifact directory=%q", got)
 	}
 }
+
+func TestRemoteRunnerSnapshotsSandboxProfilePerTask(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := runner.NewClient("http://127.0.0.1:8791", signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := runner.DefaultSandboxProfile()
+	profileCalls := 0
+	remote.SetSandboxProfileProvider(func() runner.SandboxProfile {
+		profileCalls++
+		return profile
+	})
+	_, first, err := remote.clientForRun(12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.MemoryGiB = 4
+	_, sameTask, err := remote.clientForRun(12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, nextTask, err := remote.clientForRun(13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.MemoryGiB != 1 || sameTask.MemoryGiB != 1 || nextTask.MemoryGiB != 4 || profileCalls != 2 {
+		t.Fatalf("sandbox profile snapshots first=%+v same-task=%+v next-task=%+v provider-calls=%d", first, sameTask, nextTask, profileCalls)
+	}
+}

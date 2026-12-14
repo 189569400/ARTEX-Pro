@@ -1366,6 +1366,14 @@ export interface CyberspaceSearchConfig {
   clear?: boolean;
 }
 
+export interface SandboxProfile {
+  cpu_cores: number;
+  memory_gib: number;
+  pids: number;
+  artifact_total_gib: number;
+  artifact_max_files: number;
+}
+
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据；新部署默认开启，不影响人工绑定
@@ -1408,6 +1416,7 @@ export interface Settings {
   anti_honeypot_enabled?: boolean;
   anti_honeypot_runner_available?: boolean;
   honeypot_avoidance_metrics?: HoneypotAvoidanceMetrics;
+  sandbox_profile?: SandboxProfile;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

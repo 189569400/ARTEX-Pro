@@ -28,6 +28,10 @@ type TaskRunnerResolver interface {
 	Ready(context.Context) error
 }
 
+type taskRunnerProfileResolver interface {
+	EnsureWithProfile(context.Context, int64, runner.SandboxProfile) (string, error)
+}
+
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
 // implement the execution boundary. Production Supervisor deployments provide it.
 type TaskRunnerMetricsProvider interface {
@@ -90,7 +94,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/v1/commands", "/v1/files", "/v1/http", "/v1/probe":
-		endpoint, err := s.resolver.Ensure(r.Context(), claim.TaskID)
+		endpoint, err := s.ensureRunner(r.Context(), claim)
 		if err != nil {
 			// Preserve a generic response because this boundary faces the control plane,
 			// while keeping deployment failures diagnosable on the Supervisor itself.
@@ -100,7 +104,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.forward(w, r, endpoint, body)
 	case "/v1/artifacts":
-		endpoint, err := s.resolver.Ensure(r.Context(), claim.TaskID)
+		endpoint, err := s.ensureRunner(r.Context(), claim)
 		if err != nil {
 			log.Printf("[sandbox] task %d Runner unavailable: %v", claim.TaskID, err)
 			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
@@ -139,6 +143,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) ensureRunner(ctx context.Context, claim runner.Capability) (string, error) {
+	if claim.Sandbox != nil {
+		if resolver, ok := s.resolver.(taskRunnerProfileResolver); ok {
+			return resolver.EnsureWithProfile(ctx, claim.TaskID, *claim.Sandbox)
+		}
+	}
+	return s.resolver.Ensure(ctx, claim.TaskID)
 }
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {

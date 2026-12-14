@@ -13,12 +13,19 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { HoneypotAvoidanceMetrics, Settings } from "@/lib/types";
+import type { HoneypotAvoidanceMetrics, SandboxProfile, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? React.useEffect : React.useLayoutEffect;
 const settingsSkeletonCards = ["settings-1", "settings-2", "settings-3", "settings-4", "settings-5", "settings-6"];
+const defaultSandboxProfile: SandboxProfile = {
+  cpu_cores: 1,
+  memory_gib: 1,
+  pids: 256,
+  artifact_total_gib: 2,
+  artifact_max_files: 256,
+};
 
 function SettingsLoading() {
   return (
@@ -75,6 +82,7 @@ export default function SystemSettingsPage() {
   const [honeypotAvoidance, setHoneypotAvoidance] = React.useState(false);
   const [honeypotAvoidanceRunnerAvailable, setHoneypotAvoidanceRunnerAvailable] = React.useState(false);
   const [honeypotAvoidanceMetrics, setHoneypotAvoidanceMetrics] = React.useState<HoneypotAvoidanceMetrics | null>(null);
+  const [sandboxProfile, setSandboxProfile] = React.useState<SandboxProfile>(defaultSandboxProfile);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
   const honeypotAvoidanceStatusLabel = (() => {
@@ -100,7 +108,34 @@ export default function SystemSettingsPage() {
     setHoneypotAvoidance(!!(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled));
     setHoneypotAvoidanceRunnerAvailable(!!(s.honeypot_avoidance_runner_available ?? s.anti_honeypot_runner_available));
     setHoneypotAvoidanceMetrics(s.honeypot_avoidance_metrics ?? null);
+    setSandboxProfile(s.sandbox_profile ?? defaultSandboxProfile);
   }, []);
+
+  const saveSandboxProfile = (profile = sandboxProfile) => {
+    const valid =
+      Number.isInteger(profile.cpu_cores) && profile.cpu_cores >= 1 && profile.cpu_cores <= 8 &&
+      Number.isInteger(profile.memory_gib) && profile.memory_gib >= 1 && profile.memory_gib <= 16 &&
+      Number.isInteger(profile.pids) && profile.pids >= 128 && profile.pids <= 4096 &&
+      Number.isInteger(profile.artifact_total_gib) && profile.artifact_total_gib >= 1 && profile.artifact_total_gib <= 16 &&
+      Number.isInteger(profile.artifact_max_files) && profile.artifact_max_files >= 1 && profile.artifact_max_files <= 4096;
+    if (!valid) {
+      toast.error("请检查沙箱资源和产物配额范围");
+      return;
+    }
+    setSaving(true);
+    api
+      .setSettings({ sandbox_profile: profile })
+      .then((s) => {
+        apply(s);
+        toast.success("沙箱配置已保存，仅对新启动的 Runner 生效");
+      })
+      .catch((e) => toast.error(`保存沙箱配置失败：${(e as Error).message}`))
+      .finally(() => setSaving(false));
+  };
+
+  const updateSandboxProfile = (key: keyof SandboxProfile, value: string) => {
+    setSandboxProfile((current) => ({ ...current, [key]: value === "" ? 0 : Number(value) }));
+  };
 
   useIsomorphicLayoutEffect(() => {
     const cached = api.cachedSettings();
@@ -413,6 +448,108 @@ export default function SystemSettingsPage() {
             />
           </CardContent>
         </Card>
+
+        {honeypotAvoidance || honeypotAvoidanceRunnerAvailable ? (
+          <Card className="mb-4 break-inside-avoid md:mb-6">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <CpuIcon className="size-4" />
+                沙箱资源与任务产物
+              </CardTitle>
+              <CardDescription>
+                为每个隔离 Runner 设置资源上限，并限制单个任务保留的证据文件。配置仅对新启动的 Runner 生效；运行中的任务不变。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div className="space-y-2">
+                  <Label htmlFor="sandbox-cpu">逻辑 CPU 核数</Label>
+                  <Input
+                    id="sandbox-cpu"
+                    type="number"
+                    min={1}
+                    max={8}
+                    step={1}
+                    value={sandboxProfile.cpu_cores}
+                    disabled={!loaded || saving}
+                    onChange={(event) => updateSandboxProfile("cpu_cores", event.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="sandbox-memory">内存上限（GiB）</Label>
+                  <Input
+                    id="sandbox-memory"
+                    type="number"
+                    min={1}
+                    max={16}
+                    step={1}
+                    value={sandboxProfile.memory_gib}
+                    disabled={!loaded || saving}
+                    onChange={(event) => updateSandboxProfile("memory_gib", event.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="sandbox-pids">最大进程/线程数</Label>
+                  <Input
+                    id="sandbox-pids"
+                    type="number"
+                    min={128}
+                    max={4096}
+                    step={1}
+                    value={sandboxProfile.pids}
+                    disabled={!loaded || saving}
+                    onChange={(event) => updateSandboxProfile("pids", event.target.value)}
+                  />
+                </div>
+              </div>
+              <p className="text-muted-foreground text-xs">
+                进程/线程共享此上限，默认 256；浏览器自动化或高并发扫描可调高。Runner 根文件系统保持只读。
+              </p>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="sandbox-artifact-total">单任务证据总量（GiB）</Label>
+                  <Input
+                    id="sandbox-artifact-total"
+                    type="number"
+                    min={1}
+                    max={16}
+                    step={1}
+                    value={sandboxProfile.artifact_total_gib}
+                    disabled={!loaded || saving}
+                    onChange={(event) => updateSandboxProfile("artifact_total_gib", event.target.value)}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="sandbox-artifact-count">单任务最多证据文件数</Label>
+                  <Input
+                    id="sandbox-artifact-count"
+                    type="number"
+                    min={1}
+                    max={4096}
+                    step={1}
+                    value={sandboxProfile.artifact_max_files}
+                    disabled={!loaded || saving}
+                    onChange={(event) => updateSandboxProfile("artifact_max_files", event.target.value)}
+                  />
+                </div>
+              </div>
+              <p className="text-muted-foreground text-xs">保存的文件可以在任务中下载，并随任务归档保存。</p>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!loaded || saving}
+                  onClick={() => saveSandboxProfile(defaultSandboxProfile)}
+                >
+                  恢复默认值
+                </Button>
+                <Button type="button" disabled={!loaded || saving} onClick={() => saveSandboxProfile()}>
+                  保存沙箱配置
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

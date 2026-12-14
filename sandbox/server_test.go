@@ -47,7 +47,18 @@ func (f *fakeResolver) SandboxMetrics(context.Context) (runner.SandboxMetrics, e
 	return f.metrics, nil
 }
 
-func newSandboxServer(t *testing.T, resolver *fakeResolver) (*runner.Signer, *Server) {
+type profileResolver struct {
+	*fakeResolver
+	profile runner.SandboxProfile
+}
+
+func (f *profileResolver) EnsureWithProfile(_ context.Context, taskID int64, profile runner.SandboxProfile) (string, error) {
+	f.ensure = append(f.ensure, taskID)
+	f.profile = profile
+	return f.endpoint, nil
+}
+
+func newSandboxServer(t *testing.T, resolver TaskRunnerResolver) (*runner.Signer, *Server) {
 	t.Helper()
 	base := t.TempDir()
 	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
@@ -59,6 +70,22 @@ func newSandboxServer(t *testing.T, resolver *fakeResolver) (*runner.Signer, *Se
 		t.Fatal(err)
 	}
 	return signer, server
+}
+
+func TestSandboxServerPassesVerifiedProfileToRunnerResolver(t *testing.T) {
+	resolver := &profileResolver{fakeResolver: &fakeResolver{endpoint: "http://runner.invalid"}}
+	_, gateway := newSandboxServer(t, resolver)
+	profile := runner.DefaultSandboxProfile()
+	profile.CPUCores = 2
+	profile.MemoryGiB = 4
+	profile.PIDs = 512
+	endpoint, err := gateway.ensureRunner(context.Background(), runner.Capability{TaskID: 42, Sandbox: &profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endpoint != resolver.endpoint || len(resolver.ensure) != 1 || resolver.ensure[0] != 42 || resolver.profile != profile {
+		t.Fatalf("resolver endpoint=%q task=%v profile=%+v", endpoint, resolver.ensure, resolver.profile)
+	}
 }
 
 func TestSandboxServerForwardsOnlyVerifiedTaskCommand(t *testing.T) {

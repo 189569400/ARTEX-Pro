@@ -31,6 +31,23 @@ func NewClient(endpoint string, signer *Signer) (*Client, error) {
 	return NewClientWithTLS(endpoint, signer, nil)
 }
 
+// WithSandboxProfile returns a client clone whose signed capabilities carry
+// resource settings for a newly created task Runner.
+func (c *Client) WithSandboxProfile(profile SandboxProfile) (*Client, error) {
+	if c == nil || c.signer == nil {
+		return nil, fmt.Errorf("runner client is unavailable")
+	}
+	if err := profile.Validate(); err != nil {
+		return nil, err
+	}
+	signer := *c.signer
+	profileCopy := profile
+	signer.sandbox = &profileCopy
+	client := *c
+	client.signer = &signer
+	return &client, nil
+}
+
 // NewClientWithTLS creates a Runner client without inheriting process proxy
 // settings. tlsConfig is deployment-owned and may carry a private CA and mTLS
 // certificate for a non-loopback Supervisor endpoint.

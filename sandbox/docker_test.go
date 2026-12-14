@@ -175,6 +175,28 @@ func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorAppliesSignedSandboxProfileToNewRunner(t *testing.T) {
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), &fakeCommandRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := runner.DefaultSandboxProfile()
+	profile.CPUCores = 2
+	profile.MemoryGiB = 4
+	profile.PIDs = 512
+	args := supervisor.startArgsForNetworkWithProfile("runner", 42, "", testConfig().Network, testConfig().EgressProxyURL, "", &profile)
+	for _, required := range []string{"--cpus", "2", "--memory", "4g", "--memory-swap", "4g", "--pids-limit", "512", "--read-only"} {
+		if !contains(args, required) {
+			t.Fatalf("Docker args missing %q: %#v", required, args)
+		}
+	}
+	for _, fixed := range []string{"/workspace:rw,nosuid,nodev,mode=0777,size=512m", "/tmp:rw,nosuid,nodev,mode=1777,size=128m"} {
+		if !contains(args, fixed) {
+			t.Fatalf("fixed sandbox storage mount missing %q: %#v", fixed, args)
+		}
+	}
+}
+
 func TestDockerSupervisorAcceptsImmutableLocalImageID(t *testing.T) {
 	cfg := testConfig()
 	cfg.Image = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

@@ -326,7 +326,7 @@ func (s *DockerSupervisor) Start(ctx context.Context, taskID int64) (Sandbox, er
 	if s.endpoints[taskID] != "" || s.knownContainers[taskID] != "" {
 		return Sandbox{}, fmt.Errorf("task sandbox is already active")
 	}
-	box, err := s.start(ctx, name, taskID)
+	box, err := s.start(ctx, name, taskID, nil)
 	if err == nil {
 		s.knownContainers[taskID] = box.ContainerID
 	}
@@ -622,6 +622,17 @@ func (s *DockerSupervisor) verifyNetwork(ctx context.Context, name string) error
 // receives at most one container while this Supervisor is alive; failure to
 // reach a freshly created Runner removes it before returning an error.
 func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, error) {
+	return s.ensure(ctx, taskID, nil)
+}
+
+func (s *DockerSupervisor) EnsureWithProfile(ctx context.Context, taskID int64, profile runner.SandboxProfile) (string, error) {
+	if err := profile.Validate(); err != nil {
+		return "", err
+	}
+	return s.ensure(ctx, taskID, &profile)
+}
+
+func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *runner.SandboxProfile) (string, error) {
 	if s == nil || s.command == nil {
 		return "", fmt.Errorf("sandbox supervisor is unavailable")
 	}
@@ -662,7 +673,7 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 		return "", fmt.Errorf("untracked task sandbox requires cleanup")
 	}
 	if id == "" {
-		sandbox, err := s.start(ctx, name, taskID)
+		sandbox, err := s.start(ctx, name, taskID, profile)
 		if err != nil {
 			return "", err
 		}
@@ -869,7 +880,7 @@ func (s *DockerSupervisor) Lookup(_ context.Context, taskID int64) (string, bool
 	return endpoint, endpoint != "", nil
 }
 
-func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64) (Sandbox, error) {
+func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64, profile *runner.SandboxProfile) (Sandbox, error) {
 	skillSnapshot, err := s.prepareSkillSnapshot(taskID)
 	if err != nil {
 		return Sandbox{}, err
@@ -903,7 +914,7 @@ func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64)
 			return Sandbox{}, err
 		}
 	}
-	output, err := s.command.Run(ctx, "docker", s.startArgsForNetwork(name, taskID, skillSnapshot, networkName, proxyURL, socksURL)...)
+	output, err := s.command.Run(ctx, "docker", s.startArgsForNetworkWithProfile(name, taskID, skillSnapshot, networkName, proxyURL, socksURL, profile)...)
 	if err != nil {
 		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
 		return Sandbox{}, fmt.Errorf("start task sandbox: %w", err)
@@ -1131,6 +1142,16 @@ func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot st
 }
 
 func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillSnapshot, networkName, proxyURL, socksURL string) []string {
+	return s.startArgsForNetworkWithProfile(name, taskID, skillSnapshot, networkName, proxyURL, socksURL, nil)
+}
+
+func (s *DockerSupervisor) startArgsForNetworkWithProfile(name string, taskID int64, skillSnapshot, networkName, proxyURL, socksURL string, profile *runner.SandboxProfile) []string {
+	cpu, memory, pids := s.cfg.CPU, s.cfg.Memory, s.cfg.PIDs
+	if profile != nil {
+		cpu = strconv.Itoa(profile.CPUCores)
+		memory = fmt.Sprintf("%dg", profile.MemoryGiB)
+		pids = profile.PIDs
+	}
 	args := []string{
 		"run", "--detach", "--rm", "--pull=never", "--name", name,
 		"--label", "io.artex.sandbox=worker-runner",
@@ -1142,10 +1163,10 @@ func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillS
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
 		"--security-opt", "seccomp=builtin",
-		"--pids-limit", fmt.Sprintf("%d", s.cfg.PIDs),
-		"--memory", s.cfg.Memory,
-		"--memory-swap", s.cfg.Memory,
-		"--cpus", s.cfg.CPU,
+		"--pids-limit", fmt.Sprintf("%d", pids),
+		"--memory", memory,
+		"--memory-swap", memory,
+		"--cpus", cpu,
 		"--log-driver", "local",
 		"--log-opt", "max-size=10m",
 		"--log-opt", "max-file=3",

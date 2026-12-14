@@ -307,6 +307,9 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	if remote, ok := s.workerCommandRunner.(*agent.RemoteWorkerCommandRunner); ok {
+		remote.SetSandboxProfileProvider(s.sandboxProfile)
+	}
 	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
 	if m.pg != nil {
 		if approved, released, recoverErr := m.pg.RecoverTaskCyberspaceCandidateApprovals(context.Background(), true, 0); recoverErr != nil {
@@ -4032,6 +4035,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
 		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
 		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
+		"sandbox_profile":                     s.sandboxProfile(),
 		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
 		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
@@ -4229,13 +4233,29 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		AntiHoneypotEnabled      *bool `json:"anti_honeypot_enabled"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		NotifyEnabled    *bool                  `json:"notify_enabled"`
+		NotifyBaseURL    *string                `json:"notify_public_base_url"`
+		NotifyDigestMins *int                   `json:"notify_digest_interval_min"`
+		SandboxProfile   *runner.SandboxProfile `json:"sandbox_profile"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.SandboxProfile != nil {
+		if err := req.SandboxProfile.Validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		encoded, err := json.Marshal(req.SandboxProfile)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "沙箱配置序列化失败")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingSandboxProfile, string(encoded)); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存沙箱配置失败")
+			return
+		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {

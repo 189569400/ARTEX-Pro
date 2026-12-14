@@ -174,6 +174,9 @@ func (HardenedHostWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.Cor
 type RemoteWorkerCommandRunner struct {
 	client     *runner.Client
 	artifactMu sync.Mutex
+	profileMu  sync.RWMutex
+	profileFn  func() runner.SandboxProfile
+	profiles   map[int64]runner.SandboxProfile
 
 	integrityMu      sync.RWMutex
 	integrityHandler func(RunnerIntegritySignal)
@@ -186,6 +189,49 @@ func NewRemoteWorkerCommandRunner(client *runner.Client) (*RemoteWorkerCommandRu
 	return &RemoteWorkerCommandRunner{client: client}, nil
 }
 
+func (r *RemoteWorkerCommandRunner) SetSandboxProfileProvider(provider func() runner.SandboxProfile) {
+	if r == nil {
+		return
+	}
+	r.profileMu.Lock()
+	r.profileFn = provider
+	r.profileMu.Unlock()
+}
+
+func (r *RemoteWorkerCommandRunner) clientForRun(taskID int64) (*runner.Client, runner.SandboxProfile, error) {
+	if r == nil || r.client == nil {
+		return nil, runner.SandboxProfile{}, fmt.Errorf("runner client is unavailable")
+	}
+	r.profileMu.RLock()
+	provider := r.profileFn
+	profile, exists := r.profiles[taskID]
+	r.profileMu.RUnlock()
+	if provider == nil {
+		return r.client, runner.DefaultSandboxProfile(), nil
+	}
+	if !exists {
+		profile = provider()
+		if err := profile.Validate(); err != nil {
+			return nil, runner.SandboxProfile{}, err
+		}
+		r.profileMu.Lock()
+		if r.profiles == nil {
+			r.profiles = make(map[int64]runner.SandboxProfile)
+		}
+		if cached, ok := r.profiles[taskID]; ok {
+			profile = cached
+		} else {
+			r.profiles[taskID] = profile
+		}
+		r.profileMu.Unlock()
+	}
+	client, err := r.client.WithSandboxProfile(profile)
+	if err != nil {
+		return nil, runner.SandboxProfile{}, err
+	}
+	return client, profile, nil
+}
+
 func (r *RemoteWorkerCommandRunner) BashEnv(WorkerCommandRun) []string { return nil }
 
 func (r *RemoteWorkerCommandRunner) RevokeTask(ctx context.Context, taskID int64) error {
@@ -193,19 +239,40 @@ func (r *RemoteWorkerCommandRunner) RevokeTask(ctx context.Context, taskID int64
 }
 
 func (r *RemoteWorkerCommandRunner) CloseTask(ctx context.Context, taskID int64) error {
-	return r.client.CloseTask(ctx, taskID)
+	err := r.client.CloseTask(ctx, taskID)
+	if err == nil {
+		r.clearSandboxProfile(taskID)
+	}
+	return err
 }
 
 func (r *RemoteWorkerCommandRunner) CloseTaskWithCause(ctx context.Context, taskID int64, cause string) error {
-	return r.client.CloseTaskWithCause(ctx, taskID, cause)
+	err := r.client.CloseTaskWithCause(ctx, taskID, cause)
+	if err == nil {
+		r.clearSandboxProfile(taskID)
+	}
+	return err
+}
+
+func (r *RemoteWorkerCommandRunner) clearSandboxProfile(taskID int64) {
+	if r == nil {
+		return
+	}
+	r.profileMu.Lock()
+	delete(r.profiles, taskID)
+	r.profileMu.Unlock()
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
+	client, _, err := r.clientForRun(run.TaskID)
+	if err != nil {
+		return runner.HTTPResponse{}, err
+	}
 	captureRequested := request.CaptureHoneypotEvidence
 	if run.TargetHoneypotDetectionReporter != nil {
 		request.CaptureHoneypotEvidence = true
 	}
-	response, err := r.client.HTTP(ctx, run.TaskID, run.IntentID, request)
+	response, err := client.HTTP(ctx, run.TaskID, run.IntentID, request)
 	if err != nil {
 		return runner.HTTPResponse{}, err
 	}
@@ -289,7 +356,11 @@ func cloneTargetHoneypotProbeResponse(response *runner.ProbeResponse) *runner.Pr
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteTCPProbe(ctx context.Context, run WorkerCommandRun, request runner.ProbeRequest) (runner.ProbeResponse, error) {
-	response, err := r.client.TCPProbe(ctx, run.TaskID, run.IntentID, request)
+	client, _, err := r.clientForRun(run.TaskID)
+	if err != nil {
+		return runner.ProbeResponse{}, err
+	}
+	response, err := client.TCPProbe(ctx, run.TaskID, run.IntentID, request)
 	if err != nil {
 		return runner.ProbeResponse{}, err
 	}
@@ -487,7 +558,11 @@ func (r *RemoteWorkerCommandRunner) runRemoteFile(ctx context.Context, input jso
 	if operation == runnerFileList {
 		path = in.Path
 	}
-	response, err := r.client.File(ctx, run.TaskID, run.IntentID, runner.FileRequest{
+	client, _, err := r.clientForRun(run.TaskID)
+	if err != nil {
+		return actool.Errorf("Error: isolated Runner rejected this scratch file operation"), nil
+	}
+	response, err := client.File(ctx, run.TaskID, run.IntentID, runner.FileRequest{
 		Operation: operation, Path: path, Content: in.Content, OldString: in.OldString, NewString: in.NewString,
 		ReplaceAll: in.ReplaceAll, Offset: in.Offset, Limit: in.Limit,
 	})
@@ -519,7 +594,11 @@ func runRemoteBash(ctx context.Context, input json.RawMessage, tc *actool.ToolCo
 	if strings.TrimSpace(request.Command) == "" {
 		return actool.Errorf("Error: command is required"), nil
 	}
-	response, err := remote.client.Execute(ctx, run.TaskID, run.IntentID, request.Command, request.TimeoutMS)
+	client, _, err := remote.clientForRun(run.TaskID)
+	if err != nil {
+		return actool.Errorf("Error: isolated Runner is unavailable or rejected this command"), nil
+	}
+	response, err := client.Execute(ctx, run.TaskID, run.IntentID, request.Command, request.TimeoutMS)
 	if err != nil {
 		return actool.Errorf("Error: isolated Runner is unavailable or rejected this command"), nil
 	}

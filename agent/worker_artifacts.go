@@ -60,7 +60,11 @@ func (r *RemoteWorkerCommandRunner) artifactTool(run WorkerCommandRun) actool.Co
 			if strings.TrimSpace(request.FilePath) == "" {
 				return actool.Errorf("Error: file_path is required"), nil
 			}
-			stream, err := r.client.OpenArtifact(ctx, run.TaskID, run.IntentID, request.FilePath)
+			client, profile, err := r.clientForRun(run.TaskID)
+			if err != nil {
+				return actool.Errorf("Error: isolated Runner artifact settings are invalid"), nil
+			}
+			stream, err := client.OpenArtifact(ctx, run.TaskID, run.IntentID, request.FilePath)
 			if err != nil {
 				var artifactErr *runner.ArtifactError
 				if errors.As(err, &artifactErr) && artifactErr.IntegrityEvent != nil {
@@ -81,7 +85,7 @@ func (r *RemoteWorkerCommandRunner) artifactTool(run WorkerCommandRun) actool.Co
 			if strings.TrimSpace(name) == "" {
 				name = filepath.Base(request.FilePath)
 			}
-			saved, err := storeArtifact(run.ArtifactDir, name, stream.Size, stream.Body)
+			saved, err := storeArtifactWithLimits(run.ArtifactDir, name, stream.Size, int64(profile.ArtifactTotalGiB)<<30, profile.ArtifactMaxFiles, stream.Body)
 			if err != nil {
 				return actool.Errorf("Error: artifact was not saved: " + err.Error()), nil
 			}
@@ -92,6 +96,10 @@ func (r *RemoteWorkerCommandRunner) artifactTool(run WorkerCommandRun) actool.Co
 }
 
 func storeArtifact(dir, requestedName string, size int64, source io.Reader) (savedArtifact, error) {
+	return storeArtifactWithLimits(dir, requestedName, size, maxTaskArtifactBytes, maxTaskArtifactFiles, source)
+}
+
+func storeArtifactWithLimits(dir, requestedName string, size, maxTotalBytes int64, maxFiles int, source io.Reader) (savedArtifact, error) {
 	if strings.TrimSpace(dir) == "" {
 		return savedArtifact{}, fmt.Errorf("task artifact directory is unavailable")
 	}
@@ -129,17 +137,17 @@ func storeArtifact(dir, requestedName string, size int64, source io.Reader) (sav
 		if err != nil {
 			return savedArtifact{}, fmt.Errorf("inspect existing task artifact: %w", err)
 		}
-		if info.Size() < 0 || total > maxTaskArtifactBytes-info.Size() {
-			return savedArtifact{}, fmt.Errorf("task artifact directory exceeds the %d MiB total limit", maxTaskArtifactBytes>>20)
+		if info.Size() < 0 || info.Size() > maxTotalBytes || total > maxTotalBytes-info.Size() {
+			return savedArtifact{}, fmt.Errorf("task artifact directory exceeds the %d MiB total limit", maxTotalBytes>>20)
 		}
 		total += info.Size()
 		count++
 	}
-	if count >= maxTaskArtifactFiles {
-		return savedArtifact{}, fmt.Errorf("task artifact directory reached the %d-file limit", maxTaskArtifactFiles)
+	if maxFiles <= 0 || count >= maxFiles {
+		return savedArtifact{}, fmt.Errorf("task artifact directory reached the %d-file limit", maxFiles)
 	}
-	if total > maxTaskArtifactBytes-size {
-		return savedArtifact{}, fmt.Errorf("task artifact directory reached the %d MiB total limit", maxTaskArtifactBytes>>20)
+	if total > maxTotalBytes-size {
+		return savedArtifact{}, fmt.Errorf("task artifact directory reached the %d MiB total limit", maxTotalBytes>>20)
 	}
 	name, err = uniqueArtifactFilename(dir, name)
 	if err != nil {
