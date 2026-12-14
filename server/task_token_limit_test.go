@@ -211,3 +211,53 @@ WHERE snapshot->>'task_id'=$1 ORDER BY id DESC LIMIT 1`, task.ID).Scan(&eventKin
 		t.Fatalf("更新定时安排后数据库应保留暂停状态: %v", err)
 	}
 }
+
+func TestRaisePausedTaskTokenLimitRejectsInvalidOrStaleChanges(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	task, err := s.m.CreateTaskWithOptions("额度调整", "保留进度", db.TaskCreateOptions{TokenLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := s.m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("清理任务失败: %v", err)
+		}
+	}()
+	path := "/api/tasks/" + task.ID + "/token-limit"
+	valid := `{"expected_token_limit":1000,"token_limit":2500}`
+	if res := request(http.MethodPut, path, valid); res.Code != http.StatusConflict {
+		t.Fatalf("非暂停任务调额返回 %d", res.Code)
+	}
+	if err := s.m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.InsertLLMUsage(&db.LLMUsage{TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 1100, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"token_limit":2000}`,
+		`{"expected_token_limit":1000,"token_limit":0}`,
+		`{"expected_token_limit":1000,"token_limit":999}`,
+		`{"expected_token_limit":1000,"token_limit":1356}`,
+		`{"expected_token_limit":1000,"token_limit":9007199254740992}`,
+	} {
+		if res := request(http.MethodPut, path, body); res.Code != http.StatusBadRequest {
+			t.Fatalf("非法调整返回 %d", res.Code)
+		}
+	}
+	id, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 另一个写入者已经改变持久化状态，本进程的任务快照还未刷新。
+	if err := s.m.pg.SetStatus(id, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if res := request(http.MethodPut, path, valid); res.Code != http.StatusConflict {
+		t.Fatalf("过期调整返回 %d", res.Code)
+	}
+	stored, err := s.m.pg.GetTask(id)
+	if err != nil || stored == nil || stored.TokenLimit != 1000 || task.currentTokenLimit() != 1000 {
+		t.Fatalf("调额失败后原上限应保留: %v", err)
+	}
+}

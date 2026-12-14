@@ -64,11 +64,18 @@ test("任务额度使用精确的 Token 数，错误输入禁止提交，新任�
 
 test("任务总览按输入和输出合计显示预算，保留超额部分", async ({ page }) => {
   const tokens = { input_tokens: 900, output_tokens: 100, cache_read_tokens: 200, cache_write_tokens: 25 };
+  const changes: unknown[] = [];
+  let resumes = 0;
   const task = { id: "42", name: "合成任务", status: "paused", paused: true, token_limit: 1000, tokens };
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     let response: unknown = {};
     if (path === "/api/tasks/42") response = task;
+    else if (path === "/api/tasks/42/token-limit" && route.request().method() === "PUT") {
+      changes.push(route.request().postDataJSON());
+      task.token_limit = 2500;
+      response = { token_limit: task.token_limit };
+    } else if (path === "/api/tasks/42/control") resumes++;
     else if (path.startsWith("/api/exploration/")) response = [];
     else if (path.endsWith("/scope")) response = { scope: [] };
     else if (path.endsWith("/goals")) response = { goals: [] };
@@ -84,6 +91,26 @@ test("任务总览按输入和输出合计显示预算，保留超额部分", as
   await page.reload();
   await expect(page.getByText("已记账 1,010 / 上限 1,000 个 Token")).toBeVisible();
   await expect(page.getByText("已超出 10 个 Token")).toBeVisible();
+  const edit = page.getByRole("button", { name: "调高上限" });
+  await edit.click();
+  const draft = page.getByLabel("新总上限（M）");
+  const save = page.getByRole("button", { name: "保存上限" });
+  await draft.fill("0");
+  await expect(save).toBeDisabled();
+  await draft.fill("0.00101");
+  await expect(save).toBeDisabled();
+  await draft.fill("0.0025");
+  await expect(page.getByText(/新上限 2,500 个 Token，预计剩余 1,490 个/)).toBeVisible();
+  await save.click();
+  await expect(page.getByText("已记账 1,010 / 上限 2,500 个 Token")).toBeVisible();
+  await expect(draft).toBeHidden();
+  expect(changes).toEqual([{ expected_token_limit: 1000, token_limit: 2500 }]);
+  expect(resumes).toBe(0);
+  task.status = "running";
+  task.paused = false;
+  await page.reload();
+  await expect(page.getByText("已记账 1,010 / 上限 2,500 个 Token")).toBeVisible();
+  await expect(edit).toBeHidden();
   task.token_limit = 0;
   await page.reload();
   await expect(page.getByText("LLM Token 用量")).toBeVisible();

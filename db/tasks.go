@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -768,4 +769,17 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// RaisePausedTaskTokenLimit 以旧上限作为版本，避免过期页面覆盖另一窗口确认的额度。
+func (d *DB) RaisePausedTaskTokenLimit(ctx context.Context, taskID, expected, limit int64) (bool, error) {
+	result, err := d.ExecContext(ctx, `UPDATE tasks SET token_limit=$3
+		WHERE id=$1 AND deleted_at IS NULL AND paused=true AND token_limit=$2
+		  AND token_limit > 0 AND token_limit < $3
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')`, taskID, expected, limit)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }

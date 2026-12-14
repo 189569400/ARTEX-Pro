@@ -551,6 +551,11 @@ export const api = {
     post<{ id: string; paused: boolean; queued: boolean; status: string; runner_released?: boolean }>(`/tasks/${encodeURIComponent(id)}/control`, {
       action,
     }),
+  raiseTaskTokenLimit: (id: string, expected: number, limit: number) =>
+    put<{ token_limit: number }>(`/tasks/${encodeURIComponent(id)}/token-limit`, {
+      expected_token_limit: expected,
+      token_limit: limit,
+    }),
   updateTaskRunWindow: (id: string, revision: number, window: TaskRunWindow | null) =>
     put<Task>(`/tasks/${encodeURIComponent(id)}/run-window`, { revision, window }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume" | "stop") =>

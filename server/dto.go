@@ -160,7 +160,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:       sourceIDs,
 		CompanyIDs:          lifecycle.CompanyIDs,
 		CoverageEnabled:     t.CoverageEnabled,
-		TokenLimit:          t.TokenLimit,
+		TokenLimit:          lifecycle.TokenLimit,
 		HoneypotAvoidance:   t.AntiHoneypotEnabled,
 		AntiHoneypotEnabled: t.AntiHoneypotEnabled,
 		RunWindow:           window.policy,

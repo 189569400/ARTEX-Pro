@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"net/http"
 	"sync"
 	"time"
 
@@ -21,6 +23,12 @@ var (
 	errTaskTokenBudgetInsufficient = errors.New("剩余 Token 预算不足以容纳下一次请求，任务已自动暂停")
 )
 
+func (t *Task) currentTokenLimit() int64 {
+	t.lifecycleMu.RLock()
+	defer t.lifecycleMu.RUnlock()
+	return t.TokenLimit
+}
+
 func isTaskTokenBudgetError(err error) bool {
 	return errors.Is(err, errTaskTokenLimitReached) ||
 		errors.Is(err, errTaskTokenBudgetInsufficient) ||
@@ -35,7 +43,7 @@ type taskTokenGateEntry struct {
 
 func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request *llm.CompletionRequest) (func(), error) {
 	task, exists := s.m.Task(taskID)
-	if !exists || task.TokenLimit <= 0 {
+	if !exists || task.currentTokenLimit() <= 0 {
 		return nil, nil
 	}
 
@@ -50,7 +58,7 @@ func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request 
 	}
 	if enabled {
 		if !fitTaskLLMRequestToTokenBudget(request, remaining) {
-			used := task.TokenLimit - remaining
+			used := task.currentTokenLimit() - remaining
 			if used < 0 {
 				used = 0
 			}
@@ -159,7 +167,7 @@ func (s *Server) taskTokenUsageRecorded(taskID string, recordErr error) {
 
 func (s *Server) checkTaskTokenBudget(taskID string, recordErr error) error {
 	t, exists := s.m.Task(taskID)
-	if !exists || t.TokenLimit <= 0 {
+	if !exists || t.currentTokenLimit() <= 0 {
 		return nil
 	}
 	if recordErr != nil {
@@ -172,10 +180,14 @@ func (s *Server) checkTaskTokenBudget(taskID string, recordErr error) error {
 
 func (s *Server) taskTokenBudgetRemaining(taskID string) (int64, bool, error) {
 	t, exists := s.m.Task(taskID)
-	if !exists || t.TokenLimit <= 0 {
+	if !exists {
 		return 0, false, nil
 	}
-	used, err := s.readTaskTokenUsage(t)
+	limit := t.currentTokenLimit()
+	if limit <= 0 {
+		return 0, false, nil
+	}
+	used, err := s.readTaskTokenUsage(t, limit)
 	if errors.Is(err, errTaskTokenLimitReached) {
 		s.pauseTaskForTokenLimit(t, "token_limit_reached", used)
 		return 0, true, err
@@ -184,26 +196,27 @@ func (s *Server) taskTokenBudgetRemaining(taskID string) (int64, bool, error) {
 		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
 		return 0, true, err
 	}
-	return t.TokenLimit - used, true, nil
+	return limit - used, true, nil
 }
 
 func (s *Server) checkTaskResumeBudget(t *Task) error {
-	if t.TokenLimit <= 0 {
+	limit := t.currentTokenLimit()
+	if limit <= 0 {
 		return nil
 	}
-	used, err := s.readTaskTokenUsage(t)
+	used, err := s.readTaskTokenUsage(t, limit)
 	if err != nil {
 		return err
 	}
 	// 更短的请求仍可能适合剩余预算，只有任何请求都无法容纳时才拒绝继续。
-	if t.TokenLimit-used <= minTaskTokenReserve {
+	if limit-used <= minTaskTokenReserve {
 		return errTaskTokenBudgetInsufficient
 	}
 	return nil
 }
 
 // 继续任务时已持有 concMu，读账本不能再次暂停任务或触发第二次通知。
-func (s *Server) readTaskTokenUsage(t *Task) (int64, error) {
+func (s *Server) readTaskTokenUsage(t *Task, limit int64) (int64, error) {
 	if s.m.pg == nil {
 		return 0, errTaskTokenUsageUnavailable
 	}
@@ -213,7 +226,7 @@ func (s *Server) readTaskTokenUsage(t *Task) (int64, error) {
 	if err != nil || used < 0 {
 		return 0, errTaskTokenUsageUnavailable
 	}
-	if used >= t.TokenLimit {
+	if used >= limit {
 		return used, errTaskTokenLimitReached
 	}
 	return used, nil
@@ -230,7 +243,7 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 		return false
 	}
 	lifecycle := t.lifecycleSnapshot()
-	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
+	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) || (errorKind == "token_limit_reached" && used < lifecycle.TokenLimit) {
 		return false
 	}
 	if s.m.pg == nil {
@@ -240,7 +253,7 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	changed, err := s.m.ApplyTaskTokenLimitPause(ctx, t.ID, used, t.TokenLimit, errorKind)
+	changed, err := s.m.ApplyTaskTokenLimitPause(ctx, t.ID, used, lifecycle.TokenLimit, errorKind)
 	if err != nil {
 		log.Printf("[task-token] task %s 自动暂停持久化失败: %v", t.ID, err)
 		s.pauseTaskInMemory(t)
@@ -272,4 +285,74 @@ func (s *Server) pauseTaskInMemory(t *Task) {
 		s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	}
 	s.cancelTaskChat(t.ID, agent.AbortChatLLMUnavailable)
+}
+
+func (s *Server) raiseTaskTokenLimit(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	id := r.PathValue("id")
+	taskID, err := parseTaskID(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的任务编号")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		Expected int64 `json:"expected_token_limit"`
+		Limit    int64 `json:"token_limit"`
+	}
+	const maxExactTokens = 1<<53 - 1
+	if err := decode(r, &req); err != nil || req.Expected <= 0 || req.Limit <= req.Expected || req.Limit > maxExactTokens {
+		writeErr(w, http.StatusBadRequest, "请填写高于当前上限的有效 Token 总额度")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	// 模型请求在持有任务额度锁时可能因超额而获取 concMu，修改额度必须保持相同的加锁顺序。
+	release, err := s.acquireTaskTokenGate(ctx, id)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "任务仍在结算用量，请稍后重试")
+		return
+	}
+	defer release()
+	if code, message := s.savePausedTaskTokenLimit(ctx, id, taskID, req.Expected, req.Limit); code != http.StatusOK {
+		writeErr(w, code, message)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"token_limit": req.Limit})
+}
+
+func (s *Server) savePausedTaskTokenLimit(ctx context.Context, id string, taskID, expected, limit int64) (int, string) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	task, ok := s.m.Task(id)
+	if !ok || s.engine.IsDeleting(id) {
+		return http.StatusNotFound, "任务不存在或已删除"
+	}
+	s.m.taskStateMu.Lock()
+	defer s.m.taskStateMu.Unlock()
+	state := task.lifecycleSnapshot()
+	if !state.Paused || isTerminalStatus(state.Status) || state.TokenLimit != expected {
+		return http.StatusConflict, "任务状态或上限已变更，请刷新后重试"
+	}
+	used, err := s.m.pg.TaskLLMTokenTotalContext(ctx, id)
+	if err != nil || used < 0 {
+		return http.StatusServiceUnavailable, "无法读取任务用量，请稍后重试"
+	}
+	if limit-used <= minTaskTokenReserve {
+		return http.StatusBadRequest, fmt.Sprintf("新上限需覆盖已用量，并至少留出 %d 个 Token", minTaskTokenReserve+1)
+	}
+	changed, err := s.m.pg.RaisePausedTaskTokenLimit(ctx, taskID, expected, limit)
+	if err != nil {
+		log.Printf("[task] task_id=%s 保存 Token 上限失败 %v", id, err)
+		return http.StatusInternalServerError, "保存 Token 上限失败"
+	}
+	if !changed {
+		return http.StatusConflict, "任务状态或上限已变更，请刷新后重试"
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.TokenLimit = limit
+	})
+	return http.StatusOK, ""
 }

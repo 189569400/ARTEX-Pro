@@ -46,6 +46,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
+import { tokensFromMillions } from "@/lib/token-limit";
 import { TARGET_HONEYPOT_SIGNAL_LABELS } from "@/lib/target-honeypot-labels";
 import type {
   AssetInterceptKind,
@@ -1348,6 +1349,83 @@ function ExpandableTaskText({ text }: { text: string }) {
   );
 }
 
+function RaiseTaskTokenLimit({
+  taskId,
+  current,
+  used,
+  onSaved,
+}: {
+  taskId: string;
+  current: number;
+  used: number | null;
+  onSaved: (limit: number) => void;
+}) {
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const next = tokensFromMillions(draft);
+  const invalid = next === null || next <= Math.max(current, used ?? 0);
+  const hint = React.useId();
+
+  if (!editing) {
+    return (
+      <Button size="sm" variant="outline" className="w-fit" onClick={() => setEditing(true)}>
+        调高上限
+      </Button>
+    );
+  }
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || next === null || invalid) return;
+    setSaving(true);
+    try {
+      const result = await api.raiseTaskTokenLimit(taskId, current, next);
+      onSaved(result.token_limit);
+      toast.success("上限已更新。任务仍暂停，点击「继续」恢复。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存上限失败，请重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="grid gap-2" onSubmit={save}>
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor="new-token-limit" className="text-sm">新总上限（M）</label>
+        <Input
+          id="new-token-limit"
+          className="h-8 w-36"
+          inputMode="decimal"
+          value={draft}
+          disabled={saving}
+          aria-invalid={!!draft && invalid}
+          aria-describedby={hint}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setError("");
+          }}
+        />
+        <Button type="submit" size="sm" disabled={saving || invalid}>保存上限</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => {
+          setEditing(false);
+          setDraft("");
+          setError("");
+        }}>取消</Button>
+      </div>
+      <p id={hint} className="text-muted-foreground text-xs" aria-live="polite">
+        {invalid || next === null
+          ? "请输入高于当前上限和已用量的新总上限。"
+          : `新上限 ${next.toLocaleString("zh-CN")} 个 Token${used === null ? "" : `，预计剩余 ${(next - used).toLocaleString("zh-CN")} 个`}。`}
+        已用量保留，保存后仍暂停。
+      </p>
+      {error && <p className="text-destructive text-xs" role="alert">{error}</p>}
+    </form>
+  );
+}
+
 const TASK_SECURITY_PAGE_SIZE = 5;
 
 export function OverviewTab({ taskId }: { taskId: string }) {
@@ -2307,6 +2385,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               </div>
               {billedTokens !== null && (
                 <Progress value={Math.min(100, (billedTokens / tokenLimit) * 100)} aria-hidden="true" />
+              )}
+              {task?.status === "paused" && (
+                <RaiseTaskTokenLimit
+                  key={`${taskId}:${tokenLimit}`}
+                  taskId={taskId}
+                  current={tokenLimit}
+                  used={billedTokens}
+                  onSaved={(limit) =>
+                    setTask((prev) =>
+                      prev?.id === taskId && prev.token_limit === tokenLimit ? { ...prev, token_limit: limit } : prev,
+                    )
+                  }
+                />
               )}
             </div>
           )}

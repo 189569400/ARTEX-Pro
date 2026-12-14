@@ -402,6 +402,43 @@ ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&
 			if state != db.NotifyStateSent {
 				t.Fatalf("投递状态 %q，期望 %q", state, db.NotifyStateSent)
 			}
+			if tc.rejected == errTaskTokenLimitReached {
+				path := "/api/tasks/" + dto.ID + "/token-limit"
+				update := `{"expected_token_limit":1000,"token_limit":2000}`
+				results := make(chan int, 2)
+				for range 2 {
+					go func() { results <- f.request(http.MethodPut, path, update).Code }()
+				}
+				first, second := <-results, <-results
+				if !(first == http.StatusOK && second == http.StatusConflict || first == http.StatusConflict && second == http.StatusOK) {
+					t.Fatalf("并发调额应仅成功一次，实际 %d 和 %d", first, second)
+				}
+				updated, err := f.pg.GetTask(id)
+				if err != nil || updated == nil || !updated.Paused || updated.TokenLimit != 2000 ||
+					!task.lifecycleSnapshot().Paused || !s.engine.IsPaused(dto.ID) || taskDTO(task, "paused").TokenLimit != 2000 {
+					t.Fatalf("调额应保持原任务暂停并同步新上限: %v", err)
+				}
+				if remaining, enabled, err := s.taskTokenBudgetRemaining(dto.ID); err != nil || !enabled || remaining != 1000 {
+					t.Fatalf("调额后应保留累计用量，剩余 %d: %v", remaining, err)
+				}
+				if _, err := s.applyTaskControl(task, "resume"); err != nil || task.lifecycleSnapshot().Paused {
+					t.Fatalf("调额后手动继续失败: %v", err)
+				}
+				if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
+					t.Fatalf("再次调用失败: %v", err)
+				}
+				total, err := f.pg.TaskLLMTokenTotal(dto.ID)
+				if err != nil || total != 2000 || !task.lifecycleSnapshot().Paused || provider.calls != 2 {
+					t.Fatalf("第二次触顶应再次暂停，用量 %d，调用 %d 次: %v", total, provider.calls, err)
+				}
+				f.deliver(t, channelID, "")
+				if hook.count() != 2 {
+					t.Fatalf("两次独立暂停各应投递一次，实际 %d 次", hook.count())
+				}
+				if !strings.Contains(markdownText(t, hook.last(t)), "达到设置上限 2000") {
+					t.Fatal("第二次暂停通知未包含新上限")
+				}
+			}
 		})
 	}
 }

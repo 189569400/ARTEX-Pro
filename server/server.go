@@ -1068,6 +1068,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/constraints/preview-ports", s.previewConstraintPorts)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/run-window", s.updateTaskRunWindow)
+	mux.HandleFunc("PUT /api/tasks/{id}/token-limit", s.raiseTaskTokenLimit)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
@@ -1997,7 +1998,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] task_id=%s 创建成功 exploration_id=%d token_limit=%d timeout_seconds=%d profiles=%d intercept_rules=%d",
-		t.ID, t.ExpID, t.TokenLimit, req.TimeoutSeconds, len(req.LLMProfileIDs), len(interceptRules))
+		t.ID, t.ExpID, t.currentTokenLimit(), req.TimeoutSeconds, len(req.LLMProfileIDs), len(interceptRules))
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
