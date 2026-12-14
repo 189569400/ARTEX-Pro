@@ -117,6 +117,80 @@ func TestTargetHoneypotDiverseReviewedCasesPrefersDifferentSourceTasks(t *testin
 	}
 }
 
+func TestTargetHoneypotDiverseReviewedCasesPrefersDistinctBehaviorAcrossTasks(t *testing.T) {
+	ranked := []rankedTargetHoneypotReviewedCase{
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 100, order: 0, sourceTaskID: 11, behaviorKeys: []string{"http:shared"}},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 99, order: 1, sourceTaskID: 12, behaviorKeys: []string{"http:shared"}},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 98, order: 2, sourceTaskID: 13, behaviorKeys: []string{"http:shared"}},
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 97, order: 3, sourceTaskID: 14, behaviorKeys: []string{"http:distinct"}},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 96, order: 4, sourceTaskID: 15, behaviorKeys: []string{"http:other"}},
+	}
+
+	got := targetHoneypotDiverseReviewedCases(ranked)
+	if len(got) != targetHoneypotReviewedCaseLimit {
+		t.Fatalf("selected %d cases, want %d: %+v", len(got), targetHoneypotReviewedCaseLimit, got)
+	}
+	for index, expectedTaskID := range []int64{11, 12, 14} {
+		if got[index].sourceTaskID != expectedTaskID {
+			t.Fatalf("case %d source task=%d, want=%d: %+v", index, got[index].sourceTaskID, expectedTaskID, got)
+		}
+	}
+}
+
+func TestTargetHoneypotDiverseReviewedCasesKeepsNewProtocolBehavior(t *testing.T) {
+	ranked := []rankedTargetHoneypotReviewedCase{
+		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 100, order: 0, sourceTaskID: 21, behaviorKeys: []string{"http:shared"}},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 99, order: 1, sourceTaskID: 22, behaviorKeys: []string{"http:shared"}},
+		{item: targetHoneypotReviewedCase{Label: "normal"}, score: 98, order: 2, sourceTaskID: 23, behaviorKeys: []string{"http:shared", "tcp:new"}},
+	}
+
+	got := targetHoneypotDiverseReviewedCases(ranked)
+	if len(got) != len(ranked) || got[2].sourceTaskID != 23 {
+		t.Fatalf("case adding a distinct protocol behavior was discarded: %+v", got)
+	}
+}
+
+func TestTargetHoneypotReviewedBehaviorKeysIgnoreEndpointPort(t *testing.T) {
+	feature := &targetHoneypotHTTPFeatureSnapshot{
+		ResponseStatus: 404, ResponseHeaderNames: []string{"content-type", "server"},
+		ResponseHeaderValueShapesSHA256: []string{"header-shape"}, ResponseContentType: "text/plain",
+		ResponseBodyStructureSHA256: "body-structure", ResponseTextShapeSHA256: "text-shape",
+	}
+	first, err := json.Marshal([]targetHoneypotFeatureVector{{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion, Source: "worker", Signal: "service_observation",
+		Endpoint: targetHoneypotFeatureEndpoint{Port: 80, Scheme: "http"}, HTTP: feature,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := json.Marshal([]targetHoneypotFeatureVector{{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion, Source: "detector", Signal: "interaction_trap",
+		Endpoint: targetHoneypotFeatureEndpoint{Port: 8443, Scheme: "https"}, HTTP: feature,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstKeys := targetHoneypotReviewedBehaviorKeys(first)
+	secondKeys := targetHoneypotReviewedBehaviorKeys(second)
+	if len(firstKeys) != 1 || strings.Join(firstKeys, ",") != strings.Join(secondKeys, ",") {
+		t.Fatalf("same port-independent HTTP behavior produced different keys: first=%v second=%v", firstKeys, secondKeys)
+	}
+}
+
+func TestTargetHoneypotReviewedBehaviorKeysKeepTLSOnlyObservations(t *testing.T) {
+	snapshots, err := json.Marshal([]targetHoneypotFeatureVector{{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion,
+		TCP:           &targetHoneypotTCPFeatureSnapshot{TLSVersion: "TLS1.3", TLSALPN: "h2"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := targetHoneypotReviewedBehaviorKeys(snapshots)
+	if len(keys) != 1 || !strings.HasPrefix(keys[0], "tcp:") {
+		t.Fatalf("TLS-only behavior did not produce a TCP diversity key: %v", keys)
+	}
+}
+
 func TestTargetHoneypotDiverseReviewedCasesFillsWhenOnlyOneSourceTaskExists(t *testing.T) {
 	ranked := []rankedTargetHoneypotReviewedCase{
 		{item: targetHoneypotReviewedCase{Label: "honeypot"}, score: 100, order: 0, sourceTaskID: 21},

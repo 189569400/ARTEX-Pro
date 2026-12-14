@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v55"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v56"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                 = 4 * time.Minute
@@ -200,6 +200,7 @@ type rankedTargetHoneypotReviewedCase struct {
 	score        int
 	order        int
 	sourceTaskID int64
+	behaviorKeys []string
 }
 
 const targetHoneypotReviewedCaseLimit = 3
@@ -1743,6 +1744,7 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 		}
 		ranked = append(ranked, rankedTargetHoneypotReviewedCase{
 			item: item, score: score, order: index, sourceTaskID: reviewed.SourceTaskID,
+			behaviorKeys: targetHoneypotReviewedBehaviorKeys(reviewed.FeatureSnapshots),
 		})
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
@@ -1755,12 +1757,13 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 }
 
 func targetHoneypotDiverseReviewedCases(ranked []rankedTargetHoneypotReviewedCase) []targetHoneypotReviewedCase {
-	// A task is only a coarse source-diversity proxy; use distinct tasks first, then fill spare slots.
+	// Task and port-independent response features are both coarse diversity proxies.
 	result := make([]targetHoneypotReviewedCase, 0, targetHoneypotReviewedCaseLimit)
 	labelCounts := map[string]int{}
 	taskCounts := map[int64]int{}
+	behaviorCounts := map[string]map[string]int{}
 	selected := map[int]struct{}{}
-	appendCandidate := func(candidate rankedTargetHoneypotReviewedCase, allowTaskRepeat bool) {
+	appendCandidate := func(candidate rankedTargetHoneypotReviewedCase, allowTaskRepeat, allowBehaviorRepeat bool) {
 		if len(result) >= targetHoneypotReviewedCaseLimit || labelCounts[candidate.item.Label] >= 2 || candidate.sourceTaskID <= 0 {
 			return
 		}
@@ -1770,24 +1773,146 @@ func targetHoneypotDiverseReviewedCases(ranked []rankedTargetHoneypotReviewedCas
 		if !allowTaskRepeat && taskCounts[candidate.sourceTaskID] > 0 {
 			return
 		}
+		if !allowBehaviorRepeat {
+			if len(candidate.behaviorKeys) > 0 {
+				fullyCovered := true
+				for _, key := range candidate.behaviorKeys {
+					if behaviorCounts[key][candidate.item.Label] == 0 {
+						fullyCovered = false
+						break
+					}
+				}
+				if fullyCovered {
+					return
+				}
+			}
+		}
 		selected[candidate.order] = struct{}{}
 		candidate.item.sourceTaskID = candidate.sourceTaskID
 		result = append(result, candidate.item)
 		labelCounts[candidate.item.Label]++
 		taskCounts[candidate.sourceTaskID]++
+		for _, key := range candidate.behaviorKeys {
+			if behaviorCounts[key] == nil {
+				behaviorCounts[key] = map[string]int{}
+			}
+			behaviorCounts[key][candidate.item.Label]++
+		}
 	}
 	for _, candidate := range ranked {
-		appendCandidate(candidate, false)
+		appendCandidate(candidate, false, false)
 		if len(result) == targetHoneypotReviewedCaseLimit {
 			return result
 		}
 	}
 	for _, candidate := range ranked {
-		appendCandidate(candidate, true)
+		appendCandidate(candidate, true, false)
+		if len(result) == targetHoneypotReviewedCaseLimit {
+			return result
+		}
+	}
+	for _, candidate := range ranked {
+		appendCandidate(candidate, true, true)
 		if len(result) == targetHoneypotReviewedCaseLimit {
 			break
 		}
 	}
+	return result
+}
+
+func targetHoneypotReviewedBehaviorKeys(snapshotsJSON []byte) []string {
+	if len(snapshotsJSON) == 0 || len(snapshotsJSON) > targetHoneypotReviewedFeatureBytes {
+		return nil
+	}
+	var snapshots []json.RawMessage
+	if err := json.Unmarshal(snapshotsJSON, &snapshots); err != nil || len(snapshots) == 0 || len(snapshots) > targetHoneypotReviewedFeatureLimit {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(snapshots)*2)
+	add := func(kind string, value any) {
+		payload, err := json.Marshal(value)
+		if err != nil {
+			return
+		}
+		digest := sha256.Sum256(payload)
+		keys[kind+":"+hex.EncodeToString(digest[:])] = struct{}{}
+	}
+	for _, raw := range snapshots {
+		if len(raw) == 0 || len(raw) > targetHoneypotFeatureSnapshotBytes {
+			continue
+		}
+		var snapshot targetHoneypotFeatureVector
+		if err := json.Unmarshal(raw, &snapshot); err != nil ||
+			(snapshot.SchemaVersion < 1 || snapshot.SchemaVersion > targetHoneypotFeatureSchemaVersion) {
+			continue
+		}
+		if feature := snapshot.HTTP; feature != nil && (feature.ResponseStatus > 0 ||
+			len(feature.ResponseHeaderNames) > 0 || len(feature.ResponseHeaderValueShapesSHA256) > 0 ||
+			len(feature.SetCookieShapeSHA256) > 0 || feature.ResponseContentType != "" ||
+			feature.ResponseLocationPresent ||
+			feature.ResponseBodySHA256 != "" || feature.ResponseBodyStructureSHA256 != "" ||
+			len(feature.ResponseBodyStructureTokensSHA256) > 0 || feature.ResponseTextShapeSHA256 != "" ||
+			feature.ServerHeaderSHA256 != "" || feature.PoweredByHeaderSHA256 != "" ||
+			len(feature.AuthChallengeSchemes) > 0) {
+			identity := struct {
+				Status            int      `json:"status"`
+				HeaderNames       []string `json:"header_names,omitempty"`
+				HeaderValueShapes []string `json:"header_value_shapes,omitempty"`
+				CookieShapes      []string `json:"cookie_shapes,omitempty"`
+				ContentType       string   `json:"content_type,omitempty"`
+				Location          bool     `json:"location"`
+				BodySHA256        string   `json:"body_sha256,omitempty"`
+				BodyStructure     string   `json:"body_structure_sha256,omitempty"`
+				BodyTokens        []string `json:"body_structure_tokens_sha256,omitempty"`
+				TextShape         string   `json:"text_shape_sha256,omitempty"`
+				ServerHeader      string   `json:"server_header_sha256,omitempty"`
+				PoweredByHeader   string   `json:"powered_by_header_sha256,omitempty"`
+				AuthSchemes       []string `json:"auth_schemes,omitempty"`
+			}{
+				Status: feature.ResponseStatus, HeaderNames: feature.ResponseHeaderNames,
+				HeaderValueShapes: feature.ResponseHeaderValueShapesSHA256,
+				CookieShapes:      feature.SetCookieShapeSHA256, ContentType: feature.ResponseContentType,
+				Location: feature.ResponseLocationPresent, BodySHA256: feature.ResponseBodySHA256,
+				BodyStructure: feature.ResponseBodyStructureSHA256,
+				BodyTokens:    feature.ResponseBodyStructureTokensSHA256, TextShape: feature.ResponseTextShapeSHA256,
+				ServerHeader: feature.ServerHeaderSHA256, PoweredByHeader: feature.PoweredByHeaderSHA256,
+				AuthSchemes: feature.AuthChallengeSchemes,
+			}
+			add("http", identity)
+		}
+		if feature := snapshot.TCP; feature != nil && (feature.ResponseBytes > 0 || feature.ResponseSHA256 != "" ||
+			feature.ResponseShapeSHA256 != "" || feature.ResponseContentClass != "" ||
+			feature.ResponseLengthBucket != "" || feature.ResponseTermination != "" || feature.TLSVersion != "" ||
+			feature.TLSCipherSuite != "" || feature.TLSALPN != "" || feature.TLSCertSHA256 != "") {
+			identity := struct {
+				ProbeKind           string `json:"probe_kind,omitempty"`
+				RequestSent         *bool  `json:"application_request_sent,omitempty"`
+				ResponsePhase       string `json:"response_phase,omitempty"`
+				Termination         string `json:"response_termination,omitempty"`
+				ResponseSHA256      string `json:"response_sha256,omitempty"`
+				ResponseShapeSHA256 string `json:"response_shape_sha256,omitempty"`
+				ContentClass        string `json:"response_content_class,omitempty"`
+				LengthBucket        string `json:"response_length_bucket,omitempty"`
+				TLSVersion          string `json:"tls_version,omitempty"`
+				TLSCipherSuite      string `json:"tls_cipher_suite,omitempty"`
+				TLSALPN             string `json:"tls_alpn,omitempty"`
+				TLSCertSHA256       string `json:"tls_certificate_sha256,omitempty"`
+			}{
+				ProbeKind: feature.ProbeKind, RequestSent: feature.ApplicationRequestSent,
+				ResponsePhase: feature.ResponsePhase, Termination: feature.ResponseTermination,
+				ResponseSHA256: feature.ResponseSHA256, ResponseShapeSHA256: feature.ResponseShapeSHA256,
+				ContentClass: feature.ResponseContentClass, LengthBucket: feature.ResponseLengthBucket,
+				TLSVersion: feature.TLSVersion, TLSCipherSuite: feature.TLSCipherSuite,
+				TLSALPN: feature.TLSALPN, TLSCertSHA256: feature.TLSCertSHA256,
+			}
+			add("tcp", identity)
+		}
+	}
+	result := make([]string, 0, len(keys))
+	for key := range keys {
+		result = append(result, key)
+	}
+	sort.Strings(result)
 	return result
 }
 
