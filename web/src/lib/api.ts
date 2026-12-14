@@ -386,12 +386,13 @@ export const api = {
     http<Finding[]>(`/tasks/${encodeURIComponent(id)}/report-findings`, { signal }).then(arr),
   taskSecurityEvents: (
     id: string,
-    input: { page?: number; size?: number; environmentOnly?: boolean; search?: string; signal?: AbortSignal } = {},
+    input: { page?: number; size?: number; environmentOnly?: boolean; grouped?: boolean; search?: string; signal?: AbortSignal } = {},
   ) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
     const query = new URLSearchParams({ page: String(page), size: String(size) });
     if (input.environmentOnly) query.set("environment_only", "true");
+    if (input.grouped) query.set("grouped", "true");
     if (input.search?.trim()) query.set("q", input.search.trim());
     return http<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`, {
       signal: input.signal,
@@ -636,15 +637,37 @@ export const api = {
   // ---- 操作约束管理（总览）----
   // 本任务全部操作约束（allow/deny）。
   taskConstraints: (id: string) =>
-    get<{ constraints: TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((response) => ({
+    get<{
+      constraints: TaskConstraint[] | null;
+      port_summary?: string;
+      port_pending?: boolean;
+      inject_planner?: boolean;
+      inject_worker?: boolean;
+    }>(`/tasks/${id}/constraints`).then((response) => ({
+      ...response,
       constraints: arr(response.constraints),
     })),
-  // 新增约束（不通知 planner，下一轮规划自然读到）。
-  addConstraint: (id: string, text: string, kind: TaskConstraint["kind"]) =>
-    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind }),
+  previewConstraintPorts: (id: string, text: string) =>
+    post<{ state: "none" | "restricted"; allow: string[]; deny: string[] }>(
+      `/tasks/${id}/constraints/preview-ports`,
+      { text },
+    ),
+  addConstraint: (
+    id: string,
+    text: string,
+    kind: TaskConstraint["kind"],
+    enforcement: TaskConstraint["enforcement"] = "ai",
+  ) =>
+    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind, enforcement }),
   // 修改约束（文本 + allow/deny）。
-  updateConstraint: (id: string, constraintId: string, text: string, kind: TaskConstraint["kind"]) =>
-    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind }),
+  updateConstraint: (
+    id: string,
+    constraintId: string,
+    text: string,
+    kind: TaskConstraint["kind"],
+    enforcement: TaskConstraint["enforcement"] = "ai",
+  ) =>
+    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind, enforcement }),
   // 删除约束。
   deleteConstraint: (id: string, constraintId: string) =>
     del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),

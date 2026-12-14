@@ -532,11 +532,8 @@ export default function SystemSettingsPage() {
               操作约束注入
             </CardTitle>
             <CardDescription>
-              开启后，把每个任务的<b>操作约束</b>（在任务总览「操作约束」里维护的 allow/deny 条目）拼进对应 Agent
-              的系统提示，用来框定探索边界（如「仅测当前端口」「禁止爆破」）。
-              <br />
-              可分别控制注入到 <b>规划者（planner）</b>与 <b>执行者（worker）</b>
-              ；默认都开。切换即时生效（下一轮读取），无需重建 Agent。关闭后该 Agent 不再看到约束。
+              将任务总览中的 AI 约束与目标端口范围写入对应 Agent 的系统提示，下一轮生效。
+              关闭提示注入后，沙箱仍会校验目标端口和资产规则。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">

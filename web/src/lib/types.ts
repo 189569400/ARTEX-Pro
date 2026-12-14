@@ -682,6 +682,7 @@ export interface TaskGoal {
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {
   id: string;
+  enforcement?: "ai" | "target_port";
   kind: ConstraintKind;
   text: string;
   origin?: string;

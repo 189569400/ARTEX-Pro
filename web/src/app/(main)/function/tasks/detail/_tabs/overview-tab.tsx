@@ -42,6 +42,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
@@ -207,7 +208,6 @@ function securityEventDetail(event: TaskSecurityEvent): string {
   }
   if (event.rule_id) details.push(`规则：${event.rule_id}`);
   if (event.target_path) details.push(`路径：${event.target_path}`);
-  if (event.occurrence != null && event.occurrence > 1) details.push(`命中次数：${event.occurrence}`);
   return details.join(" · ");
 }
 
@@ -295,7 +295,10 @@ function TaskCollectionSearch({
   );
 }
 
-function TaskSecurityEventsCard({
+function TaskSecurityEvents({
+  grouped,
+  onGroupedChange,
+  error,
   events,
   search,
   page,
@@ -305,6 +308,9 @@ function TaskSecurityEventsCard({
   onPageChange,
   onSearch,
 }: {
+  grouped: boolean;
+  onGroupedChange: (value: boolean) => void;
+  error: string;
   events: TaskSecurityEvent[];
   page: number;
   size: number;
@@ -314,53 +320,57 @@ function TaskSecurityEventsCard({
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
 }) {
+  const groupSwitchId = React.useId();
   return (
-    <Card>
-      <CardHeader className="gap-3">
-        <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境安全事件
-        </CardTitle>
-        <div className="flex">
-          <TaskCollectionSearch search={search} placeholder="搜索被拦截的主机、端口或原因" onSearch={onSearch} />
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <TaskCollectionSearch search={search} placeholder="搜索主机、端口或原因" onSearch={onSearch} />
+        <label htmlFor={groupSwitchId} className="flex items-center gap-2 text-sm">
+          <Switch id={groupSwitchId} checked={grouped} onCheckedChange={onGroupedChange} aria-label="合并重复事件" />
+          合并重复事件
+        </label>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {grouped ? "按来源、级别、规则、目标和原因合并，展示最近一次记录。" : "按时间倒序展示每次事件。"}
+        共 {total} {grouped ? "组" : "条"}
+      </p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="min-h-5" role="status" aria-live="polite">
+        {loading && <p className="text-muted-foreground text-sm">正在加载安全事件，当前列表暂时保留。</p>}
+      </div>
+      {events.length === 0 && !loading && !error ? (
+        <p className="text-muted-foreground text-sm">
+          {search ? "没有匹配的安全审计记录。" : "暂无安全审计记录。"}
+        </p>
+      ) : events.length > 0 ? (
+        <div className="flex flex-col gap-2" aria-busy={loading}>
+          {events.map((event) => {
+            const badge = securityEventBadge(event);
+            return (
+              <div
+                key={event.id}
+                className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
+              >
+                <span className={badge.className}>{badge.label}</span>
+                <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
+                {grouped && <span className="font-medium text-xs">触发 {event.occurrence ?? 1} 次</span>}
+                <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
+                {event.intent_id != null && (
+                  <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
+                )}
+                <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
+                  {grouped && "最近 "}{securityEventTime(event.created_at)}
+                </time>
+                {securityEventDetail(event) && (
+                  <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
+                )}
+              </div>
+            );
+          })}
         </div>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        <div className="min-h-5" role="status" aria-live="polite">
-          {loading && <p className="text-muted-foreground text-sm">正在加载安全事件，当前列表暂时保留。</p>}
-        </div>
-        {events.length === 0 && !loading ? (
-          <p className="text-muted-foreground text-sm">
-            {search ? "没有匹配的执行环境安全事件。" : "尚未记录环境异常或熔断事件。"}
-          </p>
-        ) : events.length > 0 ? (
-          <div className="flex flex-col gap-2" aria-busy={loading}>
-            {events.map((event) => {
-              const badge = securityEventBadge(event);
-              return (
-                <div
-                  key={event.id}
-                  className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
-                >
-                  <span className={badge.className}>{badge.label}</span>
-                  <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
-                  <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
-                  {event.intent_id != null && (
-                    <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
-                  )}
-                  <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
-                    {securityEventTime(event.created_at)}
-                  </time>
-                  {securityEventDetail(event) && (
-                    <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
-      </CardContent>
-    </Card>
+      ) : null}
+      <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
+    </div>
   );
 }
 
@@ -1343,6 +1353,9 @@ const TASK_SECURITY_PAGE_SIZE = 5;
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
+  const [auditGrouped, setAuditGrouped] = React.useState(true);
+  const [auditError, setAuditError] = React.useState("");
+  const [constraintTab, setConstraintTab] = React.useState("rules");
   const [securityEventsSearch, setSecurityEventsSearch] = React.useState("");
   const [securityEventsPage, setSecurityEventsPage] = React.useState(0);
   const [securityEventsTotal, setSecurityEventsTotal] = React.useState(0);
@@ -1389,7 +1402,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
   // 约束管理：约束列表 + 新增表单 + 行内编辑状态。
-  const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
+  const [constraintInfo, setConstraintInfo] = React.useState<Awaited<ReturnType<typeof api.taskConstraints>>>();
+  const constraints = constraintInfo?.constraints ?? [];
+  const [conMode, setConMode] = React.useState<"ai" | "target_port">("ai");
+  const [constraintLoadError, setConstraintLoadError] = React.useState("");
+  const [preview, setPreview] = React.useState<Awaited<ReturnType<typeof api.previewConstraintPorts>>>();
   const [conText, setConText] = React.useState("");
   const [conKind, setConKind] = React.useState<TaskConstraint["kind"]>("deny");
   const [conBusy, setConBusy] = React.useState(false);
@@ -1456,16 +1473,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           page: securityEventsPage,
           size: TASK_SECURITY_PAGE_SIZE,
           environmentOnly: true,
+          grouped: auditGrouped,
           search: securityEventsSearch,
           signal: controller.signal,
         });
         if (cancelled) return;
+        setAuditError("");
         setSecurityEvents(response.events);
         setSecurityEventsTotal(response.total);
       } catch (reason) {
         if (cancelled) return;
-        if (!showLoading) return; // Background polling retries on the next interval.
-        toast.error(`安全事件加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
+        setAuditError(reason instanceof Error ? reason.message : "安全审计记录加载失败");
       } finally {
         loading = false;
         if (!cancelled && showLoading) setSecurityEventsLoading(false);
@@ -1473,13 +1491,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     };
 
     void refreshSecurityEvents(true);
-    const timer = setInterval(() => void refreshSecurityEvents(), 3000);
+    const timer = constraintTab === "audit" ? setInterval(() => void refreshSecurityEvents(), 3000) : undefined;
     return () => {
       cancelled = true;
       controller.abort();
       clearInterval(timer);
     };
-  }, [taskId, securityEventsPage, securityEventsSearch]);
+  }, [taskId, securityEventsPage, securityEventsSearch, auditGrouped, constraintTab]);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -1562,14 +1580,32 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const constraintRequest = React.useRef(0);
   const loadConstraints = React.useCallback(async () => {
+    const sequence = ++constraintRequest.current;
     try {
       const resp = await api.taskConstraints(taskId);
-      setConstraints(resp.constraints);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
+      if (sequence !== constraintRequest.current) return;
+      setConstraintInfo(resp);
+      setConstraintLoadError("");
+    } catch (error) {
+      if (sequence !== constraintRequest.current) return;
+      setConstraintLoadError(error instanceof Error ? error.message : "无法确认当前操作约束");
     }
   }, [taskId]);
+
+  const previewPorts = async () => {
+    setConBusy(true);
+    setConErr("");
+    setPreview(undefined);
+    try {
+      setPreview(await api.previewConstraintPorts(taskId, conText.trim()));
+    } catch (error) {
+      setConErr(error instanceof Error ? error.message : "端口提取失败");
+    } finally {
+      setConBusy(false);
+    }
+  };
 
   const addConstraint = async () => {
     const text = conText.trim();
@@ -1577,7 +1613,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setConBusy(true);
     setConErr("");
     try {
-      await api.addConstraint(taskId, text, conKind);
+      await api.addConstraint(taskId, text, conKind, conMode);
+      if (preview?.allow.length && preview.deny.length && conMode === "target_port") {
+        setPreview({ ...preview, [conKind]: [] });
+      } else {
+        setPreview(undefined);
+      }
       setConText("");
       await loadConstraints();
     } catch (e) {
@@ -1605,7 +1646,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setConBusy(true);
     setConErr("");
     try {
-      await api.updateConstraint(taskId, c.id, text, editConKind);
+      await api.updateConstraint(taskId, c.id, text, editConKind, c.enforcement);
       cancelEditConstraint();
       await loadConstraints();
     } catch (e) {
@@ -1616,11 +1657,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   };
 
   const removeConstraint = async (c: TaskConstraint) => {
-    setConstraints((prev) => prev.filter((x) => x.id !== c.id));
+    if (c.enforcement === "target_port" && !window.confirm("删除这条强制端口限制？下一次校验将使用其余规则。")) return;
+    setConBusy(true);
+    setConErr("");
     try {
       await api.deleteConstraint(taskId, c.id);
-    } catch {
-      await loadConstraints(); // 删除失败：重新拉取还原
+      await loadConstraints();
+    } catch (error) {
+      setConErr(error instanceof Error ? error.message : "删除失败");
+    } finally {
+      setConBusy(false);
     }
   };
 
@@ -1798,25 +1844,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
-      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEventsTotal > 0 || securityEventsSearch) && (
-        <TaskSecurityEventsCard
-          events={securityEvents}
-          search={securityEventsSearch}
-          page={securityEventsPage}
-          size={TASK_SECURITY_PAGE_SIZE}
-          total={securityEventsTotal}
-          loading={securityEventsLoading}
-          onPageChange={(page) => {
-            setSecurityEventsLoading(true);
-            setSecurityEventsPage(page);
-          }}
-          onSearch={(search) => {
-            setSecurityEventsLoading(true);
-            setSecurityEventsSearch(search);
-            setSecurityEventsPage(0);
-          }}
-        />
-      )}
       {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) ||
         targetHoneypotsAllTotal > 0 ||
         targetHoneypotsSearch) && (
@@ -1975,135 +2002,248 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* 操作约束管理：allow=允许 / deny=禁止。约束会在下一轮规划时注入 planner/worker 的系统
-          提示以框定探索边界（注入范围可在 系统设置 里按 planner/worker 开关）。改动不即时打断，
-          下一轮规划自然读到。 */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldAlertIcon className="size-4 text-amber-500" /> 操作约束
-            <span className="text-muted-foreground text-xs font-normal">
-              （框定 planner/worker 的探索边界，共 {constraints.length} 条；改动下一轮规划生效）
-            </span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <NativeSelect
-              size="sm"
-              value={conKind}
-              onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
-            >
-              <NativeSelectOption value="deny">禁止</NativeSelectOption>
-              <NativeSelectOption value="allow">允许</NativeSelectOption>
-            </NativeSelect>
-            <Input
-              className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="一条操作约束，如『仅测当前端口，不扫其他端口』"
-              value={conText}
-              onChange={(e) => setConText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addConstraint();
-              }}
-              disabled={conBusy}
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={conBusy || !conText.trim()}
-              onClick={() => void addConstraint()}
-            >
-              <PlusIcon className="size-3.5" /> 添加
-            </Button>
-            {conErr && <span className="text-xs text-red-500">{conErr}</span>}
-          </div>
-          {/* 约束列表 */}
-          {constraints.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              {constraints.map((c) =>
-                editingConId === c.id ? (
-                  <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
-                    <NativeSelect
-                      size="sm"
-                      value={editConKind}
-                      onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
-                    >
-                      <NativeSelectOption value="deny">禁止</NativeSelectOption>
-                      <NativeSelectOption value="allow">允许</NativeSelectOption>
-                    </NativeSelect>
-                    <Input
-                      className="h-7 min-w-56 flex-1 text-sm"
-                      value={editConText}
-                      onChange={(e) => setEditConText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditConstraint(c);
-                        if (e.key === "Escape") cancelEditConstraint();
-                      }}
-                      disabled={conBusy}
-                      autoFocus
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy || !editConText.trim()}
-                      onClick={() => void saveEditConstraint(c)}
-                    >
-                      <CheckIcon className="size-3.5 text-emerald-500" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={cancelEditConstraint}
-                    >
-                      <XIcon className="size-3.5" />
-                    </Button>
-                  </div>
-                ) : (
-                  <div key={c.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                        c.kind === "allow"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-red-500/15 text-red-600 dark:text-red-400"
-                      }`}
-                    >
-                      {c.kind === "allow" ? "允许" : "禁止"}
-                    </span>
-                    <span className="min-w-0 flex-1 break-words">{c.text}</span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => startEditConstraint(c)}
-                    >
-                      <PencilIcon className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => void removeConstraint(c)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  </div>
-                ),
+        <CardContent>
+          <Tabs value={constraintTab} onValueChange={setConstraintTab} className="gap-4">
+            <TabsList className="max-w-full">
+              <TabsTrigger value="rules">规则管理</TabsTrigger>
+              <TabsTrigger value="assets">资产规则</TabsTrigger>
+              <TabsTrigger value="audit">安全审计记录</TabsTrigger>
+            </TabsList>
+            <TabsContent value="rules" className="flex flex-col gap-3">
+              {constraintLoadError && <p role="alert" className="text-destructive">{constraintLoadError}</p>}
+              {constraintInfo && !constraintLoadError && (
+                <div className="space-y-1 rounded-md bg-muted/50 p-3 text-sm">
+                  <p className={constraintInfo.port_pending ? "break-words text-amber-700 dark:text-amber-400" : "break-words"}>
+                    <b>目标端口</b>　{constraintInfo.port_summary || "未设置额外端口限制，仍受资产及网络策略约束"}
+                  </p>
+                  <p className="text-muted-foreground text-xs">
+                    AI 约束依赖模型遵守，下一轮读取。Planner {constraintInfo.inject_planner === false ? "已关闭" : "已开启"}，
+                    Worker {constraintInfo.inject_worker === false ? "已关闭" : "已开启"}。
+                  </p>
+                </div>
               )}
-            </div>
-          ) : (
-            <p className="text-muted-foreground text-sm">
-              暂无操作约束。建任务时会自动从描述/目标抽取；也可在此手动增删改，用来框定「允许/禁止做哪些操作」。
-            </p>
-          )}
+              <p className="text-muted-foreground text-xs">
+                强制拦截在沙箱下次校验任务目标时生效。手动允许范围与已有范围取交集，禁止优先。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <NativeSelect
+                  size="sm"
+                  aria-label="约束执行方式"
+                  value={conMode}
+                  disabled={conBusy}
+                  onChange={(event) => {
+                    setPreview(undefined);
+                    setConMode(event.target.value === "target_port" ? "target_port" : "ai");
+                    setConText("");
+                    setConErr("");
+                  }}
+                >
+                  <NativeSelectOption value="ai">AI 约束</NativeSelectOption>
+                  <NativeSelectOption value="target_port">强制拦截 · 目标端口</NativeSelectOption>
+                </NativeSelect>
+                <NativeSelect
+                  aria-label="约束类型"
+                  disabled={conBusy}
+                  size="sm"
+                  value={conKind}
+                  onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
+                >
+                  <NativeSelectOption value="deny">禁止</NativeSelectOption>
+                  <NativeSelectOption value="allow">允许</NativeSelectOption>
+                </NativeSelect>
+                <Input
+                  className="h-7 min-w-56 flex-1 text-sm"
+                  aria-label="约束内容"
+                  placeholder={conMode === "ai" ? "用自然语言描述操作边界" : "输入端口或范围，如 80, 443, 8000-8010"}
+                  value={conText}
+                  onChange={(e) => {
+                    setPreview(undefined);
+                    setConText(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addConstraint();
+                  }}
+                  disabled={conBusy}
+                />
+                {conMode === "ai" && (
+                  <Button size="sm" variant="outline" disabled={conBusy || !conText.trim()} onClick={previewPorts}>
+                    提取端口
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={conBusy || !conText.trim() || (conMode === "target_port" && !constraintInfo)}
+                  onClick={() => void addConstraint()}
+                >
+                  <PlusIcon className="size-3.5" /> 添加
+                </Button>
+                {conErr && <span className="text-xs text-red-500">{conErr}</span>}
+              </div>
+              {preview && (
+                <div role="status" className="space-y-2 rounded-md border p-3 text-sm">
+                  {preview.state === "none" ? (
+                    <p>模型未提取到明确的端口限制。可补充说明或直接填写端口。</p>
+                  ) : (
+                    <>
+                      <p>请核对以下待保存的端口范围。选择一组填入表单后点击「添加」，多组需分别保存。</p>
+                      {(["deny", "allow"] as const).map((kind) =>
+                        preview[kind].length > 0 ? (
+                          <div key={kind} className="flex flex-wrap items-center gap-2">
+                            <span className="min-w-0 flex-1 break-words">
+                              {kind === "deny" ? "禁止" : "仅限"} {preview[kind].join(", ")}
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={conBusy}
+                              onClick={() => {
+                                setConKind(kind);
+                                setConMode("target_port");
+                                setConText(preview[kind].join(","));
+                                setConErr("");
+                              }}
+                            >
+                              {kind === "deny" ? "填入禁止端口" : "填入允许端口"}
+                            </Button>
+                          </div>
+                        ) : null,
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+              {/* 约束列表 */}
+              {constraints.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {constraints.map((c) =>
+                    editingConId === c.id ? (
+                      <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
+                        <NativeSelect
+                          size="sm"
+                          aria-label="编辑约束类型"
+                          value={editConKind}
+                          onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
+                        >
+                          <NativeSelectOption value="deny">禁止</NativeSelectOption>
+                          <NativeSelectOption value="allow">允许</NativeSelectOption>
+                        </NativeSelect>
+                        <Input
+                          className="h-7 min-w-56 flex-1 text-sm"
+                          aria-label="编辑约束内容"
+                          value={editConText}
+                          onChange={(e) => setEditConText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveEditConstraint(c);
+                            if (e.key === "Escape") cancelEditConstraint();
+                          }}
+                          disabled={conBusy}
+                          autoFocus
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy || !editConText.trim()}
+                          onClick={() => void saveEditConstraint(c)}
+                        >
+                          <CheckIcon className="size-3.5 text-emerald-500" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          onClick={cancelEditConstraint}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                        <span className="text-xs text-muted-foreground">
+                          {c.enforcement === "target_port" ? "强制拦截 · 目标端口" : "AI 约束"}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
+                            c.kind === "allow"
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-red-500/15 text-red-600 dark:text-red-400"
+                          }`}
+                        >
+                          {c.kind === "allow" ? "允许" : "禁止"}
+                        </span>
+                        <span className="min-w-0 flex-1 break-words">{c.text}</span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          aria-label="编辑约束"
+                          onClick={() => startEditConstraint(c)}
+                        >
+                          <PencilIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          aria-label="删除约束"
+                          onClick={() => void removeConstraint(c)}
+                        >
+                          <Trash2Icon className="size-3.5 text-red-500" />
+                        </Button>
+                      </div>
+                    ),
+                  )}
+                </div>
+              ) : (
+                <p className="text-muted-foreground text-sm">
+                  暂无额外规则。
+                </p>
+              )}
+            </TabsContent>
+            <TabsContent value="assets">
+              <TaskInterceptRulesCard taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="audit">
+              <TaskSecurityEvents
+                grouped={auditGrouped}
+                error={auditError}
+                onGroupedChange={(value) => {
+                  setAuditGrouped(value);
+                  setSecurityEventsPage(0);
+                  setSecurityEvents([]);
+                  setSecurityEventsLoading(true);
+                }}
+                events={securityEvents}
+                search={securityEventsSearch}
+                page={securityEventsPage}
+                size={TASK_SECURITY_PAGE_SIZE}
+                total={securityEventsTotal}
+                loading={securityEventsLoading}
+                onPageChange={(page) => {
+                  setSecurityEventsLoading(true);
+                  setSecurityEventsPage(page);
+                }}
+                onSearch={(search) => {
+                  if (search === securityEventsSearch && securityEventsPage === 0) return;
+                  setSecurityEventsLoading(true);
+                  setSecurityEventsSearch(search);
+                  setSecurityEventsPage(0);
+                }}
+              />
+            </TabsContent>
+          </Tabs>
         </CardContent>
       </Card>
-      <TaskInterceptRulesCard taskId={taskId} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -2491,8 +2631,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const load = React.useCallback(async () => {
     try {
       setRules(await api.taskInterceptRules(taskId));
-    } catch {
-      // 忽略瞬时错误
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "资产规则加载失败");
     }
   }, [taskId]);
 
@@ -2573,16 +2713,10 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
-          <span className="text-muted-foreground text-xs font-normal">
-            （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
-          </span>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
+        <p className="text-muted-foreground text-xs">
+          强制拦截 · 共 {rules.length} 条，仅本任务生效。先检查拦截规则，再检查允许列表。
+        </p>
         {/* 新增表单 */}
         <div className="flex flex-wrap items-center gap-2">
           <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
@@ -2724,7 +2858,6 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
         )}
-      </CardContent>
-    </Card>
+    </div>
   );
 }

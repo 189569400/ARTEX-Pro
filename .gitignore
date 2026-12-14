@@ -32,6 +32,7 @@ web/next-env.d.ts
 !/docs/2026-12-02-LLM异常暂停与通知.md
 !/docs/2026-12-05-任务蜜罐端点复核.md
 !/docs/2026-12-10-任务运行与归档.md
+!/docs/2026-12-14-操作约束与安全审计.md
 
 # os
 .DS_Store

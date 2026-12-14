@@ -3726,7 +3726,7 @@ function CreateTaskSheet({
                 沙箱隔离与蜜罐捕获对抗
               </label>
               <FieldDescription>
-                测试环境将在沙箱中运行，并审计执行环境安全事件、识别目标蜜罐资产。
+                测试环境将在沙箱中运行。拦截与异常可在任务总览的「操作约束」中查看。
                 {honeypotAvoidanceHint()}
               </FieldDescription>
             </Field>
