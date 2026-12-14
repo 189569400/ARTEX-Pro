@@ -51,7 +51,6 @@ type TaskDTO struct {
 	RunnerReleased      bool               `json:"runner_released,omitempty"`
 	Tokens              TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	TokenLimit          int64              `json:"token_limit"`
-	TokenUsageReserved  int64              `json:"token_usage_reserved"`
 	GoalsTotal          int                `json:"goals_total"`
 	GoalsMet            int                `json:"goals_met"`
 	InFlight            int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）

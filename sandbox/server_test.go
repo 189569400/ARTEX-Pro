@@ -49,13 +49,23 @@ func (f *fakeResolver) SandboxMetrics(context.Context) (runner.SandboxMetrics, e
 
 type profileResolver struct {
 	*fakeResolver
-	profile runner.SandboxProfile
+	profile      runner.SandboxProfile
+	updateTaskID int64
+	updateCount  int
+	updateErr    error
 }
 
 func (f *profileResolver) EnsureWithProfile(_ context.Context, taskID int64, profile runner.SandboxProfile) (string, error) {
 	f.ensure = append(f.ensure, taskID)
 	f.profile = profile
 	return f.endpoint, nil
+}
+
+func (f *profileResolver) UpdateSandboxProfile(_ context.Context, taskID int64, profile runner.SandboxProfile) (bool, error) {
+	f.updateTaskID = taskID
+	f.updateCount++
+	f.profile = profile
+	return f.updateErr == nil, f.updateErr
 }
 
 func newSandboxServer(t *testing.T, resolver TaskRunnerResolver) (*runner.Signer, *Server) {
@@ -85,6 +95,38 @@ func TestSandboxServerPassesVerifiedProfileToRunnerResolver(t *testing.T) {
 	}
 	if endpoint != resolver.endpoint || len(resolver.ensure) != 1 || resolver.ensure[0] != 42 || resolver.profile != profile {
 		t.Fatalf("resolver endpoint=%q task=%v profile=%+v", endpoint, resolver.ensure, resolver.profile)
+	}
+}
+
+func TestSandboxServerAppliesOnlySignedSandboxProfile(t *testing.T) {
+	resolver := &profileResolver{fakeResolver: &fakeResolver{endpoint: "http://runner.invalid"}}
+	signer, gateway := newSandboxServer(t, resolver)
+	profile := runner.DefaultSandboxProfile()
+	profile.Revision = 12
+	profile.MemoryGiB = 3
+	capability, err := signer.IssueSandboxProfile(42, profile, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"capability": capability})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/tasks/profile", bytes.NewReader(body))
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Body.String() != "{\"applied\":true}\n" {
+		t.Fatalf("signed profile update status=%d body=%q", response.Code, response.Body.String())
+	}
+	if resolver.updateCount != 1 || resolver.updateTaskID != 42 || resolver.profile != profile {
+		t.Fatalf("profile update task=%d count=%d profile=%+v", resolver.updateTaskID, resolver.updateCount, resolver.profile)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/v1/tasks/profile", bytes.NewReader([]byte(`{"capability":"invalid"}`)))
+	response = httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized || resolver.updateCount != 1 {
+		t.Fatalf("unsigned update status=%d updateCount=%d", response.Code, resolver.updateCount)
 	}
 }
 

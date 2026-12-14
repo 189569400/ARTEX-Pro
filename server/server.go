@@ -81,6 +81,8 @@ type Server struct {
 	// antiHoneypotMu serializes the policy switch with task creation. A task must
 	// never snapshot the enabled policy after its runner readiness check was skipped.
 	antiHoneypotMu sync.Mutex
+	// sandboxProfileMu orders persisted revisions and live Runner updates.
+	sandboxProfileMu sync.Mutex
 
 	targetHoneypotFactLocksMu    sync.Mutex
 	targetHoneypotFactLocks      map[int64]*targetHoneypotFactLock
@@ -506,31 +508,10 @@ func validRunnerIntegritySignal(signal agent.RunnerIntegritySignal) bool {
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
-	uncertainUsageTasks := make(map[string]struct{})
-	usageReservationRecoveryFailed := false
-	if m.pg != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		taskIDs, err := m.pg.RecoverTaskLLMUsageReservations(ctx)
-		cancel()
-		if err != nil {
-			usageReservationRecoveryFailed = true
-			log.Printf("[task-token] 恢复未结算用量失败，启动时将暂停限额任务: %v", err)
-		} else {
-			for _, taskID := range taskIDs {
-				uncertainUsageTasks[taskID] = struct{}{}
-			}
-		}
-	}
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
-		_, hasUncertainUsage := uncertainUsageTasks[t.ID]
-		if t.currentTokenLimit() > 0 && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) &&
-			(hasUncertainUsage || usageReservationRecoveryFailed) {
-			s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
-			lifecycle = t.lifecycleSnapshot()
-		}
 		if lifecycle.Status == "stopping" {
 			s.goBackground(func() {
 				if _, err := s.stopTask(t); err != nil {
@@ -766,9 +747,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.WrapWithUsageObserverAndReservation(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (int64, func(), error) {
-			return s.admitTaskTokenCallWithReservation(ctx, taskID, req)
-		})
+		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -918,9 +897,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if p == nil {
 		return nil, agent.Config{}, false
 	}
-	prov = llmrec.WrapWithUsageObserverAndReservation(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string, req *llm.CompletionRequest) (int64, func(), error) {
-		return s.admitTaskTokenCallWithReservation(ctx, taskID, req)
-	})
+	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
 	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
@@ -2287,11 +2264,6 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
 			} else {
 				dto.Tokens = tokenTotalDTO(usage)
-			}
-			if reserved, reserveErr := pg.TaskLLMTokenReservationTotal(r.Context(), t.ID); reserveErr != nil {
-				log.Printf("[tasks] token reservation task=%s: %v", t.ID, reserveErr)
-			} else {
-				dto.TokenUsageReserved = reserved
 			}
 		}
 		if dto.Status == "paused" || db.IsTaskStopState(dto.Status) {
@@ -4202,6 +4174,7 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // agents (applyLLM) so the new proxy/traffic-tools/prompt state takes hold — when
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+	var sandboxProfileApply *agent.SandboxProfileApplyResult
 	var req struct {
 		TrafficCapture      *bool `json:"traffic_capture"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
@@ -4247,13 +4220,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		encoded, err := json.Marshal(req.SandboxProfile)
+		var err error
+		sandboxProfileApply, err = s.saveSandboxProfile(r.Context(), *req.SandboxProfile)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "沙箱配置序列化失败")
-			return
-		}
-		if err := s.m.pg.SetSetting(settingSandboxProfile, string(encoded)); err != nil {
-			writeErr(w, http.StatusInternalServerError, "保存沙箱配置失败")
+			writeErr(w, http.StatusInternalServerError, "保存沙箱配置失败: "+err.Error())
 			return
 		}
 	}
@@ -4428,7 +4398,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, 200, s.settingsPayload())
+	payload := s.settingsPayload()
+	if sandboxProfileApply != nil {
+		payload["sandbox_profile_apply"] = sandboxProfileApply
+	}
+	writeJSON(w, 200, payload)
 }
 
 // testWebSearch runs a real "test" search with the given (or currently saved)

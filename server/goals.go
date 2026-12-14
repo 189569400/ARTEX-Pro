@@ -124,18 +124,6 @@ func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	if t != nil && t.currentTokenLimit() > 0 && s.m.pg != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		release, gateErr := s.acquireTaskTokenGate(ctx, t.ID)
-		if gateErr != nil {
-			return false, fmt.Errorf("等待任务 Token 用量结算失败: %w", gateErr)
-		}
-		defer release()
-		if recoverErr := s.m.pg.RecoverTaskLLMUsageReservation(ctx, t.ID); recoverErr != nil {
-			return false, fmt.Errorf("恢复未结算的任务 Token 用量失败: %w", recoverErr)
-		}
-	}
 	return s.admitTaskWhen(t, "resume", true)
 }
 

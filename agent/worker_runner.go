@@ -172,14 +172,27 @@ func (HardenedHostWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.Cor
 // The command request receives only a short-lived single-use capability signed
 // by the control plane; no control-plane credential is sent to the Runner.
 type RemoteWorkerCommandRunner struct {
-	client     *runner.Client
-	artifactMu sync.Mutex
-	profileMu  sync.RWMutex
-	profileFn  func() runner.SandboxProfile
-	profiles   map[int64]runner.SandboxProfile
+	client         *runner.Client
+	artifactMu     sync.Mutex
+	profileApplyMu sync.Mutex
+	profileMu      sync.RWMutex
+	profileFn      func() runner.SandboxProfile
+	profiles       map[int64]runner.SandboxProfile
 
 	integrityMu      sync.RWMutex
 	integrityHandler func(RunnerIntegritySignal)
+}
+
+type SandboxProfileTaskApplyResult struct {
+	TaskID int64  `json:"task_id"`
+	Error  string `json:"error,omitempty"`
+}
+
+type SandboxProfileApplyResult struct {
+	Revision int64                           `json:"revision"`
+	Applied  []int64                         `json:"applied_task_ids"`
+	Pending  []int64                         `json:"pending_task_ids"`
+	Failed   []SandboxProfileTaskApplyResult `json:"failed_tasks"`
 }
 
 func NewRemoteWorkerCommandRunner(client *runner.Client) (*RemoteWorkerCommandRunner, error) {
@@ -202,34 +215,87 @@ func (r *RemoteWorkerCommandRunner) clientForRun(taskID int64) (*runner.Client, 
 	if r == nil || r.client == nil {
 		return nil, runner.SandboxProfile{}, fmt.Errorf("runner client is unavailable")
 	}
-	r.profileMu.RLock()
-	provider := r.profileFn
-	profile, exists := r.profiles[taskID]
-	r.profileMu.RUnlock()
-	if provider == nil {
-		return r.client, runner.DefaultSandboxProfile(), nil
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
+	profile, err := r.currentSandboxProfile()
+	if err != nil {
+		return nil, runner.SandboxProfile{}, err
 	}
-	if !exists {
-		profile = provider()
-		if err := profile.Validate(); err != nil {
-			return nil, runner.SandboxProfile{}, err
-		}
-		r.profileMu.Lock()
-		if r.profiles == nil {
-			r.profiles = make(map[int64]runner.SandboxProfile)
-		}
-		if cached, ok := r.profiles[taskID]; ok {
-			profile = cached
-		} else {
-			r.profiles[taskID] = profile
-		}
-		r.profileMu.Unlock()
+	r.profileMu.Lock()
+	if r.profiles == nil {
+		r.profiles = make(map[int64]runner.SandboxProfile)
 	}
+	r.profiles[taskID] = profile
+	r.profileMu.Unlock()
 	client, err := r.client.WithSandboxProfile(profile)
 	if err != nil {
 		return nil, runner.SandboxProfile{}, err
 	}
 	return client, profile, nil
+}
+
+func (r *RemoteWorkerCommandRunner) currentSandboxProfile() (runner.SandboxProfile, error) {
+	r.profileMu.RLock()
+	provider := r.profileFn
+	r.profileMu.RUnlock()
+	profile := runner.DefaultSandboxProfile()
+	if provider != nil {
+		profile = provider()
+	}
+	if err := profile.Validate(); err != nil {
+		return runner.SandboxProfile{}, err
+	}
+	return profile, nil
+}
+
+func (r *RemoteWorkerCommandRunner) PersistAndApplySandboxProfile(ctx context.Context, profile runner.SandboxProfile, persist func() error) (SandboxProfileApplyResult, error) {
+	if r == nil || r.client == nil {
+		return SandboxProfileApplyResult{}, fmt.Errorf("runner client is unavailable")
+	}
+	if persist == nil {
+		return SandboxProfileApplyResult{}, fmt.Errorf("sandbox profile persistence is required")
+	}
+	if err := profile.Validate(); err != nil {
+		return SandboxProfileApplyResult{}, err
+	}
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
+	if err := persist(); err != nil {
+		return SandboxProfileApplyResult{}, err
+	}
+	return r.applySandboxProfileLocked(ctx, profile), nil
+}
+
+func (r *RemoteWorkerCommandRunner) applySandboxProfileLocked(ctx context.Context, profile runner.SandboxProfile) SandboxProfileApplyResult {
+	result := SandboxProfileApplyResult{Revision: profile.Revision, Applied: []int64{}, Pending: []int64{}, Failed: []SandboxProfileTaskApplyResult{}}
+	r.profileMu.RLock()
+	taskIDs := make([]int64, 0, len(r.profiles))
+	for taskID := range r.profiles {
+		taskIDs = append(taskIDs, taskID)
+	}
+	r.profileMu.RUnlock()
+	for _, taskID := range taskIDs {
+		client, err := r.client.WithSandboxProfile(profile)
+		applied := false
+		if err == nil {
+			applied, err = client.ApplySandboxProfile(ctx, taskID, profile)
+		}
+		if err != nil {
+			result.Failed = append(result.Failed, SandboxProfileTaskApplyResult{TaskID: taskID, Error: err.Error()})
+			continue
+		}
+		r.profileMu.Lock()
+		if current, exists := r.profiles[taskID]; exists && current.Revision <= profile.Revision {
+			r.profiles[taskID] = profile
+		}
+		r.profileMu.Unlock()
+		if applied {
+			result.Applied = append(result.Applied, taskID)
+		} else {
+			result.Pending = append(result.Pending, taskID)
+		}
+	}
+	return result
 }
 
 func (r *RemoteWorkerCommandRunner) BashEnv(WorkerCommandRun) []string { return nil }
@@ -239,6 +305,8 @@ func (r *RemoteWorkerCommandRunner) RevokeTask(ctx context.Context, taskID int64
 }
 
 func (r *RemoteWorkerCommandRunner) CloseTask(ctx context.Context, taskID int64) error {
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
 	err := r.client.CloseTask(ctx, taskID)
 	if err == nil {
 		r.clearSandboxProfile(taskID)
@@ -247,6 +315,8 @@ func (r *RemoteWorkerCommandRunner) CloseTask(ctx context.Context, taskID int64)
 }
 
 func (r *RemoteWorkerCommandRunner) CloseTaskWithCause(ctx context.Context, taskID int64, cause string) error {
+	r.profileApplyMu.Lock()
+	defer r.profileApplyMu.Unlock()
 	err := r.client.CloseTaskWithCause(ctx, taskID, cause)
 	if err == nil {
 		r.clearSandboxProfile(taskID)

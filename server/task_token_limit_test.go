@@ -50,59 +50,7 @@ func TestValidTaskTokenLimitMatchesJavaScriptIntegerRange(t *testing.T) {
 	}
 }
 
-func TestFitTaskLLMRequestToTokenBudget(t *testing.T) {
-	t.Parallel()
-	baseRequest := llm.CompletionRequest{
-		System:   []string{"system instruction"},
-		Messages: []llm.Message{llm.UserText(strings.Repeat("request content ", 40))},
-	}
-	inputReserve := taskLLMInputTokenReserve(&baseRequest)
-	if inputReserve <= 0 {
-		t.Fatalf("input reserve=%d, want positive estimate plus safety margin", inputReserve)
-	}
-	tests := []struct {
-		name       string
-		configured int
-		remaining  int64 // total remaining budget, including this request's estimated input
-		want       int
-		fits       bool
-	}{
-		{name: "unset cap uses budget after reserving input", remaining: inputReserve + 900, want: 900, fits: true},
-		{name: "unset cap is bounded for a large budget", remaining: inputReserve + 20000, want: maxTaskLLMOutputTokens, fits: true},
-		{name: "larger cap is reduced after reserving input", configured: 4096, remaining: inputReserve + 1200, want: 1200, fits: true},
-		{name: "smaller cap is retained", configured: 256, remaining: inputReserve + 1200, want: 256, fits: true},
-		{name: "input estimate leaves no output budget", configured: 256, remaining: inputReserve, want: 256, fits: false},
-		{name: "zero remaining rejects request", configured: 256, want: 256, fits: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			request := baseRequest
-			request.MaxTokens = tt.configured
-			fits := fitTaskLLMRequestToTokenBudget(&request, tt.remaining)
-			if fits != tt.fits {
-				t.Fatalf("request fits=%t want %t", fits, tt.fits)
-			}
-			if request.MaxTokens != tt.want {
-				t.Fatalf("MaxTokens=%d want %d", request.MaxTokens, tt.want)
-			}
-		})
-	}
-}
-
-func TestTaskLLMRequestTokenReservationUsesInputAndOutputBounds(t *testing.T) {
-	request := llm.CompletionRequest{
-		System:   []string{"system instruction"},
-		Messages: []llm.Message{llm.UserText(strings.Repeat("request content ", 40))},
-	}
-	inputReserve := taskLLMInputTokenReserve(&request)
-	request.MaxTokens = maxTaskLLMOutputTokens
-
-	if got, want := taskLLMRequestTokenReservation(&request), inputReserve+maxTaskLLMOutputTokens; got != want {
-		t.Fatalf("reservation=%d want input reserve plus output cap %d", got, want)
-	}
-}
-
-func TestTaskTokenBudgetPausesBeforeRequestWhenInputCannotFit(t *testing.T) {
+func TestTaskTokenBudgetUsesOnlyRecordedUsageAndKeepsRequestUnchanged(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -119,11 +67,10 @@ func TestTaskTokenBudgetPausesBeforeRequestWhenInputCannotFit(t *testing.T) {
 	defer s.Close()
 
 	request := llm.CompletionRequest{
-		System: []string{"system prompt"}, Messages: []llm.Message{llm.UserText(strings.Repeat("request text ", 32))},
+		System: []string{"system prompt"}, Messages: []llm.Message{llm.UserText(strings.Repeat("request text ", 4096))},
 		MaxTokens: 512,
 	}
-	inputReserve := taskLLMInputTokenReserve(&request)
-	task, err := m.CreateTaskWithOptions("token budget preflight", "pause before an input cannot fit", db.TaskCreateOptions{TokenLimit: inputReserve})
+	task, err := m.CreateTaskWithOptions("token budget accounting", "count only recorded usage", db.TaskCreateOptions{TokenLimit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,29 +91,23 @@ func TestTaskTokenBudgetPausesBeforeRequestWhenInputCannotFit(t *testing.T) {
 	}()
 
 	release, err := s.admitTaskTokenCall(ctx, task.ID, &request)
-	if !errors.Is(err, errTaskTokenBudgetInsufficient) || release != nil {
-		t.Fatalf("admission release=%v err=%v, want preflight pause", release != nil, err)
+	if err != nil || release == nil {
+		t.Fatalf("admission release=%v err=%v, want call admitted below the actual-use limit", release != nil, err)
 	}
+	release()
 	if request.MaxTokens != 512 {
-		t.Fatalf("rejected request was modified: MaxTokens=%d", request.MaxTokens)
+		t.Fatalf("admission changed the request: MaxTokens=%d", request.MaxTokens)
 	}
+	if err := m.pg.InsertLLMUsage(&db.LLMUsage{TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 3, OutputTokens: 2, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	s.taskTokenUsageRecorded(task.ID, nil)
 	current, exists := m.Task(task.ID)
 	if !exists || !current.lifecycleSnapshot().Paused {
-		t.Fatalf("task was not paused before the request: task=%+v", current)
+		t.Fatalf("task was not paused after actual usage exceeded the limit: task=%+v", current)
 	}
-	var summary string
-	if err := m.pg.QueryRow(`SELECT snapshot->>'summary' FROM notification_events WHERE snapshot->>'task_id'=$1 ORDER BY id DESC LIMIT 1`, task.ID).Scan(&summary); err != nil {
-		t.Fatalf("read preflight notification: %v", err)
-	}
-	if !strings.Contains(summary, "发出请求前") {
-		t.Fatalf("notification does not explain that the provider call was withheld: %q", summary)
-	}
-	var usageRows int
-	if err := m.pg.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, task.ID).Scan(&usageRows); err != nil {
-		t.Fatalf("read task usage: %v", err)
-	}
-	if usageRows != 0 {
-		t.Fatalf("provider usage was recorded despite preflight rejection: rows=%d", usageRows)
+	if total, err := m.pg.TaskLLMTokenTotal(task.ID); err != nil || total != 5 {
+		t.Fatalf("actual usage total=%d err=%v, want 5", total, err)
 	}
 }
 
@@ -273,12 +214,15 @@ func TestRaisePausedTaskTokenLimitRejectsInvalidOrStaleChanges(t *testing.T) {
 		`{"token_limit":2000}`,
 		`{"expected_token_limit":1000,"token_limit":0}`,
 		`{"expected_token_limit":1000,"token_limit":999}`,
-		`{"expected_token_limit":1000,"token_limit":1356}`,
+		`{"expected_token_limit":1000,"token_limit":1100}`,
 		`{"expected_token_limit":1000,"token_limit":9007199254740992}`,
 	} {
 		if res := request(http.MethodPut, path, body); res.Code != http.StatusBadRequest {
 			t.Fatalf("非法调整返回 %d", res.Code)
 		}
+	}
+	if res := request(http.MethodPut, path, `{"expected_token_limit":1000,"token_limit":1101}`); res.Code != http.StatusOK {
+		t.Fatalf("刚好高于实际用量的上限调整返回 %d", res.Code)
 	}
 	id, err := parseTaskID(task.ID)
 	if err != nil {
@@ -288,11 +232,12 @@ func TestRaisePausedTaskTokenLimitRejectsInvalidOrStaleChanges(t *testing.T) {
 	if err := s.m.pg.SetStatus(id, "done"); err != nil {
 		t.Fatal(err)
 	}
-	if res := request(http.MethodPut, path, valid); res.Code != http.StatusConflict {
+	stale := `{"expected_token_limit":1101,"token_limit":2500}`
+	if res := request(http.MethodPut, path, stale); res.Code != http.StatusConflict {
 		t.Fatalf("过期调整返回 %d", res.Code)
 	}
 	stored, err := s.m.pg.GetTask(id)
-	if err != nil || stored == nil || stored.TokenLimit != 1000 || task.currentTokenLimit() != 1000 {
+	if err != nil || stored == nil || stored.TokenLimit != 1101 || task.currentTokenLimit() != 1101 {
 		t.Fatalf("调额失败后原上限应保留: %v", err)
 	}
 }

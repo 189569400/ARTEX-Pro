@@ -32,6 +32,10 @@ type taskRunnerProfileResolver interface {
 	EnsureWithProfile(context.Context, int64, runner.SandboxProfile) (string, error)
 }
 
+type taskRunnerProfileUpdater interface {
+	UpdateSandboxProfile(context.Context, int64, runner.SandboxProfile) (bool, error)
+}
+
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
 // implement the execution boundary. Production Supervisor deployments provide it.
 type TaskRunnerMetricsProvider interface {
@@ -140,6 +144,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	case "/v1/tasks/profile":
+		updater, ok := s.resolver.(taskRunnerProfileUpdater)
+		if !ok || claim.Sandbox == nil {
+			http.Error(w, "sandbox profile update is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		applied, err := updater.UpdateSandboxProfile(r.Context(), claim.TaskID, *claim.Sandbox)
+		if err != nil {
+			log.Printf("[sandbox] task %d resource update failed: %v", claim.TaskID, err)
+			http.Error(w, "sandbox profile update failed", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]bool{"applied": applied}); err != nil {
+			log.Printf("[sandbox] task %d profile update response failed: %v", claim.TaskID, err)
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -227,6 +247,8 @@ func pathMatchesOperation(path, operation string) bool {
 		return operation == runner.OperationRevokeTask
 	case "/v1/tasks/close":
 		return operation == runner.OperationCloseTask
+	case "/v1/tasks/profile":
+		return operation == runner.OperationUpdateSandboxProfile
 	default:
 		return false
 	}

@@ -1945,24 +1945,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   const tokenLimit = task?.id === taskId ? (task.token_limit ?? 0) : 0;
-  const billedTokens = task?.tokens ? task.tokens.input_tokens + task.tokens.output_tokens : null;
-  const reservedTokens = task?.id === taskId ? (task.token_usage_reserved ?? 0) : 0;
-  const budgetTokens = billedTokens === null ? null : billedTokens + reservedTokens;
+  const usedTokens = task?.tokens ? task.tokens.input_tokens + task.tokens.output_tokens : null;
   let tokenUsageLabel = "用量待确认";
   let tokenLimitMessage: string | null = null;
-  if (budgetTokens !== null) {
-    const billedLabel = billedTokens?.toLocaleString("zh-CN") ?? "0";
-    if (reservedTokens > 0) {
-      tokenUsageLabel = `已记账 ${billedLabel} + 未结算预留 ${reservedTokens.toLocaleString("zh-CN")}`;
-    } else {
-      tokenUsageLabel = `已记账 ${billedLabel}`;
-    }
-    if (budgetTokens >= tokenLimit) {
-      if (budgetTokens === tokenLimit) {
-        tokenLimitMessage = reservedTokens > 0 ? "额度已用尽（含未结算预留）" : "已达到上限";
-      } else {
-        tokenLimitMessage = `已超出 ${(budgetTokens - tokenLimit).toLocaleString("zh-CN")} 个 Token`;
-      }
+  if (usedTokens !== null) {
+    tokenUsageLabel = `已记账 ${usedTokens.toLocaleString("zh-CN")}`;
+    if (usedTokens >= tokenLimit) {
+      tokenLimitMessage = usedTokens === tokenLimit ? "已达到上限" : `已超出 ${(usedTokens - tokenLimit).toLocaleString("zh-CN")} 个 Token`;
     }
   }
   // token 合计（跨全部模型），用于卡片头部总览。
@@ -2452,20 +2441,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 </span>
                 {tokenLimitMessage && <span className="text-destructive font-medium">{tokenLimitMessage}</span>}
               </div>
-              {budgetTokens !== null && (
-                <Progress value={Math.min(100, (budgetTokens / tokenLimit) * 100)} aria-hidden="true" />
+              {usedTokens !== null && (
+                <Progress value={Math.min(100, (usedTokens / tokenLimit) * 100)} aria-hidden="true" />
               )}
-              {reservedTokens > 0 && (
-                <p className="text-muted-foreground text-xs">
-                  未结算预留是为避免重启后漏记模型调用而占用的额度，不代表已确认的实际用量。
-                </p>
-              )}
+              <p className="text-muted-foreground text-xs">
+                按 ARTEX 记录的输入与输出 Token 统计，缓存 Token 已包含在输入用量中；单次调用结束后核对并暂停。
+              </p>
               {task?.status === "paused" && (
                 <RaiseTaskTokenLimit
                   key={`${taskId}:${tokenLimit}`}
                   taskId={taskId}
                   current={tokenLimit}
-                  used={budgetTokens}
+                  used={usedTokens}
                   onSaved={(limit) =>
                     setTask((prev) =>
                       prev?.id === taskId && prev.token_limit === tokenLimit ? { ...prev, token_limit: limit } : prev,

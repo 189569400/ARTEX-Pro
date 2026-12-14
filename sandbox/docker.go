@@ -96,6 +96,8 @@ type DockerSupervisor struct {
 	closing         bool
 	endpoints       map[int64]string
 	knownContainers map[int64]string
+	profiles        map[int64]runner.SandboxProfile
+	desiredProfiles map[int64]runner.SandboxProfile
 	pendingCleanup  map[int64]string
 	expectedOrphans map[int64]string
 	metrics         map[int64]*sandboxTaskMetric
@@ -161,6 +163,8 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 		command:         command,
 		endpoints:       make(map[int64]string),
 		knownContainers: make(map[int64]string),
+		profiles:        make(map[int64]runner.SandboxProfile),
+		desiredProfiles: make(map[int64]runner.SandboxProfile),
 		pendingCleanup:  make(map[int64]string),
 		expectedOrphans: make(map[int64]string),
 		metrics:         make(map[int64]*sandboxTaskMetric),
@@ -367,6 +371,8 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 	delete(s.pendingCleanup, taskID)
 	delete(s.expectedOrphans, taskID)
 	delete(s.knownContainers, taskID)
+	delete(s.profiles, taskID)
+	delete(s.desiredProfiles, taskID)
 	s.pruneDestroyedMetricsLocked()
 	return nil
 }
@@ -417,6 +423,8 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 				delete(s.pendingCleanup, taskID)
 				delete(s.expectedOrphans, taskID)
 				delete(s.knownContainers, taskID)
+				delete(s.profiles, taskID)
+				delete(s.desiredProfiles, taskID)
 			}
 		}
 		s.mu.Unlock()
@@ -526,6 +534,8 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 		delete(s.pendingCleanup, taskID)
 		delete(s.expectedOrphans, taskID)
 		delete(s.knownContainers, taskID)
+		delete(s.profiles, taskID)
+		delete(s.desiredProfiles, taskID)
 	}
 	return errors.Join(failures...)
 }
@@ -632,6 +642,81 @@ func (s *DockerSupervisor) EnsureWithProfile(ctx context.Context, taskID int64, 
 	return s.ensure(ctx, taskID, &profile)
 }
 
+// UpdateSandboxProfile changes limits only on a tracked task Runner; it never
+// creates, replaces, or otherwise changes the task's execution boundary.
+func (s *DockerSupervisor) UpdateSandboxProfile(ctx context.Context, taskID int64, profile runner.SandboxProfile) (bool, error) {
+	if s == nil || s.command == nil {
+		return false, fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	if taskID <= 0 {
+		return false, fmt.Errorf("task id must be positive")
+	}
+	if err := profile.Validate(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false, fmt.Errorf("sandbox supervisor is closing")
+	}
+	if current, exists := s.desiredProfiles[taskID]; exists {
+		if profile.Revision < current.Revision {
+			return false, fmt.Errorf("sandbox profile revision is stale")
+		}
+		if profile.Revision == current.Revision && profile != current {
+			return false, fmt.Errorf("sandbox profile revision was reused with different limits")
+		}
+	}
+	s.desiredProfiles[taskID] = profile
+	if _, pending := s.pendingCleanup[taskID]; pending {
+		return false, fmt.Errorf("task sandbox cleanup is pending")
+	}
+	if s.knownContainers[taskID] == "" {
+		return false, nil
+	}
+	if err := s.applySandboxProfileLocked(ctx, taskID, profile); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *DockerSupervisor) applySandboxProfileLocked(ctx context.Context, taskID int64, profile runner.SandboxProfile) error {
+	sameProfile := false
+	if current, exists := s.profiles[taskID]; exists {
+		if profile.Revision < current.Revision {
+			return fmt.Errorf("sandbox profile revision is stale")
+		}
+		if profile.Revision == current.Revision {
+			if profile != current {
+				return fmt.Errorf("sandbox profile revision was reused with different limits")
+			}
+			sameProfile = true
+		}
+	}
+	name, err := s.sandboxName(taskID)
+	if err != nil {
+		return err
+	}
+	id, err := s.findTaskContainer(ctx, name, taskID)
+	if err != nil {
+		return err
+	}
+	if id == "" || id != s.knownContainers[taskID] {
+		return fmt.Errorf("task Runner identity changed during resource update")
+	}
+	if sameProfile {
+		return nil
+	}
+	memory := fmt.Sprintf("%dg", profile.MemoryGiB)
+	args := []string{"update", "--cpus", strconv.Itoa(profile.CPUCores), "--memory", memory, "--memory-swap", memory,
+		"--pids-limit", strconv.Itoa(profile.PIDs), id}
+	if _, err := s.command.Run(ctx, "docker", args...); err != nil {
+		return fmt.Errorf("update task Runner resource limits: %w", err)
+	}
+	s.profiles[taskID] = profile
+	return nil
+}
+
 func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *runner.SandboxProfile) (string, error) {
 	if s == nil || s.command == nil {
 		return "", fmt.Errorf("sandbox supervisor is unavailable")
@@ -647,7 +732,23 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 	if _, pending := s.pendingCleanup[taskID]; pending {
 		return "", fmt.Errorf("task sandbox cleanup is pending")
 	}
+	if profile != nil {
+		if current, exists := s.desiredProfiles[taskID]; exists {
+			if profile.Revision < current.Revision {
+				return "", fmt.Errorf("sandbox profile revision is stale")
+			}
+			if profile.Revision == current.Revision && *profile != current {
+				return "", fmt.Errorf("sandbox profile revision was reused with different limits")
+			}
+		}
+		s.desiredProfiles[taskID] = *profile
+	}
 	if endpoint := s.endpoints[taskID]; endpoint != "" {
+		if profile != nil {
+			if err := s.applySandboxProfileLocked(ctx, taskID, *profile); err != nil {
+				return "", err
+			}
+		}
 		// The gateway keeps registrations in memory, so a gateway restart can
 		// leave this cached Runner without an authorized egress identity.
 		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
@@ -660,6 +761,7 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 		return "", err
 	}
 	startedAt := time.Now()
+	started := false
 	id, err := s.findTaskContainer(ctx, name, taskID)
 	if err != nil {
 		return "", err
@@ -678,6 +780,14 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 			return "", err
 		}
 		id = sandbox.ContainerID
+		started = true
+	}
+	if profile != nil {
+		if started {
+			s.profiles[taskID] = *profile
+		} else if err := s.applySandboxProfileLocked(ctx, taskID, *profile); err != nil {
+			return "", err
+		}
 	}
 	networkName := s.cfg.Network
 	if s.taskNetworks != nil {
@@ -711,6 +821,8 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 			return "", fmt.Errorf("%w; clean up task sandbox: %w", inspectErr, err)
 		}
 		delete(s.knownContainers, taskID)
+		delete(s.profiles, taskID)
+		delete(s.desiredProfiles, taskID)
 		return "", inspectErr
 	}
 	s.endpoints[taskID] = endpoint

@@ -127,7 +127,18 @@ export default function SystemSettingsPage() {
       .setSettings({ sandbox_profile: profile })
       .then((s) => {
         apply(s);
-        toast.success("沙箱配置已保存，仅对新启动的 Runner 生效");
+        const result = s.sandbox_profile_apply;
+        const failed = result?.failed_tasks ?? [];
+        const applied = result?.applied_task_ids ?? [];
+        const pending = result?.pending_task_ids ?? [];
+        if (failed.length > 0) {
+          const taskIDs = failed.map((item) => item.task_id).filter((id) => id > 0).join("、");
+          toast.error(`配置已保存；${applied.length} 个活动 Runner 已更新，${pending.length} 个等待 Runner 启动，${failed.length} 个失败${taskIDs ? `（任务 ${taskIDs}）` : ""}。失败任务的新工具请求会在限额更新成功前被阻止。`);
+        } else if (applied.length > 0 || pending.length > 0) {
+          toast.success(`沙箱配置已保存；即时更新 ${applied.length} 个活动 Runner，${pending.length} 个任务会在 Runner 启动前应用`);
+        } else {
+          toast.success("沙箱配置已保存；当前没有活动 Runner，新配置会用于随后启动的任务");
+        }
       })
       .catch((e) => toast.error(`保存沙箱配置失败：${(e as Error).message}`))
       .finally(() => setSaving(false));
@@ -457,7 +468,7 @@ export default function SystemSettingsPage() {
                 沙箱资源与任务产物
               </CardTitle>
               <CardDescription>
-                为每个隔离 Runner 设置资源上限，并限制单个任务保留的证据文件。配置仅对新启动的 Runner 生效；运行中的任务不变。
+                保存后立即更新活动 Runner 的 CPU、内存和进程上限；任务产物配额也会按新值校验。更新失败的任务会显示出来，且新的工具请求不会按旧限额继续执行。
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-5">

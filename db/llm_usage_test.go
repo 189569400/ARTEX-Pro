@@ -62,7 +62,7 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 	}
 }
 
-func TestTaskLLMUsageReservationSettlesAndRecoversConservatively(t *testing.T) {
+func TestTaskLLMTokenTotalIgnoresLegacyReservations(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -115,8 +115,8 @@ func TestTaskLLMUsageReservationSettlesAndRecoversConservatively(t *testing.T) {
 	if err := d.SettleTaskLLMUsageReservation(ctx, partial, &LLMUsage{TaskID: taskID, InputTokens: 100, Status: "ok"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1000 {
-		t.Fatalf("partial usage plus reserve total=%d err=%v, want 1000", total, err)
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 350 {
+		t.Fatalf("partial actual usage total=%d err=%v, want 350 regardless of reserve", total, err)
 	}
 	if reserved, err := d.TaskLLMTokenReservationTotal(ctx, taskID); err != nil || reserved != 650 {
 		t.Fatalf("partial usage reserve=%d err=%v, want 650", reserved, err)
@@ -129,8 +129,8 @@ func TestTaskLLMUsageReservationSettlesAndRecoversConservatively(t *testing.T) {
 	if err := d.RecoverTaskLLMUsageReservation(ctx, taskID); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1500 {
-		t.Fatalf("recovered usage total=%d err=%v, want 1500", total, err)
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 350 {
+		t.Fatalf("recovered actual usage total=%d err=%v, want 350 regardless of reserve", total, err)
 	}
 	if reserved, err := d.TaskLLMTokenReservationTotal(ctx, taskID); err != nil || reserved != 1150 {
 		t.Fatalf("recovered reserve=%d err=%v, want 1150", reserved, err)
@@ -138,7 +138,7 @@ func TestTaskLLMUsageReservationSettlesAndRecoversConservatively(t *testing.T) {
 	if err := d.SettleTaskLLMUsageReservation(ctx, crashed, &LLMUsage{TaskID: taskID, InputTokens: 10, OutputTokens: 10, Status: "ok"}, true); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 1020 {
-		t.Fatalf("late successful settlement total=%d err=%v, want 1020", total, err)
+	if total, err := d.TaskLLMTokenTotalContext(ctx, taskID); err != nil || total != 370 {
+		t.Fatalf("late recorded usage total=%d err=%v, want 370", total, err)
 	}
 }

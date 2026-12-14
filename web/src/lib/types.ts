@@ -53,7 +53,6 @@ export interface Task {
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
   token_limit?: number; // 0/absent = unlimited
-  token_usage_reserved?: number; // 未结算模型调用预留量，不代表已确认的实际用量
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
@@ -1367,11 +1366,24 @@ export interface CyberspaceSearchConfig {
 }
 
 export interface SandboxProfile {
+  revision?: number;
   cpu_cores: number;
   memory_gib: number;
   pids: number;
   artifact_total_gib: number;
   artifact_max_files: number;
+}
+
+export interface SandboxProfileTaskApplyResult {
+  task_id: number;
+  error: string;
+}
+
+export interface SandboxProfileApplyResult {
+  revision: number;
+  applied_task_ids: number[];
+  pending_task_ids: number[];
+  failed_tasks: SandboxProfileTaskApplyResult[];
 }
 
 export interface Settings {
@@ -1417,6 +1429,7 @@ export interface Settings {
   anti_honeypot_runner_available?: boolean;
   honeypot_avoidance_metrics?: HoneypotAvoidanceMetrics;
   sandbox_profile?: SandboxProfile;
+  sandbox_profile_apply?: SandboxProfileApplyResult;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

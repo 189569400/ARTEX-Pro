@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,6 +74,42 @@ func TestStoreArtifactEnforcesTaskQuotaAndUniqueNames(t *testing.T) {
 	}
 }
 
+type artifactProfileChangingReader struct {
+	reader io.Reader
+	after  func()
+}
+
+func (r *artifactProfileChangingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 && r.after != nil {
+		r.after()
+		r.after = nil
+	}
+	return n, err
+}
+
+func TestStoreArtifactStopsWhenQuotaShrinksDuringCopy(t *testing.T) {
+	dir := t.TempDir()
+	limit := int64(4)
+	source := &artifactProfileChangingReader{
+		reader: bytes.NewReader([]byte("data")),
+		after:  func() { limit = 3 },
+	}
+	_, err := storeArtifactWithDynamicLimits(dir, "capture.bin", 4, source, func() (int64, int, error) {
+		return limit, 1, nil
+	}, nil)
+	if err == nil {
+		t.Fatal("artifact copy continued after the task quota was reduced below its size")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("quota rejection left partial artifacts: %v", entries)
+	}
+}
+
 func TestTaskArtifactsDirRequiresTaskWorkspace(t *testing.T) {
 	if got := taskArtifactsDir("", 12); got != "" {
 		t.Fatalf("empty workspace produced artifact directory %q", got)
@@ -82,7 +119,7 @@ func TestTaskArtifactsDirRequiresTaskWorkspace(t *testing.T) {
 	}
 }
 
-func TestRemoteRunnerSnapshotsSandboxProfilePerTask(t *testing.T) {
+func TestRemoteRunnerReadsLatestSandboxProfileForEachRun(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
 	if err != nil {
@@ -97,6 +134,7 @@ func TestRemoteRunnerSnapshotsSandboxProfilePerTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile := runner.DefaultSandboxProfile()
+	profile.Revision = 1
 	profileCalls := 0
 	remote.SetSandboxProfileProvider(func() runner.SandboxProfile {
 		profileCalls++
@@ -107,6 +145,7 @@ func TestRemoteRunnerSnapshotsSandboxProfilePerTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile.MemoryGiB = 4
+	profile.Revision = 2
 	_, sameTask, err := remote.clientForRun(12)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +154,7 @@ func TestRemoteRunnerSnapshotsSandboxProfilePerTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.MemoryGiB != 1 || sameTask.MemoryGiB != 1 || nextTask.MemoryGiB != 4 || profileCalls != 2 {
+	if first.Revision != 1 || first.MemoryGiB != 1 || sameTask.Revision != 2 || sameTask.MemoryGiB != 4 || nextTask.Revision != 2 || nextTask.MemoryGiB != 4 || profileCalls != 3 {
 		t.Fatalf("sandbox profile snapshots first=%+v same-task=%+v next-task=%+v provider-calls=%d", first, sameTask, nextTask, profileCalls)
 	}
 }

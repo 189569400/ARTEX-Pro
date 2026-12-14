@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -12,19 +11,13 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/sidequestion"
 )
 
-const (
-	minTaskTokenReserve    = 256
-	maxTaskLLMOutputTokens = 8192
-	maxExactTaskTokens     = 1<<53 - 1
-)
+const maxExactTaskTokens = 1<<53 - 1
 
 var (
-	errTaskTokenLimitReached       = errors.New("任务 Token 上限已达到，任务已自动暂停")
-	errTaskTokenUsageUnavailable   = errors.New("无法确认任务 Token 用量，任务已暂停")
-	errTaskTokenBudgetInsufficient = errors.New("剩余 Token 预算不足以容纳下一次请求，任务已自动暂停")
+	errTaskTokenLimitReached     = errors.New("任务 Token 上限已达到，任务已自动暂停")
+	errTaskTokenUsageUnavailable = errors.New("无法确认任务 Token 用量，任务已暂停")
 )
 
 func (t *Task) currentTokenLimit() int64 {
@@ -38,9 +31,7 @@ func validTaskTokenLimit(limit int64) bool {
 }
 
 func isTaskTokenBudgetError(err error) bool {
-	return errors.Is(err, errTaskTokenLimitReached) ||
-		errors.Is(err, errTaskTokenBudgetInsufficient) ||
-		errors.Is(err, errTaskTokenUsageUnavailable)
+	return errors.Is(err, errTaskTokenLimitReached) || errors.Is(err, errTaskTokenUsageUnavailable)
 }
 
 // Waiters retain the entry so one task cannot split across separate gates.
@@ -49,7 +40,7 @@ type taskTokenGateEntry struct {
 	refs int
 }
 
-func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request *llm.CompletionRequest) (func(), error) {
+func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, _ *llm.CompletionRequest) (func(), error) {
 	task, exists := s.m.Task(taskID)
 	if !exists || task.currentTokenLimit() <= 0 {
 		return nil, nil
@@ -59,123 +50,11 @@ func (s *Server) admitTaskTokenCall(ctx context.Context, taskID string, request 
 	if err != nil {
 		return nil, err
 	}
-	remaining, enabled, err := s.taskTokenBudgetRemaining(taskID)
-	if err != nil {
+	if _, _, err := s.taskTokenBudgetRemaining(taskID); err != nil {
 		release()
 		return nil, err
 	}
-	if enabled {
-		if !fitTaskLLMRequestToTokenBudget(request, remaining) {
-			used := task.currentTokenLimit() - remaining
-			if used < 0 {
-				used = 0
-			}
-			s.pauseTaskForTokenLimit(task, "token_budget_insufficient", used)
-			release()
-			return nil, errTaskTokenBudgetInsufficient
-		}
-	}
 	return release, nil
-}
-
-func (s *Server) admitTaskTokenCallWithReservation(ctx context.Context, taskID string, request *llm.CompletionRequest) (int64, func(), error) {
-	task, exists := s.m.Task(taskID)
-	if !exists || task.currentTokenLimit() <= 0 {
-		return 0, nil, nil
-	}
-	release, err := s.acquireTaskTokenGate(ctx, taskID)
-	if err != nil {
-		return 0, nil, err
-	}
-	remaining, enabled, err := s.taskTokenBudgetRemaining(taskID)
-	if err != nil {
-		release()
-		return 0, nil, err
-	}
-	if !enabled {
-		return 0, release, nil
-	}
-	if !fitTaskLLMRequestToTokenBudget(request, remaining) {
-		used := task.currentTokenLimit() - remaining
-		if used < 0 {
-			used = 0
-		}
-		s.pauseTaskForTokenLimit(task, "token_budget_insufficient", used)
-		release()
-		return 0, nil, errTaskTokenBudgetInsufficient
-	}
-	if s.m.pg == nil {
-		s.pauseTaskForTokenLimit(task, "token_usage_unavailable", 0)
-		release()
-		return 0, nil, errTaskTokenUsageUnavailable
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	reservationTokens := taskLLMRequestTokenReservation(request)
-	reservationID, err := s.m.pg.BeginTaskLLMUsageReservation(ctx, taskID, reservationTokens)
-	if err != nil {
-		s.pauseTaskForTokenLimit(task, "token_usage_unavailable", 0)
-		release()
-		return 0, nil, errTaskTokenUsageUnavailable
-	}
-	return reservationID, release, nil
-}
-
-func fitTaskLLMRequestToTokenBudget(request *llm.CompletionRequest, remaining int64) bool {
-	if request == nil || remaining <= 0 {
-		return false
-	}
-	inputReserve := taskLLMInputTokenReserve(request)
-	if inputReserve >= remaining {
-		return false
-	}
-	remaining -= inputReserve
-	maxInt := int64(^uint(0) >> 1)
-	if remaining > maxInt {
-		remaining = maxInt
-	}
-	limit := int(remaining)
-	if request.MaxTokens <= 0 {
-		request.MaxTokens = limit
-		if request.MaxTokens > maxTaskLLMOutputTokens {
-			request.MaxTokens = maxTaskLLMOutputTokens
-		}
-	} else if request.MaxTokens > limit {
-		request.MaxTokens = limit
-	}
-	return request.MaxTokens > 0
-}
-
-func taskLLMRequestTokenReservation(request *llm.CompletionRequest) int64 {
-	if request == nil || request.MaxTokens <= 0 {
-		return 0
-	}
-	inputReserve := taskLLMInputTokenReserve(request)
-	outputReserve := int64(request.MaxTokens)
-	maxInt64 := int64(^uint64(0) >> 1)
-	if inputReserve > maxInt64-outputReserve {
-		return maxInt64
-	}
-	return inputReserve + outputReserve
-}
-
-func taskLLMInputTokenReserve(request *llm.CompletionRequest) int64 {
-	if request == nil {
-		return 0
-	}
-	estimated := int64(sidequestion.EstimateInputTokens(*request))
-	if estimated < 0 {
-		return int64(^uint64(0) >> 1)
-	}
-	margin := estimated / 4
-	if margin < minTaskTokenReserve {
-		margin = minTaskTokenReserve
-	}
-	maxInt64 := int64(^uint64(0) >> 1)
-	if estimated > maxInt64-margin {
-		return maxInt64
-	}
-	return estimated + margin
 }
 
 func (s *Server) acquireTaskTokenGate(ctx context.Context, taskID string) (func(), error) {
@@ -273,13 +152,9 @@ func (s *Server) checkTaskResumeBudget(t *Task) error {
 	if limit <= 0 {
 		return nil
 	}
-	used, err := s.readTaskTokenUsage(t, limit)
+	_, err := s.readTaskTokenUsage(t, limit)
 	if err != nil {
 		return err
-	}
-	// 更短的请求仍可能适合剩余预算，只有任何请求都无法容纳时才拒绝继续。
-	if limit-used <= minTaskTokenReserve {
-		return errTaskTokenBudgetInsufficient
 	}
 	return nil
 }
@@ -336,8 +211,6 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	summary := "任务 Token 用量无法确认，已自动暂停。"
 	if errorKind == "token_limit_reached" {
 		summary = "任务已达到 Token 上限，已自动暂停。"
-	} else if errorKind == "token_budget_insufficient" {
-		summary = "Token 剩余额度不足以容纳下一次请求，任务已在发出请求前自动暂停。"
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary})
 	s.goBackground(s.reconcileConcurrency)
@@ -408,8 +281,8 @@ func (s *Server) savePausedTaskTokenLimit(ctx context.Context, id string, taskID
 	if err != nil || used < 0 {
 		return http.StatusServiceUnavailable, "无法读取任务用量，请稍后重试"
 	}
-	if limit-used <= minTaskTokenReserve {
-		return http.StatusBadRequest, fmt.Sprintf("新上限需覆盖已用量，并至少留出 %d 个 Token", minTaskTokenReserve+1)
+	if limit <= used {
+		return http.StatusBadRequest, "新上限必须高于已记账的实际 Token 用量"
 	}
 	changed, err := s.m.pg.RaisePausedTaskTokenLimit(ctx, taskID, expected, limit)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/wpsec/ARTEX-local/runner"
@@ -60,7 +61,7 @@ func (r *RemoteWorkerCommandRunner) artifactTool(run WorkerCommandRun) actool.Co
 			if strings.TrimSpace(request.FilePath) == "" {
 				return actool.Errorf("Error: file_path is required"), nil
 			}
-			client, profile, err := r.clientForRun(run.TaskID)
+			client, _, err := r.clientForRun(run.TaskID)
 			if err != nil {
 				return actool.Errorf("Error: isolated Runner artifact settings are invalid"), nil
 			}
@@ -85,7 +86,7 @@ func (r *RemoteWorkerCommandRunner) artifactTool(run WorkerCommandRun) actool.Co
 			if strings.TrimSpace(name) == "" {
 				name = filepath.Base(request.FilePath)
 			}
-			saved, err := storeArtifactWithLimits(run.ArtifactDir, name, stream.Size, int64(profile.ArtifactTotalGiB)<<30, profile.ArtifactMaxFiles, stream.Body)
+			saved, err := storeArtifactWithDynamicLimits(run.ArtifactDir, name, stream.Size, stream.Body, r.currentArtifactLimits, &r.profileApplyMu)
 			if err != nil {
 				return actool.Errorf("Error: artifact was not saved: " + err.Error()), nil
 			}
@@ -100,6 +101,20 @@ func storeArtifact(dir, requestedName string, size int64, source io.Reader) (sav
 }
 
 func storeArtifactWithLimits(dir, requestedName string, size, maxTotalBytes int64, maxFiles int, source io.Reader) (savedArtifact, error) {
+	return storeArtifactWithDynamicLimits(dir, requestedName, size, source, func() (int64, int, error) {
+		return maxTotalBytes, maxFiles, nil
+	}, nil)
+}
+
+func (r *RemoteWorkerCommandRunner) currentArtifactLimits() (int64, int, error) {
+	profile, err := r.currentSandboxProfile()
+	if err != nil {
+		return 0, 0, err
+	}
+	return int64(profile.ArtifactTotalGiB) << 30, profile.ArtifactMaxFiles, nil
+}
+
+func storeArtifactWithDynamicLimits(dir, requestedName string, size int64, source io.Reader, limits func() (int64, int, error), guard sync.Locker) (savedArtifact, error) {
 	if strings.TrimSpace(dir) == "" {
 		return savedArtifact{}, fmt.Errorf("task artifact directory is unavailable")
 	}
@@ -108,6 +123,13 @@ func storeArtifactWithLimits(dir, requestedName string, size, maxTotalBytes int6
 	}
 	if source == nil {
 		return savedArtifact{}, fmt.Errorf("artifact stream is unavailable")
+	}
+	if limits == nil {
+		return savedArtifact{}, fmt.Errorf("task artifact quota is unavailable")
+	}
+	maxTotalBytes, maxFiles, err := limits()
+	if err != nil {
+		return savedArtifact{}, fmt.Errorf("read task artifact quota: %w", err)
 	}
 	name := safeArtifactFilename(requestedName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -175,7 +197,10 @@ func storeArtifactWithLimits(dir, requestedName string, size, maxTotalBytes int6
 		}
 	}()
 	hash := sha256.New()
-	written, err := io.CopyN(io.MultiWriter(tmp, hash), source, size)
+	quotaWriter := &artifactQuotaWriter{
+		destination: io.MultiWriter(tmp, hash), limits: limits, existingBytes: total, existingFiles: count, expectedSize: size, guard: guard,
+	}
+	written, err := io.CopyN(quotaWriter, source, size)
 	if err != nil || written != size {
 		if err == nil {
 			err = io.ErrUnexpectedEOF
@@ -204,6 +229,33 @@ func storeArtifactWithLimits(dir, requestedName string, size, maxTotalBytes int6
 	}
 	committed = true
 	return savedArtifact{Name: name, Size: written, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+}
+
+type artifactQuotaWriter struct {
+	destination   io.Writer
+	limits        func() (int64, int, error)
+	existingBytes int64
+	existingFiles int
+	expectedSize  int64
+	guard         sync.Locker
+}
+
+func (w *artifactQuotaWriter) Write(p []byte) (int, error) {
+	if w.guard != nil {
+		w.guard.Lock()
+		defer w.guard.Unlock()
+	}
+	maxTotalBytes, maxFiles, err := w.limits()
+	if err != nil {
+		return 0, fmt.Errorf("read task artifact quota: %w", err)
+	}
+	if maxFiles <= 0 || w.existingFiles >= maxFiles {
+		return 0, fmt.Errorf("task artifact directory reached the %d-file limit", maxFiles)
+	}
+	if maxTotalBytes < 0 || w.existingBytes > maxTotalBytes || w.expectedSize > maxTotalBytes-w.existingBytes {
+		return 0, fmt.Errorf("task artifact directory reached the %d MiB total limit", maxTotalBytes>>20)
+	}
+	return w.destination.Write(p)
 }
 
 func safeArtifactFilename(requested string) string {

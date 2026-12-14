@@ -156,7 +156,7 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 
 func TestTaskTokenBudgetErrorsAreNotRetried(t *testing.T) {
 	t.Parallel()
-	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenBudgetInsufficient, errTaskTokenUsageUnavailable} {
+	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenUsageUnavailable} {
 		if isRetryableStreamError(err) {
 			t.Errorf("task token budget error %q must not be retried", err)
 		}
@@ -179,6 +179,9 @@ func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 		if !ok || len(value) != 0 {
 			t.Fatalf("%s must serialize as [], payload=%s", field, raw)
 		}
+	}
+	if _, ok := payload["token_usage_reserved"]; ok {
+		t.Fatalf("legacy token reservation must not be exposed in task DTO: %s", raw)
 	}
 }
 

@@ -292,7 +292,7 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 		interrupted    bool
 	}{
 		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000", false},
-		{"请求前余额不足", 1, 0, 0, errTaskTokenBudgetInsufficient, "剩余 Token 预算不足", "剩余额度不足", false},
+		{"单次实际用量超过上限", 1, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1", false},
 		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
 		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
 		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", true},
@@ -351,22 +351,15 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				}
 			}
 			s.llmOn = true
-			s.llmProv = llmrec.WrapWithUsageObserverAndReservation(provider, f.pg, "fixture", "fixture", "", "",
-				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCallWithReservation)
+			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
+				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
 			runtime := &taskLLMRuntime{s: s, taskID: dto.ID, agentKey: "goals"}
 			req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("合成请求")}, MaxTokens: 100}
 			task, ok := s.m.Task(dto.ID)
 			if !ok {
 				t.Fatal("未找到新建任务")
 			}
-			if tc.calls == 0 {
-				s.taskAgents = map[string]*taskAgentBundle{dto.ID: {runtime: runtime}}
-				s.startTaskEngine(task)
-				policy, err := f.pg.TaskPortPolicy(id)
-				if err != nil || !policy.Pending() || policy.Allows(1234) || s.engine.Started(dto.ID) {
-					t.Fatalf("首次端口提取预算不足时应保持待确认且禁止启动: %v", err)
-				}
-			} else if tc.interrupted {
+			if tc.interrupted {
 				var streamErr error
 				for _, err := range runtime.Stream(t.Context(), req) {
 					if err != nil {
@@ -400,9 +393,6 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			}
 			used, err := f.pg.TaskLLMTokenTotal(dto.ID)
 			wantUsed := int64(tc.used)
-			if tc.rejected == errTaskTokenUsageUnavailable && tc.calls > 0 {
-				wantUsed = tc.limit
-			}
 			if err != nil || used != wantUsed || provider.calls != tc.calls {
 				t.Fatalf("模型调用 %d 次，用量 %d，错误 %v", provider.calls, used, err)
 			}
@@ -433,7 +423,7 @@ ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&
 			}
 			if tc.rejected == errTaskTokenLimitReached {
 				path := "/api/tasks/" + dto.ID + "/token-limit"
-				update := `{"expected_token_limit":1000,"token_limit":2000}`
+				update := fmt.Sprintf(`{"expected_token_limit":%d,"token_limit":2000}`, tc.limit)
 				results := make(chan int, 2)
 				for range 2 {
 					go func() { results <- f.request(http.MethodPut, path, update).Code }()

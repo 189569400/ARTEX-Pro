@@ -23,28 +23,30 @@ import (
 const (
 	// ProtocolVersion prevents control-plane and Runner binaries with incompatible
 	// capability claims from being paired during a rolling deployment.
-	ProtocolVersion = 6
-	commandAudience = "artex-worker-command/v6"
+	ProtocolVersion = 7
+	commandAudience = "artex-worker-command/v7"
 )
 
 const (
-	OperationCommand    = "command"
-	OperationFile       = "file"
-	OperationArtifact   = "artifact"
-	OperationHTTP       = "http"
-	OperationProbe      = "probe"
-	OperationEgress     = "egress"
-	OperationRevokeTask = "revoke_task"
-	OperationCloseTask  = "close_task"
+	OperationCommand              = "command"
+	OperationFile                 = "file"
+	OperationArtifact             = "artifact"
+	OperationHTTP                 = "http"
+	OperationProbe                = "probe"
+	OperationEgress               = "egress"
+	OperationRevokeTask           = "revoke_task"
+	OperationCloseTask            = "close_task"
+	OperationUpdateSandboxProfile = "update_sandbox_profile"
 
-	operationCommand    = OperationCommand
-	operationFile       = OperationFile
-	operationArtifact   = OperationArtifact
-	operationHTTP       = OperationHTTP
-	operationProbe      = OperationProbe
-	operationEgress     = OperationEgress
-	operationRevokeTask = OperationRevokeTask
-	operationCloseTask  = OperationCloseTask
+	operationCommand              = OperationCommand
+	operationFile                 = OperationFile
+	operationArtifact             = OperationArtifact
+	operationHTTP                 = OperationHTTP
+	operationProbe                = OperationProbe
+	operationEgress               = OperationEgress
+	operationRevokeTask           = OperationRevokeTask
+	operationCloseTask            = OperationCloseTask
+	operationUpdateSandboxProfile = OperationUpdateSandboxProfile
 )
 
 // EgressCapabilityHeader is accepted only by the Sandbox egress proxy and is
@@ -70,11 +72,12 @@ type Capability struct {
 // SandboxProfile carries operator-approved limits in the signed capability so
 // the Docker-owning Supervisor can enforce them without control-plane access.
 type SandboxProfile struct {
-	CPUCores         int `json:"cpu_cores"`
-	MemoryGiB        int `json:"memory_gib"`
-	PIDs             int `json:"pids"`
-	ArtifactTotalGiB int `json:"artifact_total_gib"`
-	ArtifactMaxFiles int `json:"artifact_max_files"`
+	Revision         int64 `json:"revision,omitempty"`
+	CPUCores         int   `json:"cpu_cores"`
+	MemoryGiB        int   `json:"memory_gib"`
+	PIDs             int   `json:"pids"`
+	ArtifactTotalGiB int   `json:"artifact_total_gib"`
+	ArtifactMaxFiles int   `json:"artifact_max_files"`
 }
 
 func DefaultSandboxProfile() SandboxProfile {
@@ -82,6 +85,9 @@ func DefaultSandboxProfile() SandboxProfile {
 }
 
 func (p SandboxProfile) Validate() error {
+	if p.Revision < 0 {
+		return fmt.Errorf("沙箱配置版本不能为负数")
+	}
 	if p.CPUCores < 1 || p.CPUCores > 8 {
 		return fmt.Errorf("CPU 核数须在 1 到 8 之间")
 	}
@@ -332,6 +338,23 @@ func (s *Signer) IssueTaskClose(taskID int64, lifetime time.Duration) (string, e
 	return s.issue(Capability{TaskID: taskID, Operation: operationCloseTask}, lifetime)
 }
 
+// IssueSandboxProfile authorizes the Supervisor to update only this task's
+// resource limits. The profile remains bound to the signed capability.
+func (s *Signer) IssueSandboxProfile(taskID int64, profile SandboxProfile, lifetime time.Duration) (string, error) {
+	if taskID <= 0 {
+		return "", fmt.Errorf("task id must be positive")
+	}
+	if err := profile.Validate(); err != nil {
+		return "", err
+	}
+	if s == nil {
+		return "", fmt.Errorf("runner signer is unavailable")
+	}
+	signer := *s
+	signer.sandbox = &profile
+	return signer.issue(Capability{TaskID: taskID, Operation: operationUpdateSandboxProfile}, lifetime)
+}
+
 func (s *Signer) issue(claim Capability, lifetime time.Duration) (string, error) {
 	if s == nil || len(s.private) != ed25519.PrivateKeySize {
 		return "", fmt.Errorf("runner signer is unavailable")
@@ -416,6 +439,10 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 	case operationRevokeTask, operationCloseTask:
 		if claim.IntentID != 0 || claim.RequestHash != "" {
 			return Capability{}, fmt.Errorf("runner revocation capability is invalid")
+		}
+	case operationUpdateSandboxProfile:
+		if claim.IntentID != 0 || claim.RequestHash != "" || claim.Sandbox == nil {
+			return Capability{}, fmt.Errorf("runner sandbox profile capability is invalid")
 		}
 	default:
 		return Capability{}, fmt.Errorf("runner capability operation is invalid")

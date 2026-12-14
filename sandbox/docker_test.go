@@ -197,6 +197,113 @@ func TestDockerSupervisorAppliesSignedSandboxProfileToNewRunner(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorUpdatesTrackedRunnerProfileAndRejectsStaleRevision(t *testing.T) {
+	cfg := testConfig()
+	var updateCalls [][]string
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("container-id|worker-runner|" + cfg.Instance + "|42"), nil
+		}
+		if len(args) > 0 && args[0] == "update" {
+			updateCalls = append(updateCalls, append([]string(nil), args...))
+		}
+		return nil, nil
+	}}
+	supervisor, err := newTestDockerSupervisor(t, cfg, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.endpoints[42] = "http://10.0.0.2:8791"
+	supervisor.knownContainers[42] = "container-id"
+	current := runner.DefaultSandboxProfile()
+	current.Revision = 4
+	supervisor.profiles[42] = current
+
+	updated := current
+	updated.Revision = 5
+	updated.CPUCores = 2
+	updated.MemoryGiB = 4
+	updated.PIDs = 512
+	applied, err := supervisor.UpdateSandboxProfile(context.Background(), 42, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !applied {
+		t.Fatal("active Runner profile was reported as pending")
+	}
+	if len(updateCalls) != 1 {
+		t.Fatalf("Docker update calls = %d, want 1", len(updateCalls))
+	}
+	for _, required := range []string{"--cpus", "2", "--memory", "4g", "--memory-swap", "4g", "--pids-limit", "512", "container-id"} {
+		if !contains(updateCalls[0], required) {
+			t.Fatalf("Docker update args missing %q: %#v", required, updateCalls[0])
+		}
+	}
+	if _, err := supervisor.UpdateSandboxProfile(context.Background(), 42, current); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale profile update error = %v", err)
+	}
+	if len(updateCalls) != 1 {
+		t.Fatalf("stale profile issued another Docker update: %#v", updateCalls)
+	}
+}
+
+func TestDockerSupervisorKeepsPreviousProfileWhenDockerUpdateFails(t *testing.T) {
+	cfg := testConfig()
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("container-id|worker-runner|" + cfg.Instance + "|42"), nil
+		}
+		if len(args) > 0 && args[0] == "update" {
+			return []byte("update failed"), errors.New("Docker update failed")
+		}
+		return nil, nil
+	}}
+	supervisor, err := newTestDockerSupervisor(t, cfg, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.endpoints[42] = "http://10.0.0.2:8791"
+	supervisor.knownContainers[42] = "container-id"
+	current := runner.DefaultSandboxProfile()
+	current.Revision = 7
+	supervisor.profiles[42] = current
+	updated := current
+	updated.Revision++
+	updated.MemoryGiB = 2
+
+	if _, err := supervisor.UpdateSandboxProfile(context.Background(), 42, updated); err == nil {
+		t.Fatal("Docker resource update failure was ignored")
+	}
+	if got := supervisor.profiles[42]; got != current {
+		t.Fatalf("failed update replaced the active profile: got %+v want %+v", got, current)
+	}
+}
+
+func TestDockerSupervisorDefersProfileUntilRunnerStartsAndRejectsOldCapability(t *testing.T) {
+	fake := &fakeCommandRunner{}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := runner.DefaultSandboxProfile()
+	profile.Revision = 9
+	applied, err := supervisor.UpdateSandboxProfile(context.Background(), 42, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied || supervisor.desiredProfiles[42] != profile {
+		t.Fatalf("nonexistent Runner update applied=%v desired=%+v", applied, supervisor.desiredProfiles[42])
+	}
+	oldProfile := profile
+	oldProfile.Revision--
+	if _, err := supervisor.EnsureWithProfile(context.Background(), 42, oldProfile); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("old capability was not rejected: %v", err)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("stale capability issued Docker operations: %#v", fake.calls)
+	}
+}
+
 func TestDockerSupervisorAcceptsImmutableLocalImageID(t *testing.T) {
 	cfg := testConfig()
 	cfg.Image = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -843,6 +950,11 @@ func TestDockerSupervisorCloseKeepsFailedCleanupPending(t *testing.T) {
 	supervisor.endpoints[7] = "http://172.20.0.7:8790"
 	supervisor.knownContainers[7] = "runner-7-id"
 	supervisor.knownContainers[42] = "runner-42-id"
+	profile := runner.DefaultSandboxProfile()
+	supervisor.profiles[7] = profile
+	supervisor.desiredProfiles[7] = profile
+	supervisor.profiles[42] = profile
+	supervisor.desiredProfiles[42] = profile
 	if err := supervisor.Close(t.Context()); err == nil {
 		t.Fatal("expected cleanup failure")
 	}
@@ -855,12 +967,30 @@ func TestDockerSupervisorCloseKeepsFailedCleanupPending(t *testing.T) {
 	if supervisor.knownContainers[7] != "runner-7-id" || supervisor.knownContainers[42] != "" {
 		t.Fatalf("tracked containers after partial cleanup: %v", supervisor.knownContainers)
 	}
+	if _, ok := supervisor.profiles[7]; !ok {
+		t.Fatalf("profile state after partial cleanup: %v", supervisor.profiles)
+	}
+	if _, ok := supervisor.profiles[42]; ok {
+		t.Fatalf("successful close retained applied profile: %v", supervisor.profiles)
+	}
+	if _, ok := supervisor.desiredProfiles[7]; !ok {
+		t.Fatalf("desired profile missing while cleanup is pending: %v", supervisor.desiredProfiles)
+	}
+	if _, ok := supervisor.desiredProfiles[42]; ok {
+		t.Fatalf("successful close retained desired profile: %v", supervisor.desiredProfiles)
+	}
 	supervisor.egress = fakeEgressAdmin{}
 	if err := supervisor.RetryPendingCleanup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if supervisor.knownContainers[7] != "" || supervisor.pendingCleanup[7] != "" {
 		t.Fatal("successful retry left cleanup state")
+	}
+	if _, ok := supervisor.profiles[7]; ok {
+		t.Fatalf("successful retry retained applied profile: %v", supervisor.profiles)
+	}
+	if _, ok := supervisor.desiredProfiles[7]; ok {
+		t.Fatalf("successful retry retained desired profile: %v", supervisor.desiredProfiles)
 	}
 }
 

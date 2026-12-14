@@ -96,8 +96,7 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 	return err
 }
 
-// BeginTaskLLMUsageReservation commits the task's remaining budget before a provider
-// call so a crash cannot make a potentially billed request look free.
+// BeginTaskLLMUsageReservation remains for legacy records and archive compatibility.
 func (d *DB) BeginTaskLLMUsageReservation(ctx context.Context, taskID string, reservedTokens int64) (int64, error) {
 	parsedTaskID := mustPositiveTaskID(taskID)
 	if parsedTaskID <= 0 || reservedTokens <= 0 {
@@ -165,8 +164,7 @@ WHERE id=$1 AND task_id=$3`, reservationID, known, taskID)
 	return tx.Commit()
 }
 
-// RecoverTaskLLMUsageReservations prevents a restarted process from treating
-// potentially billed calls as free and returns tasks that must start paused.
+// RecoverTaskLLMUsageReservations updates legacy reservation state for old records.
 func (d *DB) RecoverTaskLLMUsageReservations(ctx context.Context) ([]string, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -200,8 +198,7 @@ WHERE state='in_flight' RETURNING task_id`)
 	return taskIDs, nil
 }
 
-// RecoverTaskLLMUsageReservation keeps an unsettled call inside the budget before
-// a paused task is admitted again.
+// RecoverTaskLLMUsageReservation updates legacy reservation state for one task.
 func (d *DB) RecoverTaskLLMUsageReservation(ctx context.Context, taskID string) error {
 	if mustPositiveTaskID(taskID) <= 0 {
 		return errors.New("invalid task id for token reservation recovery")
@@ -211,8 +208,8 @@ WHERE task_id=$1 AND state='in_flight'`, taskID)
 	return err
 }
 
-// TaskLLMTokenReservationTotal separates conservative holds from measured usage so
-// the UI can explain why unconfirmed calls still consume budget.
+// TaskLLMTokenReservationTotal returns legacy rows; quota decisions use only measured
+// input and output tokens.
 func (d *DB) TaskLLMTokenReservationTotal(ctx context.Context, taskID string) (int64, error) {
 	var total int64
 	err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(reserved_tokens),0)
@@ -230,9 +227,8 @@ func (d *DB) TaskLLMTokenTotal(taskID string) (int64, error) {
 func (d *DB) TaskLLMTokenTotalContext(ctx context.Context, taskID string) (int64, error) {
 	var total int64
 	err := d.QueryRowContext(ctx, `SELECT
-	COALESCE((SELECT SUM(input_tokens::bigint + output_tokens::bigint)
-		FROM llm_usage WHERE task_id=$1 OR ($1='' AND task_id IS NULL)),0) +
-	COALESCE((SELECT SUM(reserved_tokens) FROM task_llm_usage_reservations WHERE task_id=$1),0)`, taskID).Scan(&total)
+		COALESCE(SUM(input_tokens::bigint + output_tokens::bigint),0)
+		FROM llm_usage WHERE task_id=$1 OR ($1='' AND task_id IS NULL)`, taskID).Scan(&total)
 	return total, err
 }
 

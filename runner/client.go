@@ -31,8 +31,8 @@ func NewClient(endpoint string, signer *Signer) (*Client, error) {
 	return NewClientWithTLS(endpoint, signer, nil)
 }
 
-// WithSandboxProfile returns a client clone whose signed capabilities carry
-// resource settings for a newly created task Runner.
+// WithSandboxProfile returns a client clone whose signed capabilities carry the
+// current operator-approved settings for one task Runner.
 func (c *Client) WithSandboxProfile(profile SandboxProfile) (*Client, error) {
 	if c == nil || c.signer == nil {
 		return nil, fmt.Errorf("runner client is unavailable")
@@ -46,6 +46,42 @@ func (c *Client) WithSandboxProfile(profile SandboxProfile) (*Client, error) {
 	client := *c
 	client.signer = &signer
 	return &client, nil
+}
+
+// ApplySandboxProfile updates the Docker-owned limits for one already active task.
+func (c *Client) ApplySandboxProfile(ctx context.Context, taskID int64, profile SandboxProfile) (bool, error) {
+	if c == nil || c.signer == nil {
+		return false, fmt.Errorf("runner client is unavailable")
+	}
+	capability, err := c.signer.IssueSandboxProfile(taskID, profile, 30*time.Second)
+	if err != nil {
+		return false, err
+	}
+	body, err := json.Marshal(clientRevokeRequest{Capability: capability})
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/v1/tasks/profile", bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("runner sandbox profile update: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false, fmt.Errorf("runner rejected sandbox profile update: status %d", resp.StatusCode)
+	}
+	var result struct {
+		Applied bool `json:"applied"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
+		return false, fmt.Errorf("decode sandbox profile update response: %w", err)
+	}
+	return result.Applied, nil
 }
 
 // NewClientWithTLS creates a Runner client without inheriting process proxy
