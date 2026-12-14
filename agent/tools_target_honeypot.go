@@ -187,7 +187,7 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。HTTP 路径补充探测需传 risk_id 和 1-4 个基于页面线索选出的只读路径，同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
+		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。HTTP 路径补充探测需传 risk_id 和 1-4 个只读路径。页面线索不足、空响应、通用 404 或默认错误页时，可使用 /robots.txt、/favicon.ico、/login、/.well-known/security.txt；判断软 404 时可另加随机唯一的不存在路径。路径仅用于观察，不是蜜罐判定规则。同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{

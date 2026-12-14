@@ -127,3 +127,11 @@ func TestPlannerPromptSchedulesUnassessedHoneypotCandidates(t *testing.T) {
 		t.Fatalf("planner prompt does not distinguish unassessed candidates from a verdict: %q", prompt)
 	}
 }
+
+func TestHoneypotWorkerPromptUsesGenericHTTPControlPaths(t *testing.T) {
+	for _, value := range []string{"/robots.txt", "/favicon.ico", "/login", "/.well-known/security.txt", "随机且唯一的不存在路径", "不是蜜罐特征"} {
+		if !strings.Contains(targetHoneypotWorkerGuidance, value) {
+			t.Fatalf("蜜罐 Worker 指引缺少通用 HTTP 观察要求 %q", value)
+		}
+	}
+}
