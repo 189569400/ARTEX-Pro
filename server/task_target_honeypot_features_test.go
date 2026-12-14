@@ -699,29 +699,32 @@ func TestTargetHoneypotTCPResponseMatchRequiresSameRequestContext(t *testing.T) 
 	requestSent := true
 	unsolicited := false
 	var unknown *bool
-	makeVector := func(sent *bool, phase string) targetHoneypotFeatureVector {
+	makeVector := func(sent *bool, phase, protocol string) targetHoneypotFeatureVector {
 		return targetHoneypotFeatureVector{TCP: &targetHoneypotTCPFeatureSnapshot{
-			Available: true, ProbeKind: "auto", ApplicationRequestSent: sent, ResponsePhase: phase, ResponseBytes: 6,
+			Available: true, ProbeKind: "application", ProbeApplicationProtocol: protocol, ApplicationRequestSent: sent, ResponsePhase: phase, ResponseBytes: 6,
 			ResponseSHA256: targetHoneypotFeatureStringHash("PONG\r\n"), ResponseHashFull: true,
 		}}
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&requestSent, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner", "redis"), makeVector(&requestSent, "banner", "redis")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("response contexts with different request state matched: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&unsolicited, "banner")); !containsTestString(kinds, "tcp.response_fingerprint_match") || score < 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner", "redis"), makeVector(&unsolicited, "banner", "redis")); !containsTestString(kinds, "tcp.response_fingerprint_match") || score < 5 {
 		t.Fatalf("same unsolicited response context did not match: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, ""), makeVector(&unsolicited, "")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "", "redis"), makeVector(&unsolicited, "", "redis")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("unknown response phases matched each other: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner"), makeVector(unknown, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner", "redis"), makeVector(unknown, "banner", "redis")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("known response phase without request state matched: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner"), makeVector(&unsolicited, "banner")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown, "banner", "redis"), makeVector(&unsolicited, "banner", "redis")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("legacy unknown request context matched a known context: kinds=%v score=%d", kinds, score)
 	}
-	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner"), makeVector(&unsolicited, "application_protocol")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&unsolicited, "banner", "redis"), makeVector(&unsolicited, "application_protocol", "redis")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("same bytes from different response phases matched: kinds=%v score=%d", kinds, score)
+	}
+	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(&requestSent, "application_protocol", "redis"), makeVector(&requestSent, "application_protocol", "mqtt")); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
+		t.Fatalf("same response from different protocol templates matched: kinds=%v score=%d", kinds, score)
 	}
 }
 
@@ -927,7 +930,7 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
 	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
-	for _, expected := range []string{"v1 至 v11", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
+	for _, expected := range []string{"v1 至 v12", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

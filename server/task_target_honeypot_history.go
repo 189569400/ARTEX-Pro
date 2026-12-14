@@ -55,6 +55,7 @@ func targetHoneypotRelatedEndpointObservationsFromHistory(items []db.TaskTargetH
 		port                int
 		scheme              string
 		applicationProtocol string
+		tcpProbeProtocol    string
 	}
 	seenEndpoints := make(map[endpointKey]struct{}, len(items))
 	historyUnavailable := false
@@ -90,6 +91,7 @@ func targetHoneypotRelatedEndpointObservationsFromHistory(items []db.TaskTargetH
 		key := endpointKey{
 			port: item.Port, scheme: item.Scheme,
 			applicationProtocol: strings.ToLower(strings.TrimSpace(item.ApplicationProtocol)),
+			tcpProbeProtocol:    strings.ToLower(strings.TrimSpace(previous.TCPProbeApplicationProtocol)),
 		}
 		if _, exists := seenEndpoints[key]; exists {
 			truncated = true
@@ -117,21 +119,22 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 	}
 	observation := targetHoneypotPriorObservation{
 		AssessmentID: id, ObservedAt: createdAt.UTC(),
-		TransportProtocol:         previous.TransportProtocol,
-		ApplicationProtocol:       targetHoneypotLLMText(previous.ApplicationProtocol, 64),
-		SignalIDs:                 targetHoneypotLLMTextList(previous.SignalIDs, 8, 64),
-		RequestMethod:             targetHoneypotLLMText(previous.RequestMethod, 16),
-		HTTPStatus:                previous.ResponseStatus,
-		HTTPProbeAttempted:        previous.HTTPProbeAttempted,
-		HTTPProbeFailed:           previous.HTTPProbeFailed,
-		TCPProbeAvailable:         previous.TCPProbeAvailable,
-		TCPProbeKind:              targetHoneypotLLMText(previous.TCPProbeKind, 16),
-		TCPApplicationRequestSent: previous.TCPApplicationRequestSent,
-		TCPResponsePhase:          previous.TCPResponsePhase,
-		TCPResponseTermination:    previous.TCPResponseTermination,
-		TCPProbeErrorPresent:      strings.TrimSpace(previous.TCPProbeError) != "",
-		ResponseBodyTruncated:     previous.ResponseBodyTruncated,
-		TCPResponseTruncated:      previous.TCPResponseTruncated,
+		TransportProtocol:           previous.TransportProtocol,
+		ApplicationProtocol:         targetHoneypotLLMText(previous.ApplicationProtocol, 64),
+		SignalIDs:                   targetHoneypotLLMTextList(previous.SignalIDs, 8, 64),
+		RequestMethod:               targetHoneypotLLMText(previous.RequestMethod, 16),
+		HTTPStatus:                  previous.ResponseStatus,
+		HTTPProbeAttempted:          previous.HTTPProbeAttempted,
+		HTTPProbeFailed:             previous.HTTPProbeFailed,
+		TCPProbeAvailable:           previous.TCPProbeAvailable,
+		TCPProbeKind:                targetHoneypotLLMText(previous.TCPProbeKind, 16),
+		TCPApplicationRequestSent:   previous.TCPApplicationRequestSent,
+		TCPResponsePhase:            previous.TCPResponsePhase,
+		TCPResponseTermination:      previous.TCPResponseTermination,
+		TCPProbeErrorPresent:        strings.TrimSpace(previous.TCPProbeError) != "",
+		ResponseBodyTruncated:       previous.ResponseBodyTruncated,
+		TCPResponseTruncated:        previous.TCPResponseTruncated,
+		TCPProbeApplicationProtocol: targetHoneypotLLMText(previous.TCPProbeApplicationProtocol, 32),
 	}
 	if previous.HTTPExchangeAvailable || previous.TargetURL != "" {
 		observation.RequestPath = targetHoneypotPriorRequestPath(previous.TargetURL)
@@ -174,28 +177,29 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 		}
 	}
 	fingerprintInput := struct {
-		TransportProtocol         string
-		ApplicationProtocol       string
-		RequestPath               string
-		RequestMethod             string
-		HTTPStatus                int
-		ResponseHeaderNames       []string
-		SetCookieShapes           []string
-		ResponseHeaders           map[string][]string
-		HeaderValueHashes         map[string][]string
-		ResponseBodySHA256        string
-		TCPProbeKind              string
-		TCPApplicationRequestSent *bool
-		TCPResponsePhase          string
-		TCPResponseTermination    string
-		TCPResponseSHA256         string
-		TLS                       *targetHoneypotTLSObservation
+		TransportProtocol           string
+		ApplicationProtocol         string
+		RequestPath                 string
+		RequestMethod               string
+		HTTPStatus                  int
+		ResponseHeaderNames         []string
+		SetCookieShapes             []string
+		ResponseHeaders             map[string][]string
+		HeaderValueHashes           map[string][]string
+		ResponseBodySHA256          string
+		TCPProbeKind                string
+		TCPProbeApplicationProtocol string
+		TCPApplicationRequestSent   *bool
+		TCPResponsePhase            string
+		TCPResponseTermination      string
+		TCPResponseSHA256           string
+		TLS                         *targetHoneypotTLSObservation
 	}{
 		observation.TransportProtocol, observation.ApplicationProtocol,
 		observation.RequestPath, observation.RequestMethod,
 		observation.HTTPStatus, observation.ResponseHeaderNames, observation.SetCookieShapes, observation.ResponseHeaders,
 		observation.ResponseHeaderValueHashes, observation.ResponseBodySHA256,
-		observation.TCPProbeKind, observation.TCPApplicationRequestSent,
+		observation.TCPProbeKind, observation.TCPProbeApplicationProtocol, observation.TCPApplicationRequestSent,
 		observation.TCPResponsePhase, observation.TCPResponseTermination, observation.TCPResponseSHA256, observation.TLS,
 	}
 	encoded, err := json.Marshal(fingerprintInput)
@@ -330,6 +334,7 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 	if observation.AssessmentID <= 0 || observation.ObservedAt.IsZero() ||
 		(observation.TransportProtocol != "http" && observation.TransportProtocol != "https" && observation.TransportProtocol != "tcp") ||
 		!validTargetHoneypotLLMApplicationProtocol(observation.ApplicationProtocol) ||
+		!validTargetHoneypotLLMApplicationProtocol(observation.TCPProbeApplicationProtocol) ||
 		len(observation.SignalIDs) > 8 || len(observation.RequestPath) > 512 || len(observation.RequestMethod) > 16 ||
 		observation.HTTPStatus < 0 || observation.HTTPStatus > 999 || len(observation.ResponseHeaderNames) > 64 ||
 		len(observation.SetCookieShapes) > targetHoneypotSetCookieLimit ||
@@ -392,7 +397,7 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 		}
 	}
 	if observation.TCPProbeAvailable {
-		if observation.TCPProbeKind != "" && observation.TCPProbeKind != "auto" && observation.TCPProbeKind != "banner" && observation.TCPProbeKind != "tls" {
+		if observation.TCPProbeKind != "" && observation.TCPProbeKind != "auto" && observation.TCPProbeKind != "banner" && observation.TCPProbeKind != "tls" && observation.TCPProbeKind != "application" {
 			return errTargetHoneypotLLMInvalidOutput
 		}
 		if (observation.TCPResponseTermination != "" && !validTargetHoneypotTCPResponseTermination(observation.TCPResponseTermination)) ||
@@ -400,7 +405,7 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 				!targetHoneypotTCPResponsePhaseConsistent(observation.TCPResponsePhase, observation.TCPApplicationRequestSent))) {
 			return errTargetHoneypotLLMInvalidOutput
 		}
-	} else if observation.TCPProbeKind != "" || observation.TCPApplicationRequestSent != nil || observation.TCPResponsePhase != "" || observation.TCPResponseTermination != "" || observation.TCPProbeErrorPresent || observation.TCPResponse != "" ||
+	} else if observation.TCPProbeKind != "" || observation.TCPProbeApplicationProtocol != "" || observation.TCPApplicationRequestSent != nil || observation.TCPResponsePhase != "" || observation.TCPResponseTermination != "" || observation.TCPProbeErrorPresent || observation.TCPResponse != "" ||
 		observation.TCPResponseBase64 != "" || observation.TCPResponseSHA256 != "" || observation.TCPResponseTruncated || observation.TLS != nil {
 		return errTargetHoneypotLLMInvalidOutput
 	}

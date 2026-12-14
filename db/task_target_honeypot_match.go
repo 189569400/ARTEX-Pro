@@ -11,14 +11,15 @@ import (
 )
 
 type TaskTargetHoneypotProbeTarget struct {
-	RiskID              int64
-	CoverageRiskIDs     []int64
-	AssetID             int64
-	Host                string
-	Port                int
-	Scheme              string
-	ApplicationProtocol string
-	TargetURL           string
+	RiskID                   int64
+	CoverageRiskIDs          []int64
+	AssetID                  int64
+	Host                     string
+	Port                     int
+	Scheme                   string
+	ApplicationProtocol      string
+	ProbeApplicationProtocol string
+	TargetURL                string
 }
 
 // EnsureTaskTargetHoneypotProbeCandidates creates neutral candidates for
@@ -256,7 +257,7 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 	var assetURL, domain, ip string
 	err := s.db.QueryRow(`
 		SELECT risk.id, asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
-		       risk.target_port, risk.target_scheme, risk.application_protocol
+		       risk.target_port, risk.target_scheme, risk.application_protocol, risk.probe_application_protocol
 		FROM tasks task
 		JOIN exploration_nodes intent
 		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
@@ -268,7 +269,7 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND $4
 		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).
 		Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
-			&target.Port, &target.Scheme, &target.ApplicationProtocol)
+			&target.Port, &target.Scheme, &target.ApplicationProtocol, &target.ProbeApplicationProtocol)
 	if err == sql.ErrNoRows {
 		return TaskTargetHoneypotProbeTarget{}, false, nil
 	}
@@ -440,6 +441,20 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 // ClaimTaskTargetHoneypotProbe acquires one durable probe attempt for an anchored
 // neutral service candidate. The returned attempt number is a completion token.
 func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64) (int, error) {
+	return s.claimTaskTargetHoneypotProbe(taskID, intentID, riskID, "")
+}
+
+// ClaimTaskTargetHoneypotProbeForProtocol binds one optional Runner template to
+// the same anchored endpoint and durable attempt used by the passive probe.
+func (s *AssetStore) ClaimTaskTargetHoneypotProbeForProtocol(taskID, intentID, riskID int64, protocol string) (int, error) {
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if protocol == "" {
+		return 0, fmt.Errorf("application probe protocol is required")
+	}
+	return s.claimTaskTargetHoneypotProbe(taskID, intentID, riskID, protocol)
+}
+
+func (s *AssetStore) claimTaskTargetHoneypotProbe(taskID, intentID, riskID int64, protocol string) (int, error) {
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 {
 		return 0, fmt.Errorf("task, intent, risk and asset store are required")
 	}
@@ -470,19 +485,23 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 			JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 			WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 			  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
-			  AND risk.probe_attempts < $4
+			  AND ($4='' OR risk.target_scheme='tcp')
+			  AND risk.probe_attempts < $5
 			  AND (risk.probe_status IN ('pending','failed')
+			       OR ($4<>'' AND risk.probe_status='observed')
 			       OR (risk.probe_status='running' AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'))
 			FOR UPDATE OF risk SKIP LOCKED
 		), claimed AS (
 			UPDATE task_target_honeypots risk
 			SET probe_status='running', probe_attempts=risk.probe_attempts+1,
+			    probe_application_protocol=CASE WHEN $4<>'' THEN $4
+			      WHEN risk.target_scheme='tcp' THEN COALESCE(risk.application_protocol,'') ELSE '' END,
 			    probe_started_at=NOW(), probe_completed_at=NULL, probe_error_class=''
 			FROM candidate
 			WHERE risk.id=candidate.id
 			RETURNING risk.probe_attempts
 		)
-		SELECT probe_attempts FROM claimed`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).Scan(&attempt)
+			SELECT probe_attempts FROM claimed`, taskID, intentID, riskID, protocol, MaxTaskTargetHoneypotProbeAttempts).Scan(&attempt)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}

@@ -1584,6 +1584,7 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     target_port   INTEGER NOT NULL DEFAULT 0 CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535),
     target_scheme TEXT NOT NULL DEFAULT 'unknown' CHECK (target_scheme IN ('http','https','tcp','unknown')),
 	application_protocol TEXT NOT NULL DEFAULT '',
+	probe_application_protocol TEXT NOT NULL DEFAULT '',
     source        TEXT NOT NULL CHECK (source IN ('operator','detector','worker','planner','aggregator')),
     signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior','service_observation')),
     confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
@@ -1606,6 +1607,7 @@ ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPT
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_port INTEGER;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_scheme TEXT;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS application_protocol TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_application_protocol TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_basis TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_status TEXT NOT NULL DEFAULT 'not_applicable';

@@ -90,30 +90,31 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 }
 
 type targetHoneypotAssessmentEvidence struct {
-	TargetURL                 string
-	RequestMethod             string
-	RequestHeaders            map[string]string
-	RequestBody               string
-	ResponseStatus            int
-	ResponseHeaders           map[string][]string
-	ResponseBody              []byte
-	ResponseBodyTruncated     bool
-	HTTPProbeAttempted        bool
-	HTTPProbeFailed           bool
-	HTTPAllowInvalidTLSCert   bool
-	TCPProbeAvailable         bool
-	TCPProbeKind              string
-	TCPApplicationRequestSent *bool
-	TCPProbeResponse          []byte
-	TCPProbeTruncated         bool
-	TCPResponsePhase          string
-	TCPResponseTermination    string
-	TCPProbeError             string
-	TCPProbeTLS               *targetHoneypotTLSObservation
-	Asset                     *targetHoneypotAssetContext
-	RelatedServices           []targetHoneypotLLMRelatedService
-	RelatedFacts              []targetHoneypotLLMRelatedFact
-	RelatedActivity           []targetHoneypotLLMRelatedActivity
+	TargetURL                   string
+	RequestMethod               string
+	RequestHeaders              map[string]string
+	RequestBody                 string
+	ResponseStatus              int
+	ResponseHeaders             map[string][]string
+	ResponseBody                []byte
+	ResponseBodyTruncated       bool
+	HTTPProbeAttempted          bool
+	HTTPProbeFailed             bool
+	HTTPAllowInvalidTLSCert     bool
+	TCPProbeAvailable           bool
+	TCPProbeKind                string
+	TCPProbeApplicationProtocol string
+	TCPApplicationRequestSent   *bool
+	TCPProbeResponse            []byte
+	TCPProbeTruncated           bool
+	TCPResponsePhase            string
+	TCPResponseTermination      string
+	TCPProbeError               string
+	TCPProbeTLS                 *targetHoneypotTLSObservation
+	Asset                       *targetHoneypotAssetContext
+	RelatedServices             []targetHoneypotLLMRelatedService
+	RelatedFacts                []targetHoneypotLLMRelatedFact
+	RelatedActivity             []targetHoneypotLLMRelatedActivity
 }
 
 type targetHoneypotFactLock struct {
@@ -1314,14 +1315,18 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		if target.Host != detection.Host || target.Port != detection.Port || target.Scheme != scheme {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号未匹配到当前 Intent 已锚定候选服务")
 		}
+		if detection.ProbeApplicationProtocol != target.ProbeApplicationProtocol {
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号与当前探测模板不一致")
+		}
 		if err := validateTargetHoneypotTCPHTTPExchange(detection, target); err != nil {
 			return agent.TargetHoneypotReportResult{}, err
 		}
 		evidence := &targetHoneypotAssessmentEvidence{
 			TCPProbeAvailable: detection.ProbeKind != "" || len(detection.Response) > 0 || detection.TLS != nil,
 			TCPProbeKind:      detection.ProbeKind, TCPApplicationRequestSent: detection.ApplicationRequestSent,
-			TCPProbeResponse:  append([]byte(nil), detection.Response...),
-			TCPProbeTruncated: detection.Truncated, TCPResponsePhase: detection.ResponsePhase,
+			TCPProbeApplicationProtocol: detection.ProbeApplicationProtocol,
+			TCPProbeResponse:            append([]byte(nil), detection.Response...),
+			TCPProbeTruncated:           detection.Truncated, TCPResponsePhase: detection.ResponsePhase,
 			TCPResponseTermination: detection.ResponseTermination,
 			TCPProbeError:          detection.ProbeError,
 			HTTPProbeAttempted:     detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,

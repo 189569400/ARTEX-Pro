@@ -190,6 +190,61 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 	})
 }
 
+func TestRunTCPProbeSendsSelectedApplicationTemplateDirectly(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		request, ok := applicationProbeRequest("redis")
+		if !ok {
+			serverDone <- io.ErrUnexpectedEOF
+			return
+		}
+		got := make([]byte, len(request))
+		if _, err := io.ReadFull(server, got); err != nil {
+			serverDone <- err
+			return
+		}
+		if !bytes.Equal(got, request) {
+			serverDone <- io.ErrUnexpectedEOF
+			return
+		}
+		if _, err := server.Write([]byte("+PONG\r\n")); err != nil {
+			serverDone <- err
+			return
+		}
+		serverDone <- nil
+	}()
+
+	response := runTCPProbeConnection(context.Background(), client, ProbeRequest{
+		Host: "fixture.invalid", Port: 6379, ApplicationProtocol: "redis", Kind: "application", TimeoutMS: 1000,
+	})
+	if response.Kind != "application" || response.ResponsePhase != "application_protocol" ||
+		response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent || string(response.Data) != "+PONG\r\n" {
+		t.Fatalf("selected application probe response=%+v", response)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("application probe fixture failed: %v", err)
+	}
+}
+
+func TestSupportedApplicationProbeProtocolsHaveTemplates(t *testing.T) {
+	for _, protocol := range SupportedApplicationProbeProtocols() {
+		if request, ok := applicationProbeRequest(protocol); !ok || len(request) == 0 {
+			t.Errorf("supported protocol %q has no probe template", protocol)
+		}
+	}
+	if _, ok := applicationProbeRequest("not-a-protocol"); ok {
+		t.Fatal("unsupported application protocol unexpectedly has a probe template")
+	}
+	if _, err := normalizeProbeRequest(ProbeRequest{
+		Host: "fixture.invalid", Port: 22, Kind: "application", ApplicationProtocol: "ssh", TimeoutMS: 1000,
+	}); err == nil {
+		t.Fatal("application probe accepted a protocol without a Runner template")
+	}
+}
+
 func TestProbeApplicationProtocolDisconnectsMQTTCleanSession(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

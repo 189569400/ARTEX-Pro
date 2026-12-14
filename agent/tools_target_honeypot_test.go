@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
+	runpkg "github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
@@ -683,6 +684,10 @@ func TestTargetHoneypotServiceProbeSchemaSupportsBoundedPathSelection(t *testing
 	paths, ok := properties["paths"].(map[string]any)
 	if !ok || paths["type"] != "array" || paths["minItems"] != 1 || paths["maxItems"] != 4 {
 		t.Fatalf("service path schema=%v, want array bounded to 1..4 paths", properties["paths"])
+	}
+	applicationProtocol, ok := properties["application_protocol"].(map[string]any)
+	if !ok || !reflect.DeepEqual(applicationProtocol["enum"], runpkg.SupportedApplicationProbeProtocols()) {
+		t.Fatalf("application protocol schema=%v, want only Runner-supported templates", properties["application_protocol"])
 	}
 }
 

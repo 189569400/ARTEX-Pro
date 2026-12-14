@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/wpsec/ARTEX-local/db"
+	runpkg "github.com/wpsec/ARTEX-local/runner"
 )
 
 type targetHoneypotSignalInput struct {
@@ -27,8 +29,9 @@ type targetHoneypotSignalInput struct {
 }
 
 type targetHoneypotServiceProbeInput struct {
-	RiskID int64    `json:"risk_id,omitempty"`
-	Paths  []string `json:"paths,omitempty"`
+	RiskID              int64    `json:"risk_id,omitempty"`
+	Paths               []string `json:"paths,omitempty"`
+	ApplicationProtocol string   `json:"application_protocol,omitempty"`
 }
 
 func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (targetHoneypotSignalInput, error) {
@@ -184,12 +187,16 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试 %d 次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
+		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。HTTP 路径补充探测需传 risk_id 和 1-4 个基于页面线索选出的只读路径，同一服务最多探测 8 个不同路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
 				"type": "array", "items": str("只读 GET 路径，例如 /login；不得包含查询参数、片段或主机"),
 				"minItems": 1, "maxItems": 4,
+			},
+			"application_protocol": map[string]any{
+				"type": "string", "enum": runpkg.SupportedApplicationProbeProtocols(),
+				"description": "仅在初始 TCP 观察不足时选择一个 Runner 支持的只读协议模板；不要仅凭端口号推断，需结合服务线索选择。",
 			},
 		}),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
@@ -199,8 +206,13 @@ func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 					return actool.Errorf("服务探测参数无效"), nil
 				}
 			}
-			if input.RiskID < 0 || len(input.Paths) > 4 {
+			if input.RiskID < 0 || len(input.Paths) > 4 ||
+				(input.ApplicationProtocol != "" && !slices.Contains(runpkg.SupportedApplicationProbeProtocols(), strings.ToLower(strings.TrimSpace(input.ApplicationProtocol)))) {
 				return actool.Errorf("服务探测参数超出限制"), nil
+			}
+			input.ApplicationProtocol = strings.ToLower(strings.TrimSpace(input.ApplicationProtocol))
+			if input.ApplicationProtocol != "" && (input.RiskID == 0 || len(input.Paths) != 0) {
+				return actool.Errorf("协议模板探测必须绑定单个 risk_id，且不能与路径探测同时使用"), nil
 			}
 			if input.RiskID > 0 {
 				if len(input.Paths) > 0 && t.targetHoneypotServicePathProbe == nil {
@@ -233,6 +245,16 @@ func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 					}
 					target.RiskID = input.RiskID
 					target.CoverageRiskIDs = []int64{input.RiskID}
+					if input.ApplicationProtocol != "" {
+						if target.Scheme != "tcp" {
+							return actool.Errorf("协议模板探测仅适用于 TCP 服务"), nil
+						}
+						result, probeErr := t.runTargetHoneypotApplicationProbe(ctx, target, input.ApplicationProtocol)
+						if probeErr != nil {
+							return actool.Errorf("协议模板探测失败，可在确认剩余尝试次数后重试"), nil
+						}
+						return jsonResult(map[string]any{"risk_id": input.RiskID, "probed": 1, "results": compactTargetHoneypotProbeResults([]map[string]any{result})})
+					}
 					if len(input.Paths) == 0 {
 						if cached, _ := t.cachedTargetHoneypotServiceProbeResults([]db.TaskTargetHoneypotProbeTarget{target}); len(cached) > 0 {
 							return jsonResult(map[string]any{"risk_id": input.RiskID, "replayed": true, "results": cached})
@@ -261,6 +283,57 @@ func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 			return jsonResult(map[string]any{"probed": completed, "failed": failed, "replayed": completed == 0 && failed == 0 && len(results) > 0, "omitted_results": omitted, "results": results})
 		},
 	)
+}
+
+func (t *ToolSet) runTargetHoneypotApplicationProbe(ctx context.Context, target db.TaskTargetHoneypotProbeTarget, protocol string) (map[string]any, error) {
+	if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
+		return nil, errors.New("task-scoped protocol probe is unavailable")
+	}
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if !slices.Contains(runpkg.SupportedApplicationProbeProtocols(), protocol) {
+		return nil, errors.New("application probe protocol is unsupported")
+	}
+	attempt, err := t.as.ClaimTaskTargetHoneypotProbeForProtocol(t.taskID, t.ownerNode, target.RiskID, protocol)
+	if err != nil {
+		return nil, err
+	}
+	if attempt == 0 {
+		return nil, errors.New("service probe attempt is unavailable")
+	}
+	target.ProbeApplicationProtocol = protocol
+	result, probeErr := t.targetHoneypotServiceProbe(ctx, target)
+	status := "failed"
+	errorClass := targetHoneypotProbeErrorClass(probeErr)
+	if probeErr == nil {
+		if result == nil {
+			probeErr = errTargetHoneypotProbeFailedObservation
+		} else {
+			switch result["observation_status"] {
+			case "observed":
+				status = "observed"
+			case "no_response":
+				status = "no_response"
+			case "failed":
+				probeErr = errTargetHoneypotProbeFailedObservation
+			default:
+				probeErr = errors.New("application protocol probe returned an invalid observation status")
+			}
+		}
+	}
+	if status == "failed" && errorClass == "" {
+		errorClass = db.TaskTargetHoneypotProbeErrorResponse
+	}
+	if err := t.as.FinishTaskTargetHoneypotProbe(t.taskID, t.ownerNode, target.RiskID, attempt, status, errorClass); err != nil {
+		return nil, fmt.Errorf("finish application protocol probe: %w", err)
+	}
+	if probeErr != nil {
+		return nil, probeErr
+	}
+	if result == nil {
+		result = make(map[string]any)
+	}
+	result["probe_application_protocol"] = protocol
+	return result, nil
 }
 
 func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target db.TaskTargetHoneypotProbeTarget, paths []string) ([]map[string]any, int, int) {

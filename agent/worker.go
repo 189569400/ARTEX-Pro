@@ -904,9 +904,16 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 	if !canProbeTCP {
 		return nil, errors.New("authorized TCP Runner is unavailable")
 	}
+	probeProtocol := target.ProbeApplicationProtocol
+	probeKind := "auto"
+	if probeProtocol == "" {
+		probeProtocol = target.ApplicationProtocol
+	} else {
+		probeKind = "application"
+	}
 	response, err := tcpProbe.ExecuteTCPProbe(ctx, commandRun, runpkg.ProbeRequest{
-		Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
-		Kind: "auto", TimeoutMS: 3000,
+		Host: target.Host, Port: target.Port, ApplicationProtocol: probeProtocol,
+		Kind: probeKind, TimeoutMS: 3000,
 	})
 	if err != nil {
 		return nil, err
@@ -914,8 +921,8 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 	detection := TargetHoneypotTCPDetection{
 		TaskID: taskID, IntentID: intentID, RiskID: target.RiskID,
 		Host: target.Host, Port: target.Port, Scheme: target.Scheme,
-		ApplicationProtocol: target.ApplicationProtocol,
-		ProbeKind:           response.Kind, ApplicationRequestSent: response.ApplicationRequestSent,
+		ApplicationProtocol: target.ApplicationProtocol, ProbeApplicationProtocol: probeProtocol,
+		ProbeKind: response.Kind, ApplicationRequestSent: response.ApplicationRequestSent,
 		Response: response.Data, Truncated: response.Truncated,
 		ResponsePhase:       response.ResponsePhase,
 		ResponseTermination: response.ResponseTermination,
@@ -932,12 +939,13 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 	result := map[string]any{
 		"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
 		"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
-		"probe_kind": response.Kind, "response": response.Data, "truncated": response.Truncated,
+		"probe_application_protocol": probeProtocol,
+		"probe_kind":                 response.Kind, "response": response.Data, "truncated": response.Truncated,
 		"response_phase":       response.ResponsePhase,
 		"response_termination": response.ResponseTermination,
 		"tls":                  response.TLS, "error": response.Error,
 	}
-	if target.ApplicationProtocol == "" && canProbeHTTP {
+	if probeProtocol == "" && canProbeHTTP {
 		if scheme, shouldProbe := targetHoneypotHTTPFallbackScheme(response); shouldProbe {
 			targetURL, urlErr := targetHoneypotProbeURL(target.Host, target.Port, scheme)
 			if urlErr == nil {

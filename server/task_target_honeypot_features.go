@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v11"
-	targetHoneypotFeatureSchemaVersion    = 11
+	targetHoneypotFeatureVersion          = "v12"
+	targetHoneypotFeatureSchemaVersion    = 12
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -82,22 +82,23 @@ type targetHoneypotHTTPFeatureSnapshot struct {
 }
 
 type targetHoneypotTCPFeatureSnapshot struct {
-	Available              bool   `json:"available"`
-	ProbeKind              string `json:"probe_kind,omitempty"`
-	ApplicationRequestSent *bool  `json:"application_request_sent,omitempty"`
-	ResponsePhase          string `json:"response_phase,omitempty"`
-	ResponseTermination    string `json:"response_termination,omitempty"`
-	ResponseBytes          int    `json:"response_bytes"`
-	ResponseSHA256         string `json:"response_sha256,omitempty"`
-	ResponseShapeSHA256    string `json:"response_shape_sha256,omitempty"`
-	ResponseContentClass   string `json:"response_content_class,omitempty"`
-	ResponseLengthBucket   string `json:"response_length_bucket,omitempty"`
-	ResponseHashFull       bool   `json:"response_hash_is_complete"`
-	Failed                 bool   `json:"failed"`
-	TLSVersion             string `json:"tls_version,omitempty"`
-	TLSCipherSuite         string `json:"tls_cipher_suite,omitempty"`
-	TLSALPN                string `json:"tls_alpn,omitempty"`
-	TLSCertSHA256          string `json:"tls_certificate_sha256,omitempty"`
+	Available                bool   `json:"available"`
+	ProbeKind                string `json:"probe_kind,omitempty"`
+	ProbeApplicationProtocol string `json:"probe_application_protocol,omitempty"`
+	ApplicationRequestSent   *bool  `json:"application_request_sent,omitempty"`
+	ResponsePhase            string `json:"response_phase,omitempty"`
+	ResponseTermination      string `json:"response_termination,omitempty"`
+	ResponseBytes            int    `json:"response_bytes"`
+	ResponseSHA256           string `json:"response_sha256,omitempty"`
+	ResponseShapeSHA256      string `json:"response_shape_sha256,omitempty"`
+	ResponseContentClass     string `json:"response_content_class,omitempty"`
+	ResponseLengthBucket     string `json:"response_length_bucket,omitempty"`
+	ResponseHashFull         bool   `json:"response_hash_is_complete"`
+	Failed                   bool   `json:"failed"`
+	TLSVersion               string `json:"tls_version,omitempty"`
+	TLSCipherSuite           string `json:"tls_cipher_suite,omitempty"`
+	TLSALPN                  string `json:"tls_alpn,omitempty"`
+	TLSCertSHA256            string `json:"tls_certificate_sha256,omitempty"`
 }
 
 type targetHoneypotAssetFeatureSnapshot struct {
@@ -161,11 +162,12 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 	} else if err == nil && summary.TCPProbeAvailable && validTargetHoneypotTCPResponseTermination(summary.TCPResponseTermination) {
 		snapshot.TCP = &targetHoneypotTCPFeatureSnapshot{
 			Available: true, ProbeKind: targetHoneypotFeatureSafeToken(summary.TCPProbeKind, 64),
-			ApplicationRequestSent: summary.TCPApplicationRequestSent,
-			ResponsePhase:          targetHoneypotTCPResponsePhase(summary.TCPResponsePhase),
-			ResponseHashFull:       !summary.TCPResponseTruncated,
-			ResponseTermination:    summary.TCPResponseTermination,
-			Failed:                 summary.TCPProbeError != "",
+			ProbeApplicationProtocol: targetHoneypotFeatureProtocolToken(summary.TCPProbeApplicationProtocol, 32),
+			ApplicationRequestSent:   summary.TCPApplicationRequestSent,
+			ResponsePhase:            targetHoneypotTCPResponsePhase(summary.TCPResponsePhase),
+			ResponseHashFull:         !summary.TCPResponseTruncated,
+			ResponseTermination:      summary.TCPResponseTermination,
+			Failed:                   summary.TCPProbeError != "",
 		}
 	}
 	if summary.AssetType != "" || summary.ServiceType != "" || summary.ServiceName != "" || summary.PageTitle != "" ||
@@ -212,12 +214,13 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 		add(targetHoneypotFeatureStringListsOverlap(left.AuthChallengeSchemes, right.AuthChallengeSchemes), "http.auth_challenge_match", 1)
 	}
 	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
-		requestContextMatches := left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
-			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent
+		probeProtocolMatches := left.ProbeApplicationProtocol == right.ProbeApplicationProtocol
+		requestContextMatches := probeProtocolMatches && (left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
+			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent)
 		responsePhaseMatches := targetHoneypotTCPResponsePhaseMatches(left.ResponsePhase, right.ResponsePhase) &&
 			targetHoneypotTCPResponsePhaseConsistent(left.ResponsePhase, left.ApplicationRequestSent) &&
 			targetHoneypotTCPResponsePhaseConsistent(right.ResponsePhase, right.ApplicationRequestSent)
-		shapeContextMatches := left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil &&
+		shapeContextMatches := probeProtocolMatches && left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil &&
 			*left.ApplicationRequestSent == *right.ApplicationRequestSent && left.ProbeKind != "" && left.ProbeKind == right.ProbeKind && responsePhaseMatches
 		add(requestContextMatches && responsePhaseMatches && left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
 		add(shapeContextMatches && left.ResponseHashFull && right.ResponseHashFull &&
@@ -919,10 +922,11 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 	}
 	features := &targetHoneypotTCPFeatureSnapshot{
 		Available: evidence.TCPProbeAvailable, ProbeKind: targetHoneypotFeatureSafeToken(evidence.TCPProbeKind, 64),
-		ApplicationRequestSent: evidence.TCPApplicationRequestSent,
-		ResponsePhase:          targetHoneypotTCPResponsePhase(evidence.TCPResponsePhase),
-		ResponseTermination:    targetHoneypotTCPResponseTermination(evidence.TCPResponseTermination),
-		ResponseBytes:          len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
+		ProbeApplicationProtocol: targetHoneypotFeatureProtocolToken(evidence.TCPProbeApplicationProtocol, 32),
+		ApplicationRequestSent:   evidence.TCPApplicationRequestSent,
+		ResponsePhase:            targetHoneypotTCPResponsePhase(evidence.TCPResponsePhase),
+		ResponseTermination:      targetHoneypotTCPResponseTermination(evidence.TCPResponseTermination),
+		ResponseBytes:            len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
 		Failed: evidence.TCPProbeError != "",
 	}
 	if len(evidence.TCPProbeResponse) > 0 {

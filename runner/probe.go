@@ -72,12 +72,17 @@ func normalizeProbeRequest(request ProbeRequest) (ProbeRequest, error) {
 		request.Kind = "auto"
 	}
 	switch request.Kind {
-	case "auto", "banner", "tls":
+	case "auto", "banner", "tls", "application":
 	default:
 		return ProbeRequest{}, fmt.Errorf("TCP probe kind is invalid")
 	}
 	if !validProbeApplicationProtocol(request.ApplicationProtocol) {
 		return ProbeRequest{}, fmt.Errorf("TCP probe application protocol is invalid")
+	}
+	if request.Kind == "application" {
+		if _, ok := applicationProbeRequest(request.ApplicationProtocol); !ok {
+			return ProbeRequest{}, fmt.Errorf("TCP application probe template is unavailable")
+		}
 	}
 	if request.TimeoutMS < 0 || request.TimeoutMS > 8000 {
 		return ProbeRequest{}, fmt.Errorf("TCP probe timeout is invalid")
@@ -107,6 +112,12 @@ func validProbeApplicationProtocol(protocol string) bool {
 	default:
 		return false
 	}
+}
+
+// SupportedApplicationProbeProtocols returns the bounded read-only templates
+// available to an agent when passive evidence is inconclusive.
+func SupportedApplicationProbeProtocols() []string {
+	return []string{"amqp", "dns", "kafka", "ldap", "memcached", "mongodb", "mssql", "mqtt", "postgresql", "redis"}
 }
 
 func (s *Server) tcpProbe(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +178,11 @@ func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequ
 	if request.Kind == "tls" {
 		response := probeTLS(ctx, conn, request.Host)
 		response.ApplicationRequestSent = boolPointer(false)
+		return response
+	}
+	if request.Kind == "application" {
+		response := probeApplicationProtocol(ctx, conn, request.Host, request.ApplicationProtocol, probeTimeout(request.TimeoutMS))
+		response.Kind = "application"
 		return response
 	}
 	window := probeTimeout(request.TimeoutMS) / 6

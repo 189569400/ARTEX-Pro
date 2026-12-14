@@ -1715,3 +1715,77 @@ func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) 
 		t.Fatalf("claim after retry limit=%d, err=%v; want no further attempts", attempt, err)
 	}
 }
+
+func TestHoneypotProtocolProbeCanFollowObservationWithinAttemptLimit(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	var taskID int64
+	var ip string
+	t.Cleanup(func() {
+		if taskID > 0 {
+			if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, taskID); err != nil {
+				t.Errorf("delete fixture task: %v", err)
+			}
+		}
+		if ip != "" {
+			if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, ip); err != nil {
+				t.Errorf("delete fixture asset: %v", err)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("后续协议模板探测", "验证模板探测沿用风险次数上限", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID = task.ID
+	now := time.Now().UnixNano()
+	ip = fmt.Sprintf("198.18.%d.%d", byte(now>>8), byte(now))
+	assetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: ip, OpenPorts: []PortService{{Port: 18081, Service: "tcp"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "只读服务探测"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID); err != nil {
+		t.Fatalf("create anchored probe candidate: %v", err)
+	}
+	candidates, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("initial candidates=%d, err=%v; want 1", len(candidates), err)
+	}
+	riskID := candidates[0].RiskID
+	attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID)
+	if err != nil || attempt != 1 {
+		t.Fatalf("claim passive attempt=%d, err=%v; want first attempt", attempt, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, riskID, attempt, "observed", ""); err != nil {
+		t.Fatalf("finish passive observation: %v", err)
+	}
+	attempt, err = assets.ClaimTaskTargetHoneypotProbeForProtocol(task.ID, intentID, riskID, "redis")
+	if err != nil || attempt != 2 {
+		t.Fatalf("claim explicit protocol attempt=%d, err=%v; want second attempt", attempt, err)
+	}
+	target, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID)
+	if err != nil || !matched || target.ProbeApplicationProtocol != "redis" {
+		t.Fatalf("active explicit protocol target=%+v matched=%v err=%v", target, matched, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, riskID, attempt, "observed", ""); err != nil {
+		t.Fatalf("finish explicit protocol observation: %v", err)
+	}
+	if attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID); err != nil || attempt != 0 {
+		t.Fatalf("passive claim after observation=%d, err=%v; want no claim", attempt, err)
+	}
+	attempt, err = assets.ClaimTaskTargetHoneypotProbeForProtocol(task.ID, intentID, riskID, "mqtt")
+	if err != nil || attempt != 3 {
+		t.Fatalf("claim final protocol attempt=%d, err=%v; want third attempt", attempt, err)
+	}
+	if attempt, err = assets.ClaimTaskTargetHoneypotProbeForProtocol(task.ID, intentID, riskID, "redis"); err != nil || attempt != 0 {
+		t.Fatalf("claim after attempt limit=%d, err=%v; want no claim", attempt, err)
+	}
+}

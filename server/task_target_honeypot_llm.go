@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v56"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v57"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                 = 4 * time.Minute
@@ -101,6 +101,7 @@ type targetHoneypotLLMSummary struct {
 	ResponseBodyTruncated                        bool                                       `json:"response_body_truncated,omitempty"`
 	TCPProbeAvailable                            bool                                       `json:"tcp_probe_available"`
 	TCPProbeKind                                 string                                     `json:"tcp_probe_kind,omitempty"`
+	TCPProbeApplicationProtocol                  string                                     `json:"tcp_probe_application_protocol,omitempty"`
 	TCPApplicationRequestSent                    *bool                                      `json:"tcp_application_request_sent,omitempty"`
 	TCPResponsePhase                             string                                     `json:"tcp_response_phase,omitempty"`
 	TCPResponseTermination                       string                                     `json:"tcp_response_termination,omitempty"`
@@ -121,36 +122,37 @@ type targetHoneypotLLMSummary struct {
 }
 
 type targetHoneypotPriorObservation struct {
-	AssessmentID              int64                         `json:"assessment_id"`
-	ObservedAt                time.Time                     `json:"observed_at"`
-	TransportProtocol         string                        `json:"transport_protocol"`
-	ApplicationProtocol       string                        `json:"application_protocol,omitempty"`
-	SignalIDs                 []string                      `json:"signal_ids,omitempty"`
-	RequestPath               string                        `json:"request_path,omitempty"`
-	TargetURLHash             string                        `json:"target_url_sha256,omitempty"`
-	RequestMethod             string                        `json:"request_method,omitempty"`
-	HTTPStatus                int                           `json:"http_status,omitempty"`
-	ResponseHeaders           map[string][]string           `json:"response_headers,omitempty"`
-	ResponseHeaderNames       []string                      `json:"response_header_names,omitempty"`
-	SetCookieShapes           []string                      `json:"set_cookie_shapes,omitempty"`
-	ResponseHeaderValueHashes map[string][]string           `json:"response_header_value_hashes,omitempty"`
-	ResponseBody              string                        `json:"response_body,omitempty"`
-	ResponseBodyBase64        string                        `json:"response_body_base64,omitempty"`
-	ResponseBodySHA256        string                        `json:"response_body_sha256,omitempty"`
-	ResponseBodyTruncated     bool                          `json:"response_body_truncated,omitempty"`
-	TCPProbeKind              string                        `json:"tcp_probe_kind,omitempty"`
-	TCPApplicationRequestSent *bool                         `json:"tcp_application_request_sent,omitempty"`
-	TCPResponsePhase          string                        `json:"tcp_response_phase,omitempty"`
-	TCPResponseTermination    string                        `json:"tcp_response_termination,omitempty"`
-	HTTPProbeAttempted        bool                          `json:"http_probe_attempted,omitempty"`
-	HTTPProbeFailed           bool                          `json:"http_probe_failed,omitempty"`
-	TCPProbeAvailable         bool                          `json:"tcp_probe_available,omitempty"`
-	TCPProbeErrorPresent      bool                          `json:"tcp_probe_error_present,omitempty"`
-	TCPResponse               string                        `json:"tcp_response,omitempty"`
-	TCPResponseBase64         string                        `json:"tcp_response_base64,omitempty"`
-	TCPResponseSHA256         string                        `json:"tcp_response_sha256,omitempty"`
-	TCPResponseTruncated      bool                          `json:"tcp_response_truncated,omitempty"`
-	TLS                       *targetHoneypotTLSObservation `json:"tls,omitempty"`
+	AssessmentID                int64                         `json:"assessment_id"`
+	ObservedAt                  time.Time                     `json:"observed_at"`
+	TransportProtocol           string                        `json:"transport_protocol"`
+	ApplicationProtocol         string                        `json:"application_protocol,omitempty"`
+	SignalIDs                   []string                      `json:"signal_ids,omitempty"`
+	RequestPath                 string                        `json:"request_path,omitempty"`
+	TargetURLHash               string                        `json:"target_url_sha256,omitempty"`
+	RequestMethod               string                        `json:"request_method,omitempty"`
+	HTTPStatus                  int                           `json:"http_status,omitempty"`
+	ResponseHeaders             map[string][]string           `json:"response_headers,omitempty"`
+	ResponseHeaderNames         []string                      `json:"response_header_names,omitempty"`
+	SetCookieShapes             []string                      `json:"set_cookie_shapes,omitempty"`
+	ResponseHeaderValueHashes   map[string][]string           `json:"response_header_value_hashes,omitempty"`
+	ResponseBody                string                        `json:"response_body,omitempty"`
+	ResponseBodyBase64          string                        `json:"response_body_base64,omitempty"`
+	ResponseBodySHA256          string                        `json:"response_body_sha256,omitempty"`
+	ResponseBodyTruncated       bool                          `json:"response_body_truncated,omitempty"`
+	TCPProbeKind                string                        `json:"tcp_probe_kind,omitempty"`
+	TCPProbeApplicationProtocol string                        `json:"tcp_probe_application_protocol,omitempty"`
+	TCPApplicationRequestSent   *bool                         `json:"tcp_application_request_sent,omitempty"`
+	TCPResponsePhase            string                        `json:"tcp_response_phase,omitempty"`
+	TCPResponseTermination      string                        `json:"tcp_response_termination,omitempty"`
+	HTTPProbeAttempted          bool                          `json:"http_probe_attempted,omitempty"`
+	HTTPProbeFailed             bool                          `json:"http_probe_failed,omitempty"`
+	TCPProbeAvailable           bool                          `json:"tcp_probe_available,omitempty"`
+	TCPProbeErrorPresent        bool                          `json:"tcp_probe_error_present,omitempty"`
+	TCPResponse                 string                        `json:"tcp_response,omitempty"`
+	TCPResponseBase64           string                        `json:"tcp_response_base64,omitempty"`
+	TCPResponseSHA256           string                        `json:"tcp_response_sha256,omitempty"`
+	TCPResponseTruncated        bool                          `json:"tcp_response_truncated,omitempty"`
+	TLS                         *targetHoneypotTLSObservation `json:"tls,omitempty"`
 }
 
 type targetHoneypotRelatedEndpointObservation struct {
@@ -407,9 +409,11 @@ const targetHoneypotLLMActivityEndpointSystem = `matched_endpoint 是控制面�
 
 const targetHoneypotLLMActivityMatchBasisSystem = `endpoint_match_basis=scheme_host_port 表示工具记录明确包含当前候选的协议、主机和端口；host_port 表示只明确包含主机和端口，记录没有写明协议，不能从这个字段单独推断 HTTP 与 HTTPS。若记录明确出现相同主机端口但使用另一协议，控制面不会将它关联到当前候选。`
 
-const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；Set-Cookie 形状只包含 Cookie 值的字符类别、长度区间和标准属性名称，不包含 Cookie 名称或值，仅在双方都有此类形状时比较。Cookie 形状重合是弱辅助相关性，不能单独确认蜜罐。Server 响应头值可跨请求路径比较，只表示同一主机不同 HTTP 端点返回了相同响应头值；可能由共享反向代理、默认站点或负载均衡造成，是弱相关线索，不能单独确认蜜罐。TCP 响应只比较相同探测类型、相同应用层请求状态、双方阶段均已知且相同、并且双方均有完整响应摘要的探测；阶段未知的一侧不参与跨端点 TCP 响应比较。TLS 只比较有效证书指纹。相同端口和传输协议下的不同 application_protocol 变体会分别保留；它们是不同观察上下文，不代表独立主机或独立证据，不得只按条目数量累加置信度。跨端点相似不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
+const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；Set-Cookie 形状只包含 Cookie 值的字符类别、长度区间和标准属性名称，不包含 Cookie 名称或值，仅在双方都有此类形状时比较。Cookie 形状重合是弱辅助相关性，不能单独确认蜜罐。Server 响应头值可跨请求路径比较，只表示同一主机不同 HTTP 端点返回了相同响应头值；可能由共享反向代理、默认站点或负载均衡造成，是弱相关线索，不能单独确认蜜罐。TCP 响应只比较相同探测类型、相同 tcp_probe_application_protocol、相同应用层请求状态、双方阶段均已知且相同、并且双方均有完整响应摘要的探测；阶段未知的一侧不参与跨端点 TCP 响应比较。TLS 只比较有效证书指纹。相同端口和传输协议下的不同 application_protocol 或 tcp_probe_application_protocol 变体会分别保留；它们是不同观察上下文，不代表独立主机或独立证据，不得只按条目数量累加置信度。跨端点相似不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
 
-const targetHoneypotLLMTCPReadOutcomeSystem = `tcp_response_phase 标明 tcp_response_termination 所属的读取阶段：banner 表示未发送应用层请求时读取服务主动响应；application_protocol 表示发送固定只读应用协议请求后的读取。前者要求 tcp_application_request_sent=false，后者要求其为 true。若 Runner 后续尝试 TLS 握手并将 probe_kind 标为 tls，阶段和结束状态仍描述之前的 TCP 读取，不描述 TLS 握手；TLS 握手失败本身不生成 tcp_response_termination。历史记录缺少 tcp_response_phase 时阶段未知，不要推断。tcp_response_termination 描述 Runner 读取目标 TCP 响应时观察到的结束方式：frame_complete 表示固定长度协议帧已完整读取；peer_closed 表示对端关闭连接；timeout 表示在有界等待期内未读到更多数据；read_error 表示读取失败；size_limit 表示达到采集上限。阶段与响应字节数共同解释采集状态，不等同于协议语义结论。超时、关闭、读取失败或达到上限单独都不能支持蜜罐判定；跨任务只有相同探测类型、应用层请求状态和已知响应阶段下相同的结束方式才是一项弱相似线索。`
+const targetHoneypotLLMTCPReadOutcomeSystem = `application_protocol 是资产服务元数据；tcp_probe_application_protocol 是本次 TCP 请求所选的 Runner 协议模板，不能据此认定目标确实运行该协议。tcp_application_request_sent=false 表示模板没有发送，响应属于被动读取。probe_kind=application 表示本次单独发送了所选的只读模板；probe_kind=auto 可能先收到服务主动响应而没有发送模板。
+
+tcp_response_phase 标明 tcp_response_termination 所属的读取阶段：banner 表示未发送应用层请求时读取服务主动响应；application_protocol 表示发送固定只读应用协议请求后的读取。前者要求 tcp_application_request_sent=false，后者要求其为 true。若 Runner 后续尝试 TLS 握手并将 probe_kind 标为 tls，阶段和结束状态仍描述之前的 TCP 读取，不描述 TLS 握手；TLS 握手失败本身不生成 tcp_response_termination。历史记录缺少 tcp_response_phase 时阶段未知，不要推断。tcp_response_termination 描述 Runner 读取目标 TCP 响应时观察到的结束方式：frame_complete 表示固定长度协议帧已完整读取；peer_closed 表示对端关闭连接；timeout 表示在有界等待期内未读到更多数据；read_error 表示读取失败；size_limit 表示达到采集上限。阶段与响应字节数共同解释采集状态，不等同于协议语义结论。超时、关闭、读取失败或达到上限单独都不能支持蜜罐判定；跨任务只有相同探测类型、相同 tcp_probe_application_protocol、应用层请求状态和已知响应阶段下相同的结束方式才是一项弱相似线索。`
 
 const targetHoneypotLLMAdversarialSystem = `裁定时必须做双向反证，不能把“出现特征”直接当成蜜罐：先列出最强的蜜罐解释，再认真尝试用正常服务解释同一现象。正常解释至少检查：资产指纹或服务名过期/误报、反向代理或负载均衡、Host/SNI/虚拟主机差异、认证与权限边界、维护或部分部署、版本差异、协议协商阶段、错误路由和默认站点。对服务与行为不一致，判断该差异是否能由这些正常机制具体解释；对服务不完整，区分真实的部分部署/受限接口与诱饵式假实现。TLS 证书字段仅是未验证的观测元数据；若 http_allow_invalid_tls_cert=true，HTTP 页面也是在未验证证书链的条件下读取，不能把证书是否可信作为蜜罐证据。仅当正常解释无法解释本次直接交换明确呈现的协议语义矛盾，或当前直接交换与符合证据分级的多路径历史行为共同呈现的跨请求矛盾、稳定模拟行为或明确诱捕动作时，才确认蜜罐。正常结论必须指出输入中哪种具体正常机制解释了可疑现象及其支持证据；若两边都说得通或关键条件未验证，使用 inconclusive。adversarial_analysis 必须用中文写 2 至 4 句，依次概括最强蜜罐证据、最强正常解释及其是否成立、当前结论为何胜出或还缺什么证据；只能引用输入中实际存在的事实，不得臆测。`
 
@@ -520,6 +524,7 @@ func targetHoneypotLLMSummaryForRisk(risk *db.TaskTargetHoneypot, evidence ...*t
 		if observation.TCPProbeAvailable {
 			summary.TCPProbeAvailable = true
 			summary.TCPProbeKind = observation.TCPProbeKind
+			summary.TCPProbeApplicationProtocol = observation.TCPProbeApplicationProtocol
 			summary.TCPApplicationRequestSent = observation.TCPApplicationRequestSent
 			summary.TCPResponsePhase = targetHoneypotTCPResponsePhase(observation.TCPResponsePhase)
 			summary.TCPResponseTermination = targetHoneypotTCPResponseTermination(observation.TCPResponseTermination)
@@ -971,6 +976,7 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 		port                int
 		scheme              string
 		applicationProtocol string
+		tcpProbeProtocol    string
 	}
 	seenRelatedEndpoints := make(map[relatedEndpointKey]struct{}, len(summary.RelatedEndpointObservations))
 	for _, related := range summary.RelatedEndpointObservations {
@@ -983,6 +989,7 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 		key := relatedEndpointKey{
 			port: related.Port, scheme: related.Scheme,
 			applicationProtocol: strings.ToLower(strings.TrimSpace(related.Observation.ApplicationProtocol)),
+			tcpProbeProtocol:    strings.ToLower(strings.TrimSpace(related.Observation.TCPProbeApplicationProtocol)),
 		}
 		if _, exists := seenRelatedEndpoints[key]; exists {
 			return errors.New("蜜罐 LLM 同主机跨端点观察重复")
@@ -1032,7 +1039,8 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 		}
 	}
 	if summary.TCPProbeAvailable {
-		if summary.TCPProbeKind != "auto" && summary.TCPProbeKind != "banner" && summary.TCPProbeKind != "tls" ||
+		if summary.TCPProbeKind != "auto" && summary.TCPProbeKind != "banner" && summary.TCPProbeKind != "tls" && summary.TCPProbeKind != "application" ||
+			!validTargetHoneypotLLMApplicationProtocol(summary.TCPProbeApplicationProtocol) ||
 			len(summary.TCPResponse) > targetHoneypotLLMTCPResponseLimit ||
 			len(summary.TCPResponseBase64) > base64.StdEncoding.EncodedLen(targetHoneypotLLMTCPResponseLimit) ||
 			len(summary.TCPResponseHex) > hex.EncodedLen(targetHoneypotLLMTCPResponseLimit) ||
@@ -1062,7 +1070,7 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 				}
 			}
 		}
-	} else if summary.TCPProbeKind != "" || summary.TCPApplicationRequestSent != nil || summary.TCPResponse != "" || summary.TCPResponseBase64 != "" || summary.TCPResponseHex != "" ||
+	} else if summary.TCPProbeKind != "" || summary.TCPProbeApplicationProtocol != "" || summary.TCPApplicationRequestSent != nil || summary.TCPResponse != "" || summary.TCPResponseBase64 != "" || summary.TCPResponseHex != "" ||
 		summary.TCPResponseTruncated || summary.TCPResponsePhase != "" || summary.TCPResponseTermination != "" || summary.TCPProbeError != "" || summary.TCPProbeTLS != nil {
 		return errors.New("蜜罐 LLM 摘要证据级别与 TCP 内容不一致")
 	}
@@ -1990,10 +1998,16 @@ func targetHoneypotReviewedSummaryFromFeatures(snapshotsJSON []byte) (targetHone
 		if features.Endpoint.Scheme == "" && features.Endpoint.ApplicationProtocol == "" {
 			continue
 		}
-		return targetHoneypotLLMSummary{
+		summary := targetHoneypotLLMSummary{
 			TransportProtocol:   targetHoneypotLLMText(features.Endpoint.Scheme, 16),
 			ApplicationProtocol: targetHoneypotLLMText(features.Endpoint.ApplicationProtocol, 32),
-		}, true
+		}
+		if features.TCP != nil {
+			summary.TCPProbeAvailable = features.TCP.Available
+			summary.TCPProbeKind = targetHoneypotLLMText(features.TCP.ProbeKind, 32)
+			summary.TCPProbeApplicationProtocol = targetHoneypotLLMText(features.TCP.ProbeApplicationProtocol, 32)
+		}
+		return summary, true
 	}
 	return targetHoneypotLLMSummary{}, false
 }
@@ -2044,24 +2058,25 @@ func targetHoneypotAssessmentEvidenceFromSummary(summary targetHoneypotLLMSummar
 		return nil, false, nil
 	}
 	observation := &targetHoneypotAssessmentEvidence{
-		TargetURL:                 summary.TargetURL,
-		RequestMethod:             summary.RequestMethod,
-		RequestHeaders:            summary.RequestHeaders,
-		RequestBody:               summary.RequestBody,
-		ResponseStatus:            summary.ResponseStatus,
-		ResponseHeaders:           summary.ResponseHeaders,
-		ResponseBodyTruncated:     summary.ResponseBodyTruncated,
-		HTTPProbeAttempted:        summary.HTTPProbeAttempted,
-		HTTPProbeFailed:           summary.HTTPProbeFailed,
-		HTTPAllowInvalidTLSCert:   summary.HTTPAllowInvalidTLSCert,
-		TCPProbeAvailable:         summary.TCPProbeAvailable,
-		TCPProbeKind:              summary.TCPProbeKind,
-		TCPApplicationRequestSent: summary.TCPApplicationRequestSent,
-		TCPResponsePhase:          summary.TCPResponsePhase,
-		TCPResponseTermination:    summary.TCPResponseTermination,
-		TCPProbeTruncated:         summary.TCPResponseTruncated,
-		TCPProbeError:             summary.TCPProbeError,
-		TCPProbeTLS:               summary.TCPProbeTLS,
+		TargetURL:                   summary.TargetURL,
+		RequestMethod:               summary.RequestMethod,
+		RequestHeaders:              summary.RequestHeaders,
+		RequestBody:                 summary.RequestBody,
+		ResponseStatus:              summary.ResponseStatus,
+		ResponseHeaders:             summary.ResponseHeaders,
+		ResponseBodyTruncated:       summary.ResponseBodyTruncated,
+		HTTPProbeAttempted:          summary.HTTPProbeAttempted,
+		HTTPProbeFailed:             summary.HTTPProbeFailed,
+		HTTPAllowInvalidTLSCert:     summary.HTTPAllowInvalidTLSCert,
+		TCPProbeAvailable:           summary.TCPProbeAvailable,
+		TCPProbeKind:                summary.TCPProbeKind,
+		TCPProbeApplicationProtocol: summary.TCPProbeApplicationProtocol,
+		TCPApplicationRequestSent:   summary.TCPApplicationRequestSent,
+		TCPResponsePhase:            summary.TCPResponsePhase,
+		TCPResponseTermination:      summary.TCPResponseTermination,
+		TCPProbeTruncated:           summary.TCPResponseTruncated,
+		TCPProbeError:               summary.TCPProbeError,
+		TCPProbeTLS:                 summary.TCPProbeTLS,
 	}
 	if summary.ResponseBodyBase64 != "" {
 		body, err := base64.StdEncoding.DecodeString(summary.ResponseBodyBase64)
