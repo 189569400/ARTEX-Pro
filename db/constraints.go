@@ -1,26 +1,33 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
 
-// Constraint is one operator-authored operation constraint for a task: kind=allow
-// (permitted operations) or kind=deny (forbidden operations), free-text. Stored in
-// task_constraints, keyed by exploration_id (cascades with the exploration).
+const (
+	ConstraintAI         = "ai"
+	ConstraintTargetPort = "target_port"
+)
+
+var ErrConstraintMismatch = errors.New("约束不存在或执行方式不匹配，请刷新后重试")
+
 type Constraint struct {
-	ID        int64     `json:"id"`
-	Kind      string    `json:"kind"` // allow | deny
-	Text      string    `json:"text"`
-	Origin    string    `json:"origin,omitempty"` // goals | human | system
-	CreatedAt time.Time `json:"created_at"`
+	ID          int64     `json:"id"`
+	Kind        string    `json:"kind"` // allow | deny
+	Text        string    `json:"text"`
+	Enforcement string    `json:"enforcement"`
+	Origin      string    `json:"origin,omitempty"` // goals | human | system
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // ListConstraints returns this exploration's constraints, allow before deny, oldest
 // first within each group (stable render order for the prompt block + UI).
 func (s *ExplorationStore) ListConstraints() ([]Constraint, error) {
 	rows, err := s.db.Query(`
-SELECT id, kind, text, COALESCE(origin,''), created_at
+SELECT id, kind, text, COALESCE(origin,''), created_at, COALESCE(enforcement,'ai')
 FROM task_constraints WHERE exploration_id=$1
 ORDER BY (kind='deny'), id`, s.expID)
 	if err != nil {
@@ -30,7 +37,7 @@ ORDER BY (kind='deny'), id`, s.expID)
 	var out []Constraint
 	for rows.Next() {
 		var c Constraint
-		if err := rows.Scan(&c.ID, &c.Kind, &c.Text, &c.Origin, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.Kind, &c.Text, &c.Origin, &c.CreatedAt, &c.Enforcement); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -38,35 +45,69 @@ ORDER BY (kind='deny'), id`, s.expID)
 	return out, rows.Err()
 }
 
-// AddConstraint inserts one constraint (kind must be allow|deny) and returns its id.
+// The UI and agent use the same effective scope as the network gate. A standalone
+// exploration can have prompts without a corresponding task.
+func (s *ExplorationStore) ConstraintsWithPolicy() ([]Constraint, TaskPortPolicy, error) {
+	rows, err := s.ListConstraints()
+	if err != nil {
+		return nil, TaskPortPolicy{}, err
+	}
+	var scope []byte
+	var description, goal string
+	err = s.db.QueryRow(`SELECT port_scope, CASE WHEN port_scope IS NULL THEN COALESCE(description,'') ELSE '' END,
+ CASE WHEN port_scope IS NULL THEN COALESCE(goal,'') ELSE '' END FROM tasks
+WHERE exploration_id=$1 AND deleted_at IS NULL`, s.expID).Scan(&scope, &description, &goal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return rows, TaskPortPolicy{}, err
+	}
+	policy, err := effectivePortPolicy(scope, description, goal, rows)
+	return rows, policy, err
+}
+
+// Agent-authored free text can never opt into enforcement.
 func (s *ExplorationStore) AddConstraint(kind, text, origin string) (int64, error) {
+	return s.addConstraint(kind, text, origin, ConstraintAI)
+}
+
+func (s *ExplorationStore) AddHumanConstraint(kind, text, enforcement string) (int64, error) {
+	return s.addConstraint(kind, text, "human", enforcement)
+}
+
+func (s *ExplorationStore) addConstraint(kind, text, origin, enforcement string) (int64, error) {
 	if kind != "allow" && kind != "deny" {
 		return 0, fmt.Errorf("kind 必须是 allow 或 deny")
 	}
 	if origin == "" {
 		origin = "system"
 	}
+	if err := ValidateConstraintEnforcement(enforcement, text); err != nil {
+		return 0, err
+	}
 	var id int64
 	err := s.db.QueryRow(`
-INSERT INTO task_constraints(exploration_id, kind, text, origin)
-VALUES ($1, $2, $3, $4) RETURNING id`, s.expID, kind, text, origin).Scan(&id)
+INSERT INTO task_constraints(exploration_id, kind, text, origin, enforcement)
+VALUES ($1, $2, $3, $4, $5) RETURNING id`, s.expID, kind, text, origin, enforcement).Scan(&id)
 	return id, err
 }
 
-// UpdateConstraint rewrites a constraint's kind + text; scoped to this exploration.
-// Returns an error if no such constraint exists.
-func (s *ExplorationStore) UpdateConstraint(id int64, kind, text string) error {
+// Older clients must not silently turn a port restriction into free text.
+func (s *ExplorationStore) UpdateConstraint(id int64, kind, text, enforcement string) error {
 	if kind != "allow" && kind != "deny" {
 		return fmt.Errorf("kind 必须是 allow 或 deny")
 	}
+	if err := ValidateConstraintEnforcement(enforcement, text); err != nil {
+		return err
+	}
 	res, err := s.db.Exec(`
 UPDATE task_constraints SET kind=$1, text=$2, updated_at=now()
-WHERE id=$3 AND exploration_id=$4`, kind, text, id, s.expID)
+WHERE id=$3 AND exploration_id=$4 AND COALESCE(enforcement, 'ai')=$5`, kind, text, id, s.expID, enforcement)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("约束不存在")
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrConstraintMismatch
 	}
 	return nil
 }
@@ -78,8 +119,10 @@ func (s *ExplorationStore) DeleteConstraint(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("约束不存在")
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrConstraintMismatch
 	}
 	return nil
 }

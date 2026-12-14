@@ -30,10 +30,11 @@ func (s *Server) taskSecurityEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	environmentOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("environment_only")), "true")
-	events, total, err := s.m.PG().ListTaskSecurityEventsSearchPage(taskID, offset, size, environmentOnly, search)
+	grouped := r.URL.Query().Get("grouped") == "true"
+	events, total, err := s.m.PG().TaskSecurityEventPage(taskID, offset, size, environmentOnly, search, grouped)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events, "page": page, "size": size, "total": total})
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "page": page, "size": size, "total": total, "grouped": grouped})
 }

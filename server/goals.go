@@ -48,6 +48,15 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	if err := s.preparePortScope(ctx, t); err != nil {
+		if ctx.Err() == nil && !s.engine.IsDeleting(t.ID) {
+			s.pauseForPortScope(t, err)
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "第 0 轮目标拆解"})
 	goals := s.createGoals(ctx, t, func(r db.Activity) {
@@ -328,6 +337,12 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 func (s *Server) startAdmittedTask(t *Task, mode string) {
 	if !t.windowSnapshot().allowed(time.Now()) {
 		return
+	}
+	if mode != "bootstrap" && t.Store != nil {
+		pending, err := t.Store.PortScopePending()
+		if err != nil || pending {
+			mode = "bootstrap"
+		}
 	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {

@@ -263,6 +263,11 @@ func TestSandboxEgressEnforcesTaskPortScopeOnlyForTaskAssets(t *testing.T) {
 	}
 	check("198.51.100.37", 80, true)
 	check("198.51.100.37", 3306, false)
+	if _, err := task.Store.AddHumanConstraint("deny", "80", db.ConstraintTargetPort); err != nil {
+		t.Fatal(err)
+	}
+	check("198.51.100.37", 80, false)
+	check("198.51.100.37", 443, true)
 	check("pypi.org", 3306, true)
 }
 

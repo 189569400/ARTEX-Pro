@@ -294,6 +294,9 @@ CREATE TABLE IF NOT EXISTS task_constraints (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_constraints_exp ON task_constraints(exploration_id);
+-- Old archives restore missing fields as NULL. They must retain prompt-only semantics.
+ALTER TABLE task_constraints ADD COLUMN IF NOT EXISTS enforcement TEXT
+    CHECK (enforcement IN ('ai', 'target_port'));
 
 CREATE TABLE IF NOT EXISTS activity (
     id                 BIGSERIAL PRIMARY KEY,
@@ -559,6 +562,8 @@ CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 -- planner 心跳触发间隔(秒);补旧库。默认 300s(5min)。见 docs/planner-trigger-impl-plan.md
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
+-- NULL identifies tasks that predate structured port scopes.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS port_scope JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_limit BIGINT NOT NULL DEFAULT 0 CHECK (token_limit >= 0);
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;

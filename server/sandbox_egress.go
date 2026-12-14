@@ -117,6 +117,11 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, "任务端口授权范围无法读取")
 		return
 	}
+	if portPolicy.Pending() {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "task_port_scope", "", request.Host, request.Port, "")
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务端口范围尚未确认"})
+		return
+	}
 	if portPolicy.Explicit() {
 		targetHost, err := s.m.Assets().TaskHasAssetHost(request.TaskID, request.Host)
 		if err != nil {

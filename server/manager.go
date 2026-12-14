@@ -68,6 +68,7 @@ type Task struct {
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
+	portScopeMu          sync.Mutex
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
 	runWindowMu          sync.RWMutex

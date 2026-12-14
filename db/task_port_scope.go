@@ -1,16 +1,16 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 type TaskPortPolicy struct {
+	pending    bool
 	allowed    map[int]struct{}
 	excluded   map[int]struct{}
 	hasAllowed bool
@@ -40,11 +40,26 @@ func (d *DB) TaskPortPolicy(taskID int64) (TaskPortPolicy, error) {
 	if d == nil || taskID <= 0 {
 		return TaskPortPolicy{}, fmt.Errorf("task port policy requires a valid task")
 	}
+	return loadTaskPortPolicy(d, taskID)
+}
+
+func loadTaskPortPolicy(q taskTargetHoneypotQueryer, taskID int64) (TaskPortPolicy, error) {
+	var scope, rules []byte
 	var description, goal string
-	if err := d.QueryRow(`SELECT COALESCE(description,''), COALESCE(goal,'') FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&description, &goal); err != nil {
+	err := q.QueryRow(`SELECT t.port_scope,
+ CASE WHEN t.port_scope IS NULL THEN COALESCE(t.description,'') ELSE '' END,
+ CASE WHEN t.port_scope IS NULL THEN COALESCE(t.goal,'') ELSE '' END,
+ COALESCE((SELECT json_agg(json_build_object('kind', c.kind, 'text', c.text, 'enforcement', c.enforcement))
+   FROM task_constraints c WHERE c.exploration_id=t.exploration_id AND c.enforcement='target_port'), '[]'::json)
+ FROM tasks t WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).Scan(&scope, &description, &goal, &rules)
+	if err != nil {
 		return TaskPortPolicy{}, err
 	}
-	return parseTaskPortPolicy(description, goal)
+	var rows []Constraint
+	if err := json.Unmarshal(rules, &rows); err != nil {
+		return TaskPortPolicy{}, err
+	}
+	return effectivePortPolicy(scope, description, goal, rows)
 }
 
 func (d *DB) taskTargetPortAllowed(taskID int64, port int) (bool, error) {
@@ -55,12 +70,7 @@ func taskTargetPortAllowed(queryer taskTargetHoneypotQueryer, taskID int64, port
 	if queryer == nil || taskID <= 0 {
 		return false, fmt.Errorf("task port policy requires a valid task")
 	}
-	var description, goal string
-	err := queryer.QueryRow(`SELECT COALESCE(description,''), COALESCE(goal,'') FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&description, &goal)
-	if err != nil {
-		return false, err
-	}
-	policy, err := parseTaskPortPolicy(description, goal)
+	policy, err := loadTaskPortPolicy(queryer, taskID)
 	if err != nil {
 		return false, err
 	}
@@ -106,29 +116,6 @@ func (s *AssetStore) TaskHasAssetHost(taskID int64, rawHost string) (bool, error
 	return false, rows.Err()
 }
 
-func parseTaskPortPolicy(description, goal string) (TaskPortPolicy, error) {
-	text := description + "\n" + goal
-	allowed, hasAllowList, err := taskPortLists(text, []string{
-		"授权端口", "授权 tcp 端口", "授权tcp端口", "允许端口", "仅限端口", "仅扫描端口", "只扫描端口", "只访问端口",
-		"tcp 端口", "tcp端口", "authorized ports", "authorized tcp ports", "allowed ports", "only ports", "port scope",
-	}, true)
-	if err != nil {
-		return TaskPortPolicy{}, err
-	}
-	excluded, hasExcludeList, err := taskPortLists(text, []string{
-		"排除 tcp 端口", "排除tcp端口", "排除端口", "不测试端口", "不访问端口", "禁止访问端口", "除了以下端口", "除以下端口", "除下列端口",
-		"excluded tcp ports", "excluding tcp ports", "except tcp ports", "excluded ports", "excluding ports", "except ports",
-	}, false)
-	if err != nil {
-		return TaskPortPolicy{}, err
-	}
-	return TaskPortPolicy{
-		allowed: allowed, excluded: excluded,
-		hasAllowed: hasAllowList,
-		restricted: hasAllowList || hasExcludeList,
-	}, nil
-}
-
 func appendTaskPortPolicySQL(policy TaskPortPolicy, column, where string, args []any) (string, []any) {
 	if !policy.restricted {
 		return where, args
@@ -153,157 +140,10 @@ func sortedTaskPorts(ports map[int]struct{}) []int64 {
 	return values
 }
 
-func taskPortLists(text string, markers []string, intersect bool) (map[int]struct{}, bool, error) {
-	values := make(map[int]struct{})
-	lowerText := strings.ToLower(text)
-	found := false
-	hasList := false
-	for _, marker := range markers {
-		lowerMarker := strings.ToLower(marker)
-		cursor := 0
-		for cursor < len(lowerText) {
-			relative := strings.Index(lowerText[cursor:], lowerMarker)
-			if relative < 0 {
-				break
-			}
-			markerStart := cursor + relative
-			if intersect && taskPortMarkerIsNegated(text, markerStart) {
-				cursor = markerStart + len(lowerMarker)
-				continue
-			}
-			start := markerStart + len(lowerMarker)
-			rawList, end := taskPortListAfter(text, start)
-			if rawList == "" || !strings.ContainsAny(rawList, "0123456789") {
-				if clauseList, clauseEnd, ok := taskPortListInScopeClause(text, start); ok {
-					rawList, end = clauseList, clauseEnd
-				}
-			}
-			if rawList == "" || !strings.ContainsAny(rawList, "0123456789") {
-				if taskPortMarkerHasListSyntax(text, start) {
-					found = true
-					return nil, true, fmt.Errorf("explicit task port scope is missing a valid port list")
-				}
-				cursor = start
-				continue
-			}
-			found = true
-			ports, err := parseTaskPortList(rawList)
-			if err != nil {
-				return nil, true, err
-			}
-			if !hasList {
-				for port := range ports {
-					values[port] = struct{}{}
-				}
-				hasList = true
-			} else if !intersect {
-				for port := range ports {
-					values[port] = struct{}{}
-				}
-			} else {
-				for port := range values {
-					if _, allowed := ports[port]; !allowed {
-						delete(values, port)
-					}
-				}
-			}
-			if end <= start {
-				break
-			}
-			cursor = end
-		}
-	}
-	return values, found, nil
-}
-
-func taskPortMarkerHasListSyntax(text string, start int) bool {
-	i := start
-	for i < len(text) {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if unicode.IsSpace(r) {
-			i += size
-			continue
-		}
-		if r == ':' || r == '：' {
-			return true
-		}
-		return r >= '0' && r <= '9'
-	}
-	return false
-}
-
-func taskPortMarkerIsNegated(text string, start int) bool {
-	prefix := strings.TrimRight(strings.ToLower(text[:start]), " \t\r\n:：")
-	for _, negation := range []string{
-		"未", "未经", "未授权", "未经授权", "没有", "没有授权", "无", "无授权", "非", "非授权",
-		"不", "不允许", "不准", "不可以", "排除",
-	} {
-		if strings.HasSuffix(prefix, negation) {
-			return true
-		}
-	}
-	for _, negation := range []string{"un", "dis", "not"} {
-		if hasTaskPortWordSuffix(prefix, negation) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasTaskPortWordSuffix(value, word string) bool {
-	if !strings.HasSuffix(value, word) {
-		return false
-	}
-	start := len(value) - len(word)
-	if start == 0 {
-		return true
-	}
-	previous, _ := utf8.DecodeLastRuneInString(value[:start])
-	return !unicode.IsLetter(previous) && !unicode.IsDigit(previous) && previous != '_'
-}
-
-func taskPortListAfter(text string, start int) (string, int) {
-	i := start
-	for i < len(text) {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if unicode.IsSpace(r) || r == ':' || r == '：' {
-			i += size
-			continue
-		}
-		break
-	}
-	listStart := i
-	for i < len(text) {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if (r >= '0' && r <= '9') || r == ',' || r == '，' || r == '、' || r == '-' || r == '–' || r == '—' || r == ' ' || r == '\t' {
-			i += size
-			continue
-		}
-		break
-	}
-	return strings.TrimSpace(text[listStart:i]), i
-}
-
-func taskPortListInScopeClause(text string, start int) (string, int, bool) {
-	for i := start; i < len(text); {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if r == '。' || r == '.' || r == '\n' || r == '\r' {
-			return "", start, false
-		}
-		if r == ':' || r == '：' {
-			rawList, end := taskPortListAfter(text, i+size)
-			if strings.ContainsAny(rawList, "0123456789") {
-				return rawList, end, true
-			}
-		}
-		i += size
-	}
-	return "", start, false
-}
-
 func parseTaskPortList(raw string) (map[int]struct{}, error) {
 	list := strings.NewReplacer("，", ",", "、", ",", "–", "-", "—", "-").Replace(raw)
 	ports := make(map[int]struct{})
+	expanded := 0
 	for _, item := range strings.Split(list, ",") {
 		item = strings.ReplaceAll(strings.TrimSpace(item), " ", "")
 		item = strings.ReplaceAll(item, "\t", "")
@@ -324,6 +164,11 @@ func parseTaskPortList(raw string) (map[int]struct{}, error) {
 			if err != nil || last < first || last > 65535 {
 				return nil, fmt.Errorf("explicit task port scope contains an invalid range")
 			}
+		}
+		// Repeating the full range in a short input must not multiply the cost of every gate check.
+		expanded += last - first + 1
+		if expanded > 2*65535 {
+			return nil, fmt.Errorf("too many overlapping port ranges")
 		}
 		for port := first; port <= last; port++ {
 			ports[port] = struct{}{}

@@ -135,9 +135,16 @@ func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, err := d.CreateTaskWithOptions("archive database roundtrip", "restore exact graph", TaskCreateOptions{
-		Name: "cold task", TokenLimit: 12_345, CyberspaceProviderIDs: []string{"shodan", "zoomeye"},
+		Name: "cold task", RequirePortExtraction: true, TokenLimit: 12_345, CyberspaceProviderIDs: []string{"shodan", "zoomeye"},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	constraintStore := d.Exploration(task.ExplorationID)
+	if err := constraintStore.SavePortScope(t.Context(), TaskPortScope{State: "restricted", Allow: []string{}, Deny: []string{"1234"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := constraintStore.AddHumanConstraint("deny", "4567", ConstraintTargetPort); err != nil {
 		t.Fatal(err)
 	}
 	var companyID, llmProfileID int64
@@ -396,6 +403,10 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if restoredCompanyID != nil {
 		t.Fatalf("deleted legacy company restored as %v", *restoredCompanyID)
+	}
+	restoredPolicy, err := d.TaskPortPolicy(task.ID)
+	if err != nil || restoredPolicy.Allows(1234) || restoredPolicy.Allows(4567) || !restoredPolicy.Allows(80) {
+		t.Fatalf("restored port policy: %v %v", restoredPolicy, err)
 	}
 	var restoredTokenLimit int64
 	if err := d.QueryRow(`SELECT token_limit FROM tasks WHERE id=$1`, task.ID).Scan(&restoredTokenLimit); err != nil {

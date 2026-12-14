@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -9,11 +10,7 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
-// 总览「约束管理」的人工 CRUD 接口 + 注入范围开关的解析。操作约束(allow/deny)与 agent 侧的
-// set_constraints 工具写同一张 task_constraints 表;这里是人类在 UI 上直接增删改。约束仅是
-// 提示上下文——增删改后【不】通知 planner,下一轮规划自然读库生效(按产品决策)。每个变更 handler
-// 都走 beginTaskOperation/decInflight,避免与任务删除竞态(与目标/意图 CRUD 一致)。
-
+// 手工端口约束在下次执行校验时生效，AI 约束随下一轮提示注入。
 // 注入范围开关的 settings key,默认都开(GetBool 第二参数 = true)。
 const (
 	settingConstraintsInjectPlanner = "constraints_inject_planner"
@@ -37,12 +34,43 @@ func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	rows, err := t.Store.ListConstraints()
+	rows, policy, err := t.Store.ConstraintsWithPolicy()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"constraints": constraintDTOs(rows)})
+	writeJSON(w, 200, map[string]any{
+		"constraints": constraintDTOs(rows), "port_summary": policy.Summary(), "port_pending": policy.Pending(),
+		"inject_planner": s.constraintInjectPlanner(), "inject_worker": s.constraintInjectWorker(),
+	})
+}
+
+type constraintInput struct {
+	Text        string `json:"text"`
+	Kind        string `json:"kind"`
+	Enforcement string `json:"enforcement"`
+}
+
+func readConstraintInput(w http.ResponseWriter, r *http.Request) (constraintInput, bool) {
+	var body constraintInput
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "约束格式无效")
+		return body, false
+	}
+	body.Text = strings.TrimSpace(body.Text)
+	body.Kind = normalizeConstraintKind(body.Kind)
+	if body.Enforcement == "" {
+		body.Enforcement = db.ConstraintAI
+	}
+	if body.Text == "" || body.Kind == "" {
+		writeErr(w, http.StatusBadRequest, "请填写约束内容并指定允许或禁止")
+		return body, false
+	}
+	if err := db.ValidateConstraintEnforcement(body.Enforcement, body.Text); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return body, false
+	}
+	return body, true
 }
 
 // addConstraint 人工新增一条操作约束(kind=allow|deny)。不通知 planner。
@@ -58,30 +86,16 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.engine.decInflight(t.ID)
 
-	var body struct {
-		Text string `json:"text"`
-		Kind string `json:"kind"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	body, ok := readConstraintInput(w, r)
+	if !ok {
 		return
 	}
-	text := strings.TrimSpace(body.Text)
-	if text == "" {
-		writeErr(w, 400, "约束内容不能为空")
-		return
-	}
-	kind := normalizeConstraintKind(body.Kind)
-	if kind == "" {
-		writeErr(w, 400, "kind 必须是 allow 或 deny")
-		return
-	}
-	id, err := t.Store.AddConstraint(kind, text, "human")
+	id, err := t.Store.AddHumanConstraint(body.Kind, body.Text, body.Enforcement)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
+	writeJSON(w, 200, ConstraintDTO{Enforcement: body.Enforcement, ID: strconv.FormatInt(id, 10), Kind: body.Kind, Text: body.Text, Origin: "human"})
 }
 
 // editConstraint 人工修改一条约束(kind + text)。不通知 planner。
@@ -102,29 +116,19 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad constraint id")
 		return
 	}
-	var body struct {
-		Text string `json:"text"`
-		Kind string `json:"kind"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	body, ok := readConstraintInput(w, r)
+	if !ok {
 		return
 	}
-	text := strings.TrimSpace(body.Text)
-	if text == "" {
-		writeErr(w, 400, "约束内容不能为空")
-		return
-	}
-	kind := normalizeConstraintKind(body.Kind)
-	if kind == "" {
-		writeErr(w, 400, "kind 必须是 allow 或 deny")
-		return
-	}
-	if err := t.Store.UpdateConstraint(cid, kind, text); err != nil {
+	if err := t.Store.UpdateConstraint(cid, body.Kind, body.Text, body.Enforcement); err != nil {
+		if errors.Is(err, db.ErrConstraintMismatch) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(cid, 10), Kind: kind, Text: text})
+	writeJSON(w, 200, ConstraintDTO{Enforcement: body.Enforcement, ID: strconv.FormatInt(cid, 10), Kind: body.Kind, Text: body.Text})
 }
 
 // deleteConstraint 人工删除一条约束。不通知 planner。
@@ -146,6 +150,10 @@ func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := t.Store.DeleteConstraint(cid); err != nil {
+		if errors.Is(err, db.ErrConstraintMismatch) {
+			writeErr(w, http.StatusNotFound, "约束不存在")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -166,11 +174,12 @@ func constraintDTOs(in []db.Constraint) []ConstraintDTO {
 	out := make([]ConstraintDTO, 0, len(in))
 	for _, c := range in {
 		out = append(out, ConstraintDTO{
-			ID:     strconv.FormatInt(c.ID, 10),
-			Kind:   c.Kind,
-			Text:   c.Text,
-			Origin: c.Origin,
-			TS:     rfc3339(c.CreatedAt),
+			Enforcement: c.Enforcement,
+			ID:          strconv.FormatInt(c.ID, 10),
+			Kind:        c.Kind,
+			Text:        c.Text,
+			Origin:      c.Origin,
+			TS:          rfc3339(c.CreatedAt),
 		})
 	}
 	return out

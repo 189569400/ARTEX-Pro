@@ -1083,6 +1083,17 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	// Opening a task or restoring a scheduler must not bypass initial scope extraction.
+	if t.Store != nil {
+		pending, err := t.Store.PortScopePending()
+		if err != nil {
+			log.Printf("[constraints] task %s 端口范围读取失败: %v", t.ID, err)
+			return
+		}
+		if pending {
+			return
+		}
+	}
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) || db.IsTaskStopState(t.lifecycleSnapshot().Status) {

@@ -100,10 +100,11 @@ func validateTaskSecurityEvent(input TaskSecurityEventInput) (TaskSecurityEventI
 	return input, nil
 }
 
-func scanTaskSecurityEvent(sc interface{ Scan(...any) error }) (*TaskSecurityEvent, error) {
+func scanTaskSecurityEvent(sc interface{ Scan(...any) error }, extra ...any) (*TaskSecurityEvent, error) {
 	var event TaskSecurityEvent
 	var intentID sql.NullInt64
-	if err := sc.Scan(&event.ID, &event.TaskID, &intentID, &event.Source, &event.EventType, &event.Severity, &event.Detail, &event.CreatedAt); err != nil {
+	fields := []any{&event.ID, &event.TaskID, &intentID, &event.Source, &event.EventType, &event.Severity, &event.Detail, &event.CreatedAt}
+	if err := sc.Scan(append(fields, extra...)...); err != nil {
 		return nil, err
 	}
 	if intentID.Valid {
@@ -127,6 +128,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		switch key {
 		case "category":
 			if value == "task_port_scope" {
+				event.Reason = "目标端口不在任务授权范围"
 				value = "scope"
 			}
 			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "target_induced_external" || value == "honeypot_rule" {
@@ -571,6 +573,12 @@ func (d *DB) ListTaskEnvironmentSecurityEventsPage(taskID int64, offset, limit i
 // ListTaskSecurityEventsSearchPage adds a literal substring search to the
 // task-scoped page without exposing unclassified execution data.
 func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, environmentOnly bool, search string) ([]*TaskSecurityEvent, int64, error) {
+	return d.TaskSecurityEventPage(taskID, offset, limit, environmentOnly, search, false)
+}
+
+// The stored classification includes the rule, reason and sanitized destination.
+// Group across intents, preserving the most recent occurrence for attribution.
+func (d *DB) TaskSecurityEventPage(taskID int64, offset, limit int, environmentOnly bool, search string, grouped bool) ([]*TaskSecurityEvent, int64, error) {
 	if taskID <= 0 {
 		return nil, 0, fmt.Errorf("task id must be positive")
 	}
@@ -595,11 +603,12 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 			strpos(lower(severity), lower(%[1]s)) > 0 OR
 			strpos(lower(detail), lower(%[1]s)) > 0 OR
 			strpos(COALESCE(intent_id::text, ''), %[1]s) > 0 OR
-			strpos('网络出口访问被拒绝', %[1]s) > 0 OR
-			strpos('沙箱出口', %[1]s) > 0 OR
-			strpos('任务出口', %[1]s) > 0 OR
+			(event_type='sandbox_egress_denied' AND strpos('网络出口访问被拒绝', %[1]s) > 0) OR
+			(source='sandbox_egress' AND strpos('沙箱出口', %[1]s) > 0) OR
+			(source='task_egress' AND strpos('任务出口', %[1]s) > 0) OR
 			strpos(lower(CASE
-					WHEN strpos(detail, 'category=scope') > 0 OR strpos(detail, 'category=task_port_scope') > 0 THEN '未命中任务授权范围'
+					WHEN strpos(detail, 'category=task_port_scope') > 0 THEN '目标端口不在任务授权范围 未命中任务授权范围'
+				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
@@ -611,27 +620,37 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 			END), lower(%[1]s)) > 0
 		)`, searchArg)
 	}
+	const columns = "id, task_id, intent_id, source, event_type, severity, detail, created_at"
+	const keys = "source, event_type, severity, detail"
+	from := " FROM task_security_events WHERE " + where
+	countQuery := "SELECT COUNT(*)" + from
+	pageQuery := "SELECT " + columns + ", 1 AS hits" + from
+	if grouped {
+		countQuery = "SELECT COUNT(DISTINCT (" + keys + "))" + from
+		pageQuery = "SELECT * FROM (SELECT DISTINCT ON (" + keys + ") " + columns +
+			", COUNT(*) OVER (PARTITION BY " + keys + ") AS hits" + from +
+			" ORDER BY " + keys + ", created_at DESC, id DESC) AS grouped_events"
+	}
 	var total int64
-	if err := d.QueryRow("SELECT COUNT(*) FROM task_security_events WHERE "+where, args...).Scan(&total); err != nil {
+	if err := d.QueryRow(countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	args = append(args, limit, offset)
-	limitArg, offsetArg := len(args)-1, len(args)
-	rows, err := d.Query(`
-	SELECT id, task_id, intent_id, source, event_type, severity, detail, created_at
-	FROM task_security_events
-		WHERE `+where+`
-	ORDER BY created_at DESC, id DESC
-		LIMIT $`+strconv.Itoa(limitArg)+` OFFSET $`+strconv.Itoa(offsetArg), args...)
+	pageQuery += fmt.Sprintf(" ORDER BY created_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	rows, err := d.Query(pageQuery, args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	events := make([]*TaskSecurityEvent, 0)
 	for rows.Next() {
-		event, err := scanTaskSecurityEvent(rows)
+		var hits int
+		event, err := scanTaskSecurityEvent(rows, &hits)
 		if err != nil {
 			return nil, 0, err
+		}
+		if grouped {
+			event.Occurrence = hits
 		}
 		events = append(events, event)
 	}

@@ -153,6 +153,9 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // TaskCreateOptions contains the task data that must be committed atomically
 // with the task/exploration row.
 type TaskCreateOptions struct {
+	// HTTP and orchestration tasks must establish a scope before execution.
+	RequirePortExtraction bool
+
 	Name                 string // 可选任务名称;空=未命名
 	CategoryID           *int64
 	SourceTaskIDs        []int64
@@ -266,6 +269,11 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.TokenLimit, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AntiHoneypotEnabled, opts.CyberspaceProviderIDs, workspaceKey).
 		Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
+	}
+	if opts.RequirePortExtraction {
+		if _, err := tx.Exec(`UPDATE tasks SET port_scope='{"state":"pending"}'::jsonb WHERE id=$1`, t.ID); err != nil {
+			return nil, err
+		}
 	}
 	if window != nil {
 		data, err := json.Marshal(window)

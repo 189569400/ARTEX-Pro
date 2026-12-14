@@ -269,6 +269,7 @@ func (s *Server) createTaskWithOptions(ctx context.Context, description, goal st
 			return nil, fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
 		}
 	}
+	opts.RequirePortExtraction = true
 	return s.m.CreateTaskWithOptions(description, goal, opts)
 }
 
@@ -573,6 +574,13 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		window := t.windowSnapshot()
 		if !(lifecycle.Status == "created" && !window.startsAt.IsZero()) && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) && window.allowed(time.Now()) {
+			if t.Store != nil && !lifecycle.Paused {
+				pending, err := t.Store.PortScopePending()
+				if err != nil || pending {
+					s.startAdmittedTask(t, "bootstrap")
+					continue
+				}
+			}
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -1057,6 +1065,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/constraints", s.addConstraint)            // 约束管理:新增约束(不通知 planner)
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
+	mux.HandleFunc("POST /api/tasks/{id}/constraints/preview-ports", s.previewConstraintPorts)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/run-window", s.updateTaskRunWindow)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
