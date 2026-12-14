@@ -66,6 +66,53 @@ func TestTaskRunnerPausedRequiresConfirmedLiveSandbox(t *testing.T) {
 	}
 }
 
+func TestResolvedTaskStatusDoesNotCallUnfrozenRunnerPaused(t *testing.T) {
+	t.Parallel()
+	s := &Server{engine: NewEngine(nil)}
+	task := &Task{ID: "29", Status: "running", Paused: true}
+	now := time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
+		t.Fatalf("unfrozen active Runner status=%q, want sandbox_lifecycle_error", got)
+	}
+
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}, time.Now())
+	if got := s.resolvedTaskStatus(task); got != "paused" {
+		t.Fatalf("confirmed frozen Runner status=%q, want paused", got)
+	}
+
+	setTaskSandboxError(task, errors.New("pause failed"))
+	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
+		t.Fatalf("failed pause status=%q, want sandbox_lifecycle_error", got)
+	}
+}
+
+func TestResolvedStartedSandboxTaskRequiresFreshRunnerSnapshotToShowPaused(t *testing.T) {
+	t.Parallel()
+	s := &Server{engine: NewEngine(nil)}
+	task := &Task{ID: "30", Status: "paused", Paused: true, AntiHoneypotEnabled: true, FirstRunAt: time.Now().Unix()}
+	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
+		t.Fatalf("missing Runner snapshot status=%q, want sandbox_lifecycle_error", got)
+	}
+
+	now := time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{}, now)
+	if got := s.resolvedTaskStatus(task); got != "paused" {
+		t.Fatalf("fresh snapshot without a live Runner status=%q, want paused", got)
+	}
+
+	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(-3*sandboxMetricsPollInterval))
+	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
+		t.Fatalf("stale Runner snapshot status=%q, want sandbox_lifecycle_error", got)
+	}
+
+	unstarted := &Task{ID: "31", Status: "created", Paused: true, AntiHoneypotEnabled: true}
+	s.taskRunners.Store(nil)
+	if got := s.resolvedTaskStatus(unstarted); got != "paused" {
+		t.Fatalf("unstarted task status=%q, want paused", got)
+	}
+}
+
 type taskRunnerLifecycleFake struct {
 	agent.DirectWorkerCommandRunner
 	closedTaskID  int64

@@ -1,7 +1,17 @@
 // ARTEX domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
-export type TaskStatus = "created" | "queued" | "running" | "paused" | "stopping" | "stopped" | "done" | "failed" | "timeout";
+export type TaskStatus =
+  | "created"
+  | "queued"
+  | "running"
+  | "paused"
+  | "sandbox_lifecycle_error"
+  | "stopping"
+  | "stopped"
+  | "done"
+  | "failed"
+  | "timeout";
 
 export interface SystemMonitorSample {
   cpu_percent: number | null;

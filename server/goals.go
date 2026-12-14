@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -150,6 +151,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	lifecycle := t.lifecycleSnapshot()
 	window := t.windowSnapshot()
 	now := time.Now()
+	if lifecycle.SandboxError != "" || s.resolvedTaskStatus(t) == "sandbox_lifecycle_error" {
+		return false, errors.New("沙箱状态异常，请先重试暂停或停止任务")
+	}
 	if db.IsTaskStopState(lifecycle.Status) {
 		return false, fmt.Errorf("任务正在停止或已停止")
 	}
@@ -433,7 +437,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		for _, task := range s.m.List() {
 			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			if lifecycle.Queued || lifecycle.Paused || lifecycle.SandboxError != "" || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
@@ -448,7 +452,7 @@ func (s *Server) reconcileConcurrency() {
 			if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
 				log.Printf("[concurrency] task %s queued but sandbox pause failed: %v", task.ID, err)
 				s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text", IsError: true,
-					Summary: "任务已进入等待队列，但沙箱冻结未确认；请重试暂停或停止任务。"})
+					Summary: "任务已进入等待队列，但沙箱冻结未确认；后续任务工作已停止派发，请重试暂停或停止任务。"})
 			}
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
 				Summary: "已排队：当前没有可运行的 LLM 配置，配置恢复后自动开始"})
@@ -500,7 +504,8 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || task.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(task.ID) ||
+		if lifecycle.Paused || lifecycle.SandboxError != "" || s.resolvedTaskStatus(task) == "sandbox_lifecycle_error" ||
+			task.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(task.ID) ||
 			!task.windowSnapshot().allowed(time.Now()) || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}

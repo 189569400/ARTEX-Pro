@@ -239,6 +239,7 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
   { value: "queued", label: "排队中" },
   { value: "running", label: "运行中" },
   { value: "paused", label: "已暂停" },
+  { value: "sandbox_lifecycle_error", label: "沙箱状态异常" },
   { value: "stopping", label: "停止中" },
   { value: "stopped", label: "已停止" },
   { value: "done", label: "已完成" },
@@ -257,6 +258,7 @@ const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
 const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout", "stopped"]);
 
 function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
+  if (status === "sandbox_lifecycle_error") return "pause";
   if (status === "paused") return "resume";
   if (PAUSABLE_STATUSES.has(status)) return "pause";
   return null;
@@ -1253,7 +1255,12 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <span title={task.sandbox_lifecycle_error ?? undefined}>
+        <span
+          title={
+            task.sandbox_lifecycle_error ??
+            (task.status === "sandbox_lifecycle_error" ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
+          }
+        >
           <StatusBadge
             domain="task"
             value={task.sandbox_lifecycle_error && !["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)
@@ -1565,7 +1572,10 @@ function TaskControlButton({
   const [pending, setPending] = React.useState(false);
   const action = taskControlAction(task.status);
   const windowPausing = task.run_window_status === "pausing";
-  const label = action === "resume" ? "继续任务" : "暂停任务";
+  const retryingPause = task.status === "sandbox_lifecycle_error";
+  let label = "暂停任务";
+  if (action === "resume") label = "继续任务";
+  else if (retryingPause) label = "重试沙箱暂停";
   async function control() {
     if (!action) return;
     setPending(true);

@@ -38,14 +38,18 @@ func (s *Server) pauseTaskForLLM(t *Task, errorKind string) bool {
 	}
 	s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	s.cancelTaskChat(t.ID, agent.AbortChatLLMUnavailable)
-	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
-		log.Printf("[task-llm] task %s sandbox pause failed: %v", t.ID, err)
+	pauseErr := s.pauseTaskSandbox(context.Background(), t)
+	if pauseErr != nil {
+		log.Printf("[task-llm] task %s sandbox pause failed: %v", t.ID, pauseErr)
 		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
-			Summary: "任务已暂停，但沙箱冻结未确认；请重试暂停或停止任务。"})
+			Summary: "任务暂停未完成，沙箱冻结未确认；后续任务工作已停止派发，请重试暂停或停止任务。"})
 	}
 	summary := "LLM 请求超时，任务已自动暂停。请检查服务可用性或网络后继续。"
 	if errorKind == "quota_exhausted" {
 		summary = "LLM 已无可用额度，任务已自动暂停；补充额度或调整配置后继续。"
+	}
+	if pauseErr != nil {
+		summary = "LLM 故障已触发暂停，但沙箱冻结未确认；请重试暂停或停止任务。"
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary})
 	s.goBackground(s.reconcileConcurrency)

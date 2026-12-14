@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 
@@ -37,9 +38,24 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt ti
 	})
 }
 
-func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
+func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
+	if s == nil {
+		return nil
+	}
 	snapshot := s.taskRunners.Load()
-	if snapshot == nil || now.Sub(snapshot.observedAt) > 2*sandboxMetricsPollInterval {
+	if snapshot == nil {
+		return nil
+	}
+	age := now.Sub(snapshot.observedAt)
+	if age < 0 || age > 2*sandboxMetricsPollInterval {
+		return nil
+	}
+	return snapshot
+}
+
+func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
+	snapshot := s.taskRunnerSnapshotAt(now)
+	if snapshot == nil {
 		return false
 	}
 	_, ok := snapshot.active[taskID]
@@ -47,8 +63,8 @@ func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
 }
 
 func (s *Server) taskRunnerFrozen(taskID int64, now time.Time) bool {
-	snapshot := s.taskRunners.Load()
-	if snapshot == nil || now.Sub(snapshot.observedAt) > 2*sandboxMetricsPollInterval {
+	snapshot := s.taskRunnerSnapshotAt(now)
+	if snapshot == nil {
 		return false
 	}
 	_, ok := snapshot.paused[taskID]
@@ -116,6 +132,9 @@ func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
 	} else {
 		err = s.pauseTaskRunner(ctx, taskID)
 	}
+	if err == nil {
+		s.refreshTaskRunnerSnapshot(ctx)
+	}
 	setTaskSandboxError(task, err)
 	return err
 }
@@ -157,8 +176,29 @@ func (s *Server) resumeTaskSandbox(ctx context.Context, task *Task) error {
 	} else {
 		err = s.resumeTaskRunner(ctx, taskID)
 	}
+	if err == nil {
+		s.refreshTaskRunnerSnapshot(ctx)
+	}
 	setTaskSandboxError(task, err)
 	return err
+}
+
+func (s *Server) refreshTaskRunnerSnapshot(parent context.Context) {
+	if s == nil {
+		return
+	}
+	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	metrics, err := provider.SandboxMetrics(ctx)
+	if err != nil {
+		log.Printf("[sandbox] 刷新 Runner 生命周期状态失败: %v", err)
+		return
+	}
+	s.observeTaskRunners(metrics, time.Now())
 }
 
 func setTaskSandboxError(task *Task, err error) {

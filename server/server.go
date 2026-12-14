@@ -1420,11 +1420,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		if dto.Status == "paused" {
+		if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" {
 			if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
 				now := time.Now()
 				dto.RunnerActive = s.taskRunnerActive(taskID, now)
-				dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
+				dto.RunnerPaused = taskRunnerPaused("paused", dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
 			}
 		}
 		s.fillWindowDrainState(&dto, t)
@@ -1470,15 +1470,29 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 		return "created"
 	}
 	lifecycle := t.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) || lifecycle.Status == "stopping" {
+		return lifecycle.Status
+	}
+	if lifecycle.SandboxError != "" {
+		return "sandbox_lifecycle_error"
+	}
 	if lifecycle.Status == "created" && !lifecycle.Paused && !lifecycle.Queued && t.windowSnapshot().waitingToStart(time.Now()) {
 		return "created"
 	}
 	switch {
-	case isTerminalStatus(lifecycle.Status) || lifecycle.Status == "stopping":
-		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+		now := time.Now()
+		if lifecycle.FirstRunAt > 0 && (t.AntiHoneypotEnabled || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)) &&
+			s.taskRunnerSnapshotAt(now) == nil {
+			return "sandbox_lifecycle_error"
+		}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			if s.taskRunnerActive(taskID, now) && !s.taskRunnerFrozen(taskID, now) {
+				return "sandbox_lifecycle_error"
+			}
+		}
 		return "paused"
 	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
 		// LLM readiness is an execution dependency, not lifecycle state. Keeping
@@ -2289,7 +2303,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				dto.Tokens = tokenTotalDTO(usage)
 			}
 		}
-		if dto.Status == "paused" || db.IsTaskStopState(dto.Status) {
+		if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" || db.IsTaskStopState(dto.Status) {
 			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
 			if metricErr != nil {
 				log.Printf("[tasks] runner lifecycle task=%s: %v", t.ID, metricErr)

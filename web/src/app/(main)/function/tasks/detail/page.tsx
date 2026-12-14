@@ -322,7 +322,8 @@ function TaskDetailInner() {
 
   async function togglePause() {
     if (controlling || (task && ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status))) return;
-    const next = !paused;
+    const pauseUnconfirmed = task?.status === "sandbox_lifecycle_error";
+    const next = pauseUnconfirmed || !paused;
     setControlling(true);
     try {
       await api.controlTask(id, next ? "pause" : "resume");
@@ -344,7 +345,14 @@ function TaskDetailInner() {
   }
 
   async function stopTask() {
-    if (task?.id !== id || (!task.runner_active && task.status !== "stopping") || terminal || stopping) return;
+    if (
+      task?.id !== id ||
+      (!task.runner_active && task.status !== "stopping" && task.status !== "sandbox_lifecycle_error") ||
+      terminal ||
+      stopping
+    ) {
+      return;
+    }
     setStopping(true);
     try {
       const result = await api.controlTask(id, "stop");
@@ -404,7 +412,9 @@ function TaskDetailInner() {
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout", "stopped"].includes(task.status);
   const stoppingStatus = task.status === "stopping";
-  const archiveLifecycleEligible = terminal || paused || task.status === "paused";
+  const pauseUnconfirmed = task.status === "sandbox_lifecycle_error";
+  const canResume = paused && !pauseUnconfirmed;
+  const archiveLifecycleEligible = terminal || canResume || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
   if (archiveLifecycleEligible && task.archive_blocked_by_task_id) {
@@ -413,7 +423,7 @@ function TaskDetailInner() {
   const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
   let statusDomain: "task" | "engine" = terminal || stoppingStatus ? "task" : "engine";
   let statusValue: string = terminal || stoppingStatus ? task.status : engineMode;
-  if (task.sandbox_lifecycle_error && !terminal && !stoppingStatus) {
+  if ((pauseUnconfirmed || task.sandbox_lifecycle_error) && !terminal && !stoppingStatus) {
     statusDomain = "task";
     statusValue = "sandbox_lifecycle_error";
   }
@@ -424,7 +434,9 @@ function TaskDetailInner() {
     controlVariant = "secondary";
     controlIcon = <CheckIcon data-icon="inline-start" />;
     controlLabel = completed ? "已完成" : "已结束";
-  } else if (paused) {
+  } else if (pauseUnconfirmed) {
+    controlLabel = "重试暂停";
+  } else if (canResume) {
     controlVariant = "default";
     controlIcon = <PlayIcon data-icon="inline-start" />;
     controlLabel = "恢复";
@@ -443,8 +455,8 @@ function TaskDetailInner() {
     <Button
       size="sm"
       variant={controlVariant}
-      onClick={paused ? () => void togglePause() : undefined}
-      disabled={controlling || terminal || stoppingStatus || (paused && task.run_window_status === "pausing")}
+      onClick={canResume ? () => void togglePause() : undefined}
+      disabled={controlling || terminal || stoppingStatus || (canResume && task.run_window_status === "pausing")}
     >
       {controlling ? <Spinner data-icon="inline-start" /> : controlIcon}
       {controlLabel}
@@ -482,12 +494,13 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           {task.run_window_status !== "pausing" && (
-            <span title={task.sandbox_lifecycle_error ?? undefined}>
-              <StatusBadge
-                domain={statusDomain}
-                value={statusValue}
-                dot
-              />
+            <span
+              title={
+                task.sandbox_lifecycle_error ??
+                (pauseUnconfirmed ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
+              }
+            >
+              <StatusBadge domain={statusDomain} value={statusValue} dot />
             </span>
           )}
           {task.runner_released && (
@@ -528,14 +541,19 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
-          {paused || terminal || stoppingStatus ? (
+          {canResume || terminal || stoppingStatus ? (
             controlTrigger
           ) : (
             <TaskControlDialog action="pause" trigger={controlTrigger} onConfirm={() => void togglePause()} />
           )}
-          {!terminal && task.id === id && (task.runner_active || stoppingStatus) && (
-            stoppingStatus ? stopTrigger : <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
-          )}
+          {!terminal &&
+            task.id === id &&
+            (task.runner_active || stoppingStatus || pauseUnconfirmed) &&
+            (stoppingStatus ? (
+              stopTrigger
+            ) : (
+              <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
+            ))}
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskRunWindowStatus task={task} />

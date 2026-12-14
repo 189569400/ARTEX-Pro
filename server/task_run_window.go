@@ -256,7 +256,7 @@ func (s *Server) pauseOutsideRunWindows() bool {
 		if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
 			log.Printf("[run-window] task %s 定时暂停后冻结沙箱失败: %v", task.ID, err)
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text", IsError: true,
-				Summary: "定时暂停已生效，但沙箱冻结未确认；请重试暂停或停止任务。"})
+				Summary: "定时暂停未完成，沙箱冻结未确认；后续任务工作已停止派发，请重试暂停或停止任务。"})
 		}
 		changed = true
 		if persistErr != nil {

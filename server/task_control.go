@@ -128,7 +128,8 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			}
 			s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 			if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
-				return out, fmt.Errorf("任务已暂停，但沙箱冻结失败，可重试暂停: %w", err)
+				out.Status = "sandbox_lifecycle_error"
+				return out, fmt.Errorf("暂停未完成，沙箱冻结失败，可重试暂停或停止任务: %w", err)
 			}
 			s.goBackground(s.reconcileConcurrency)
 			out.Paused, out.Status = true, "paused"
@@ -148,8 +149,8 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
 			s.goBackground(s.reconcileConcurrency)
-			out.Paused, out.Status = true, "paused"
-			return out, fmt.Errorf("任务已暂停，但沙箱冻结失败，可重试暂停: %w", err)
+			out.Status = "sandbox_lifecycle_error"
+			return out, fmt.Errorf("暂停未完成，沙箱冻结失败，可重试暂停或停止任务: %w", err)
 		}
 		s.goBackground(s.reconcileConcurrency)
 		out.Paused, out.Status = true, "paused"
