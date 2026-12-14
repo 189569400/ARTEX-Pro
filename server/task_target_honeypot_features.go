@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	htmlparser "golang.org/x/net/html"
 
@@ -20,9 +22,10 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v5"
-	targetHoneypotFeatureSchemaVersion    = 5
+	targetHoneypotFeatureVersion          = "v6"
+	targetHoneypotFeatureSchemaVersion    = 6
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
+	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
 	targetHoneypotFeatureListLimit        = 64
 	targetHoneypotHTMLStructureTokenLimit = 128
@@ -82,6 +85,9 @@ type targetHoneypotTCPFeatureSnapshot struct {
 	ApplicationRequestSent *bool  `json:"application_request_sent,omitempty"`
 	ResponseBytes          int    `json:"response_bytes"`
 	ResponseSHA256         string `json:"response_sha256,omitempty"`
+	ResponseShapeSHA256    string `json:"response_shape_sha256,omitempty"`
+	ResponseContentClass   string `json:"response_content_class,omitempty"`
+	ResponseLengthBucket   string `json:"response_length_bucket,omitempty"`
 	ResponseHashFull       bool   `json:"response_hash_is_complete"`
 	Failed                 bool   `json:"failed"`
 	TLSVersion             string `json:"tls_version,omitempty"`
@@ -193,7 +199,15 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
 		requestContextMatches := left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
 			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent
+		shapeContextMatches := left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil &&
+			*left.ApplicationRequestSent == *right.ApplicationRequestSent && left.ProbeKind != "" && left.ProbeKind == right.ProbeKind
 		add(requestContextMatches && left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
+		add(shapeContextMatches && left.ResponseHashFull && right.ResponseHashFull &&
+			left.ResponseBytes >= 8 && right.ResponseBytes >= 8 &&
+			left.ResponseLengthBucket != "" && left.ResponseLengthBucket == right.ResponseLengthBucket &&
+			left.ResponseContentClass != "" && left.ResponseContentClass == right.ResponseContentClass &&
+			targetHoneypotFeatureHashMatch(left.ResponseShapeSHA256, right.ResponseShapeSHA256),
+			"tcp.response_shape_match", 2)
 		add(left.ProbeKind != "" && left.ProbeKind == right.ProbeKind, "tcp.probe_kind_match", 1)
 		add(left.TLSVersion != "" && left.TLSVersion == right.TLSVersion, "tls.version_match", 1)
 		add(left.TLSCipherSuite != "" && left.TLSCipherSuite == right.TLSCipherSuite, "tls.cipher_suite_match", 1)
@@ -472,7 +486,7 @@ func validTargetHoneypotFeatureMatchKind(value string) bool {
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
-		"tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
+		"tcp.response_shape_match", "tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
 		"asset.technology_overlap":
 		return true
 	default:
@@ -486,7 +500,7 @@ func targetHoneypotReviewedFeatureHasAnchor(kinds []string) bool {
 		switch kind {
 		case "http.response_body_fingerprint_match", "http.response_body_structure_match",
 			"http.server_header_fingerprint_match", "http.powered_by_fingerprint_match",
-			"tcp.response_fingerprint_match", "tls.certificate_fingerprint_match",
+			"tcp.response_fingerprint_match", "tcp.response_shape_match", "tls.certificate_fingerprint_match",
 			"asset.favicon_match", "asset.technology_overlap":
 			return true
 		case "http.response_body_structure_similar":
@@ -826,6 +840,10 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 	}
 	if len(evidence.TCPProbeResponse) > 0 {
 		features.ResponseSHA256 = targetHoneypotFeatureBytesHash(evidence.TCPProbeResponse)
+		if features.ResponseHashFull {
+			features.ResponseShapeSHA256, features.ResponseContentClass, features.ResponseLengthBucket =
+				targetHoneypotTCPResponseShape(evidence.TCPProbeResponse)
+		}
 	}
 	if tls := evidence.TCPProbeTLS; tls != nil {
 		features.TLSVersion = targetHoneypotFeatureProtocolToken(tls.Version, 32)
@@ -834,6 +852,109 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 		features.TLSCertSHA256 = targetHoneypotFeatureFingerprint(tls.SHA256Fingerprint)
 	}
 	return features
+}
+
+func targetHoneypotTCPResponseShape(response []byte) (string, string, string) {
+	if len(response) < 8 || len(response) > targetHoneypotFeatureHashByteLimit {
+		return "", "", ""
+	}
+	responseBytes := len(response)
+	classes := make([]byte, 0, len(response))
+	printableRunes, runeCount := 0, 0
+	for len(response) > 0 {
+		r, size := utf8.DecodeRune(response)
+		if r == utf8.RuneError && size == 1 {
+			classes = append(classes, 'x')
+			response = response[1:]
+			runeCount++
+			continue
+		}
+		switch {
+		case r == '\r' || r == '\n':
+			classes = append(classes, 'n')
+		case unicode.IsSpace(r):
+			classes = append(classes, 's')
+		case unicode.IsLetter(r):
+			classes = append(classes, 'a')
+		case unicode.IsDigit(r):
+			classes = append(classes, 'd')
+		case unicode.IsPunct(r) || unicode.IsSymbol(r):
+			classes = append(classes, 'p')
+		case unicode.IsControl(r):
+			classes = append(classes, 'c')
+		default:
+			classes = append(classes, 'o')
+		}
+		if unicode.IsPrint(r) || unicode.IsSpace(r) {
+			printableRunes++
+		}
+		runeCount++
+		response = response[size:]
+	}
+
+	contentClass := "mixed"
+	if printableRunes*100 >= runeCount*85 {
+		contentClass = "text"
+	} else if printableRunes*100 <= runeCount*40 {
+		contentClass = "binary"
+	}
+	lengthBucket := targetHoneypotTCPResponseLengthBucket(responseBytes)
+	var shape strings.Builder
+	shape.Grow(min(len(classes), targetHoneypotTCPResponseShapeLimit))
+	for start := 0; start < len(classes); {
+		end := start + 1
+		for end < len(classes) && classes[end] == classes[start] {
+			end++
+		}
+		shape.WriteByte(classes[start])
+		shape.WriteByte(targetHoneypotTCPResponseRunBucket(end - start))
+		if shape.Len() > targetHoneypotTCPResponseShapeLimit {
+			return "", contentClass, lengthBucket
+		}
+		start = end
+	}
+	if shape.Len() == 0 {
+		return "", contentClass, lengthBucket
+	}
+	return targetHoneypotFeatureBytesHash(append([]byte("tcp-response-shape-v1\x00"), []byte(shape.String())...)), contentClass, lengthBucket
+}
+
+func targetHoneypotTCPResponseRunBucket(length int) byte {
+	switch {
+	case length <= 1:
+		return '1'
+	case length <= 2:
+		return '2'
+	case length <= 4:
+		return '4'
+	case length <= 8:
+		return '8'
+	case length <= 16:
+		return 'a'
+	case length <= 32:
+		return 'b'
+	default:
+		return 'c'
+	}
+}
+
+func targetHoneypotTCPResponseLengthBucket(length int) string {
+	switch {
+	case length < 8:
+		return "under_8"
+	case length <= 31:
+		return "8_to_31"
+	case length <= 127:
+		return "32_to_127"
+	case length <= 511:
+		return "128_to_511"
+	case length <= 2047:
+		return "512_to_2047"
+	case length <= 8191:
+		return "2048_to_8191"
+	default:
+		return "8192_or_more"
+	}
 }
 
 func targetHoneypotAssetFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotAssetFeatureSnapshot {

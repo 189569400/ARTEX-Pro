@@ -207,6 +207,12 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
+		FeatureVersion: "v6", Features: []byte(`{"schema_version":6,"endpoint":{"port":9200},"tcp":{"application_request_sent":false,"response_shape_sha256":"fingerprint"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
 		RiskID: reviewedRisk.ID, TaskID: trainingTask.ID, SummaryHash: strings.Repeat("a", 64),
 		RuleVersion: "fixture-rules-v1", PromptVersion: "fixture-prompt-v1", AssessmentInput: []byte(`{"fixture":true}`),
@@ -230,7 +236,8 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}
 	if !strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 1`) ||
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 2`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 5`) {
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 5`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 6`) {
 		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
 	}
 	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {

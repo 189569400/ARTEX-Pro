@@ -448,6 +448,15 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, unsupportedSnapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("v6 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 7
+	unsupportedSnapshot, err = json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if kinds, score := targetHoneypotReviewedFeatureMatches(current, unsupportedSnapshot); score != 0 || len(kinds) != 0 {
 		t.Fatalf("unsupported feature version was used: kinds=%v score=%d", kinds, score)
 	}
@@ -567,6 +576,91 @@ func TestTargetHoneypotTCPResponseMatchRequiresSameRequestContext(t *testing.T) 
 	}
 	if kinds, score := targetHoneypotFeatureSnapshotSimilarity(makeVector(unknown), makeVector(&unsolicited)); containsTestString(kinds, "tcp.response_fingerprint_match") || score >= 5 {
 		t.Fatalf("legacy unknown request context matched a known context: kinds=%v score=%d", kinds, score)
+	}
+}
+
+func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) {
+	t.Parallel()
+	applicationRequestSent := false
+	makeVector := func(response, probeKind string, sent *bool, truncated bool) targetHoneypotFeatureVector {
+		return targetHoneypotFeatureVector{TCP: targetHoneypotTCPFeatures(&targetHoneypotAssessmentEvidence{
+			TCPProbeAvailable: true, TCPProbeKind: probeKind, TCPApplicationRequestSent: sent,
+			TCPProbeResponse: []byte(response), TCPProbeTruncated: truncated,
+		})}
+	}
+	left := makeVector("service session 123\r\n", "banner", &applicationRequestSent, false)
+	right := makeVector("service session 7890\r\n", "banner", &applicationRequestSent, false)
+	if left.TCP.ResponseShapeSHA256 == "" || left.TCP.ResponseShapeSHA256 != right.TCP.ResponseShapeSHA256 {
+		t.Fatalf("dynamic numeric fields prevented a structural match: left=%+v right=%+v", left.TCP, right.TCP)
+	}
+	if left.TCP.ResponseContentClass != "text" || left.TCP.ResponseLengthBucket != right.TCP.ResponseLengthBucket {
+		t.Fatalf("TCP shape classes were not stable: left=%+v right=%+v", left.TCP, right.TCP)
+	}
+	encoded, err := json.Marshal(left.TCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "service session") || strings.Contains(string(encoded), `"123"`) {
+		t.Fatalf("TCP shape snapshot retained raw response content: %s", encoded)
+	}
+
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(left, right)
+	if !containsTestString(kinds, "tcp.response_shape_match") || score < 2 || !targetHoneypotReviewedFeatureHasAnchor(kinds) {
+		t.Fatalf("context-matched TCP response shape was not reusable: kinds=%v score=%d", kinds, score)
+	}
+	if !validTargetHoneypotFeatureMatchKind("tcp.response_shape_match") {
+		t.Fatal("TCP response shape match is not accepted by the assessment contract")
+	}
+	port := 9200
+	risk := &db.TaskTargetHoneypot{ID: 1, TaskID: 2, Port: &port, Scheme: "tcp", Signal: "service_observation", Confidence: "low"}
+	previousSummary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPApplicationRequestSent: &applicationRequestSent,
+		TCPProbeResponse: []byte("service session 123\r\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousSnapshot := targetHoneypotFeatureSnapshotFromSummary(previousSummary)
+	previousJSON, err := json.Marshal([]targetHoneypotFeatureVector{*previousSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentSummary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPApplicationRequestSent: &applicationRequestSent,
+		TCPProbeResponse: []byte("service session 7890\r\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	learnedKinds, learnedScore := targetHoneypotReviewedFeatureMatches(currentSummary, previousJSON)
+	if !containsTestString(learnedKinds, "tcp.response_shape_match") || learnedScore < 2 {
+		t.Fatalf("cross-port reviewed TCP shape was not retrieved: kinds=%v score=%d", learnedKinds, learnedScore)
+	}
+	requested := true
+	wrongRequestContext := makeVector("service session 7890\r\n", "banner", &requested, false)
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(left, wrongRequestContext); containsTestString(kinds, "tcp.response_shape_match") {
+		t.Fatalf("different application request contexts matched: kinds=%v", kinds)
+	}
+	wrongProbe := makeVector("service session 7890\r\n", "tls", &applicationRequestSent, false)
+	if kinds, _ := targetHoneypotFeatureSnapshotSimilarity(left, wrongProbe); containsTestString(kinds, "tcp.response_shape_match") {
+		t.Fatalf("different TCP probes matched: kinds=%v", kinds)
+	}
+	truncated := makeVector("service session 7890\r\n", "banner", &applicationRequestSent, true)
+	if truncated.TCP.ResponseShapeSHA256 != "" {
+		t.Fatalf("truncated TCP response was fingerprinted: %+v", truncated.TCP)
+	}
+	short := makeVector("PONG\r\n", "banner", &applicationRequestSent, false)
+	if short.TCP.ResponseShapeSHA256 != "" {
+		t.Fatalf("short TCP response was fingerprinted: %+v", short.TCP)
+	}
+}
+
+func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
+	t.Parallel()
+	for _, expected := range []string{"v1 至 v6", "tcp.response_shape_match", "弱相似度", "仅用于挑选参考样例"} {
+		if !strings.Contains(targetHoneypotLLMSystem, expected) {
+			t.Errorf("honeypot assessment prompt does not describe %q", expected)
+		}
 	}
 }
 
