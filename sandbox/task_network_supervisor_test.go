@@ -174,6 +174,9 @@ func TestTaskNetworkSupervisorCreatesAndCleansRunner(t *testing.T) {
 	if err := s.Stop(context.Background(), 42, runner.TaskDestructionCauseClosed); err != nil {
 		t.Fatal(err)
 	}
+	if len(egress.closed) != 1 || egress.closed[0] != 42 {
+		t.Fatalf("task egress cleanup = %v, want task 42 closed", egress.closed)
+	}
 	if f.runnerID != "" || f.network.info != nil || len(s.ownedNetworks) != 0 {
 		t.Fatal("Runner or task network remains after Stop")
 	}
@@ -289,7 +292,7 @@ func TestTaskNetworkSupervisorRejectsRunnerReplacementOnStop(t *testing.T) {
 	if err := s.Stop(context.Background(), 42, runner.TaskDestructionCauseClosed); err == nil || !strings.Contains(err.Error(), "ID changed") {
 		t.Fatalf("replacement was not rejected: %v", err)
 	}
-	if len(egress.unregistered) != 0 || f.network.info == nil || s.pendingCleanup[42] == "" {
+	if len(egress.closed) != 0 || f.network.info == nil || s.pendingCleanup[42] == "" {
 		t.Fatal("replacement changed registrations or network")
 	}
 }

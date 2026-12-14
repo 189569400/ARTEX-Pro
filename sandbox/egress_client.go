@@ -92,6 +92,17 @@ func (c *EgressAdminClient) Unregister(ctx context.Context, taskID int64) error 
 	return c.request(ctx, http.MethodDelete, "/v1/registrations/"+strconv.FormatInt(taskID, 10)+"?supervisor="+url.QueryEscape(c.supervisor), nil, http.StatusNoContent)
 }
 
+func (c *EgressAdminClient) UnregisterAndClose(ctx context.Context, taskID int64) error {
+	if taskID <= 0 {
+		return errors.New("sandbox egress task id is invalid")
+	}
+	query := url.Values{}
+	query.Set("supervisor", c.supervisor)
+	query.Set("close_active", "true")
+	path := "/v1/registrations/" + strconv.FormatInt(taskID, 10) + "?" + query.Encode()
+	return c.request(ctx, http.MethodDelete, path, nil, http.StatusOK)
+}
+
 func (c *EgressAdminClient) ClearSupervisor(ctx context.Context) error {
 	return c.request(ctx, http.MethodDelete, "/v1/registrations?supervisor="+url.QueryEscape(c.supervisor), nil, http.StatusNoContent)
 }

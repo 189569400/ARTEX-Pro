@@ -32,6 +32,7 @@ import (
 const (
 	maxEgressAdminRequestBytes   = 8 << 10
 	egressPolicyTimeout          = 3 * time.Second
+	egressConnectionDrainTimeout = 4 * time.Second
 	egressProxyTokenLifetime     = 30 * time.Second
 	maxEgressDenyReportsPerTask  = 1024
 	sandboxHoneypotReportHost    = "sandbox-honeypot.invalid"
@@ -351,6 +352,7 @@ type egressRegistration struct {
 type egressRequest struct {
 	registration egressRegistration
 	cancel       context.CancelFunc
+	done         chan struct{}
 	established  bool
 }
 
@@ -755,6 +757,20 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "supervisor is required", http.StatusBadRequest)
 			return
 		}
+		if values, requested := r.URL.Query()["close_active"]; requested {
+			if len(values) != 1 || values[0] != "true" {
+				http.Error(w, "close_active must be true", http.StatusBadRequest)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), egressConnectionDrainTimeout)
+			defer cancel()
+			if err := p.unregisterAndCloseTask(ctx, taskID, supervisor); err != nil {
+				http.Error(w, "task egress connections did not close", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		p.removeTask(taskID, supervisor)
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -817,6 +833,41 @@ func (p *EgressProxy) removeTask(taskID int64, supervisor string) {
 			request.cancel()
 		}
 	}
+	p.removeTaskRegistrationLocked(taskID, supervisor)
+}
+
+func (p *EgressProxy) unregisterAndCloseTask(ctx context.Context, taskID int64, supervisor string) error {
+	if taskID <= 0 || strings.TrimSpace(supervisor) == "" {
+		return errors.New("sandbox egress task identity is invalid")
+	}
+	p.mu.Lock()
+	var pending []<-chan struct{}
+	for _, connection := range p.socksConnections {
+		if connection.registration.taskID == taskID && connection.registration.supervisor == supervisor {
+			connection.cancel()
+			pending = append(pending, connection.done)
+		}
+	}
+	for _, request := range p.activeRequests {
+		if request.registration.taskID == taskID && request.registration.supervisor == supervisor {
+			request.cancel()
+			pending = append(pending, request.done)
+		}
+	}
+	p.removeTaskRegistrationLocked(taskID, supervisor)
+	p.mu.Unlock()
+
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return fmt.Errorf("wait for sandbox task egress connections: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
+func (p *EgressProxy) removeTaskRegistrationLocked(taskID int64, supervisor string) {
 	for ip, registration := range p.registrations {
 		if registration.taskID == taskID && registration.supervisor == supervisor {
 			delete(p.registrations, ip)
@@ -938,12 +989,15 @@ func (p *EgressProxy) trackRegisteredRequest(parent context.Context, ip netip.Ad
 	}
 	p.nextRequest++
 	requestID := p.nextRequest
-	p.activeRequests[requestID] = egressRequest{registration: registration, cancel: cancel}
+	p.activeRequests[requestID] = egressRequest{registration: registration, cancel: cancel, done: make(chan struct{})}
 	p.mu.Unlock()
 	release := func() {
 		cancel()
 		p.mu.Lock()
-		delete(p.activeRequests, requestID)
+		if request, active := p.activeRequests[requestID]; active {
+			delete(p.activeRequests, requestID)
+			close(request.done)
+		}
 		p.mu.Unlock()
 	}
 	markEstablished := func() bool {

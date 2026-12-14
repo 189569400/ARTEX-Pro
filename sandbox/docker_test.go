@@ -49,7 +49,7 @@ func (fakeEgressAdmin) Ready(context.Context) error                             
 func (fakeEgressAdmin) VerifyNetwork(context.Context, string) error               { return nil }
 func (fakeEgressAdmin) AuthorizeNetworkPool(context.Context, int64, string) error { return nil }
 func (fakeEgressAdmin) Register(context.Context, int64, string) error             { return nil }
-func (fakeEgressAdmin) Unregister(context.Context, int64) error                   { return nil }
+func (fakeEgressAdmin) UnregisterAndClose(context.Context, int64) error           { return nil }
 func (fakeEgressAdmin) ClearSupervisor(context.Context) error                     { return nil }
 
 type recordingEgressAdmin struct {
@@ -57,9 +57,9 @@ type recordingEgressAdmin struct {
 		taskID int64
 		ip     string
 	}
-	unregistered []int64
-	clearCount   int
-	err          error
+	closed     []int64
+	clearCount int
+	err        error
 }
 
 func (f *recordingEgressAdmin) VerifyNetwork(context.Context, string) error { return f.err }
@@ -72,7 +72,7 @@ type selectiveEgressAdmin struct {
 	failingTask int64
 }
 
-func (f selectiveEgressAdmin) Unregister(_ context.Context, taskID int64) error {
+func (f selectiveEgressAdmin) UnregisterAndClose(_ context.Context, taskID int64) error {
 	if taskID == f.failingTask {
 		return errors.New("gateway unavailable for task")
 	}
@@ -90,11 +90,11 @@ func (f *recordingEgressAdmin) Register(_ context.Context, taskID int64, ip stri
 	}{taskID, ip})
 	return nil
 }
-func (f *recordingEgressAdmin) Unregister(_ context.Context, taskID int64) error {
+func (f *recordingEgressAdmin) UnregisterAndClose(_ context.Context, taskID int64) error {
 	if f.err != nil {
 		return f.err
 	}
-	f.unregistered = append(f.unregistered, taskID)
+	f.closed = append(f.closed, taskID)
 	return nil
 }
 func (f *recordingEgressAdmin) ClearSupervisor(context.Context) error {
@@ -365,7 +365,7 @@ func TestDockerSupervisorRejectsContainerOwnedByAnotherDeployment(t *testing.T) 
 	if err := supervisor.Stop(context.Background(), 42, runner.TaskDestructionCauseClosed); err == nil || !strings.Contains(err.Error(), "does not belong") {
 		t.Fatalf("Stop error = %v", err)
 	}
-	if len(fake.calls) != 2 || len(egress.registered) != 0 || len(egress.unregistered) != 0 {
+	if len(fake.calls) != 2 || len(egress.registered) != 0 || len(egress.closed) != 0 {
 		t.Fatalf("unowned container was used: calls=%#v, egress=%#v", fake.calls, egress)
 	}
 }

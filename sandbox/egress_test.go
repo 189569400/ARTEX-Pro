@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -128,6 +129,21 @@ func newTestEgressProxy(t *testing.T, policy *fakeEgressPolicy) *EgressProxy {
 		}
 	}
 	return proxy
+}
+
+func unregisterAndCloseEgressTask(t *testing.T, proxy *EgressProxy, taskID int64, supervisor string) {
+	t.Helper()
+	server := httptest.NewServer(proxy.AdminHandler())
+	t.Cleanup(server.Close)
+	client, err := NewEgressAdminClient(server.URL, proxy.adminToken, supervisor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.UnregisterAndClose(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestEgressProxyRequiresFixedTrafficProxy(t *testing.T) {
@@ -941,6 +957,165 @@ func TestEgressDataKeepsEstablishedTunnelAfterRevocation(t *testing.T) {
 	if got, err := reader.ReadByte(); err != nil || got != 'b' {
 		t.Fatalf("post-revocation tunnel response=%q err=%v", got, err)
 	}
+}
+
+func TestEgressUnregisterAndCloseClosesOnlyTheRequestedTaskTunnel(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.registrations[netip.MustParseAddr("127.0.0.2")] = egressRegistration{taskID: 43, supervisor: "a", generation: 2}
+	proxy.mu.Unlock()
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) { _, _ = io.Copy(conn, conn) }}
+	server := httptest.NewServer(proxy.UpstreamHandler())
+	t.Cleanup(server.Close)
+
+	openTunnel := func(taskID int64, runnerIP string, generation uint64) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		token, err := proxy.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, RunnerIP: runnerIP, Generation: generation, Host: "allowed.example.test", Port: 443, Scheme: "https", Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		request := "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\nProxy-Authorization: " + sandboxProxyAuthorization(token) + "\r\n\r\n"
+		if _, err := io.WriteString(client, request); err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(client)
+		response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+		if err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT response=%v err=%v", response, err)
+		}
+		return client, reader
+	}
+	closedClient, closedReader := openTunnel(42, "127.0.0.1", 1)
+	otherClient, otherReader := openTunnel(43, "127.0.0.2", 2)
+	for _, tunnel := range []struct {
+		client net.Conn
+		reader *bufio.Reader
+	}{{closedClient, closedReader}, {otherClient, otherReader}} {
+		if _, err := tunnel.client.Write([]byte("a")); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := tunnel.reader.ReadByte(); err != nil || got != 'a' {
+			t.Fatalf("pre-close tunnel response=%q err=%v", got, err)
+		}
+	}
+
+	unregisterAndCloseEgressTask(t, proxy, 42, "a")
+	if _, err := closedReader.ReadByte(); err == nil {
+		t.Fatal("task 42 tunnel remained open after unregister-and-close")
+	}
+	if _, err := otherClient.Write([]byte("b")); err != nil {
+		t.Fatalf("task 43 tunnel was closed with task 42: %v", err)
+	}
+	if got, err := otherReader.ReadByte(); err != nil || got != 'b' {
+		t.Fatalf("task 43 tunnel response=%q err=%v", got, err)
+	}
+	proxy.mu.RLock()
+	active := len(proxy.activeRequests)
+	proxy.mu.RUnlock()
+	if active != 1 {
+		t.Fatalf("active requests after task 42 cleanup = %d, want only task 43", active)
+	}
+}
+
+func TestEgressUnregisterAndCloseClosesEstablishedDataTunnel(t *testing.T) {
+	traffic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		_, _ = io.Copy(conn, conn)
+	}))
+	defer traffic.Close()
+	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token", TrafficProxyURL: traffic.URL, ProtectedCIDRs: []string{"10.0.0.0/8"}}, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.mu.Unlock()
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	server := httptest.NewServer(proxy.DataHandler())
+	t.Cleanup(server.Close)
+	client, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response=%v err=%v", response, err)
+	}
+	if _, err := client.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ReadByte(); err != nil || got != 'a' {
+		t.Fatalf("pre-close tunnel response=%q err=%v", got, err)
+	}
+
+	unregisterAndCloseEgressTask(t, proxy, 42, "a")
+	if _, err := reader.ReadByte(); err == nil {
+		t.Fatal("data-plane tunnel remained open after unregister-and-close")
+	}
+	proxy.mu.RLock()
+	active := len(proxy.activeRequests)
+	proxy.mu.RUnlock()
+	if active != 0 {
+		t.Fatalf("active requests after close = %d, want 0", active)
+	}
+}
+
+func TestEgressUnregisterAndCloseReportsUndrainedConnection(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{})
+	registration := egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	ip := netip.MustParseAddr("192.0.2.10")
+	proxy.mu.Lock()
+	proxy.registrations[ip] = registration
+	canceled := make(chan struct{})
+	done := make(chan struct{})
+	proxy.activeRequests[1] = egressRequest{
+		registration: registration,
+		cancel:       func() { close(canceled) },
+		done:         done,
+	}
+	proxy.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	err := proxy.unregisterAndCloseTask(ctx, 42, "a")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("undrained connection error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("undrained connection was not canceled")
+	}
+	if _, registered := proxy.registrations[ip]; registered {
+		t.Fatal("task registration remained after close request")
+	}
+	close(done)
 }
 
 func TestHTTPPolicyAuthorizerUsesDedicatedBearerToken(t *testing.T) {

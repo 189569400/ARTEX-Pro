@@ -115,7 +115,7 @@ type egressAdmin interface {
 	VerifyNetwork(context.Context, string) error
 	AuthorizeNetworkPool(context.Context, int64, string) error
 	Register(context.Context, int64, string) error
-	Unregister(context.Context, int64) error
+	UnregisterAndClose(context.Context, int64) error
 	ClearSupervisor(context.Context) error
 }
 
@@ -1043,12 +1043,12 @@ func (s *DockerSupervisor) removeLocked(ctx context.Context, id string) error {
 }
 
 // unregisterEgressLocked leaves the Runner record available for a later retry
-// when revocation fails. Disconnecting it stops further requests from this Runner.
+// when revocation or connection shutdown fails.
 func (s *DockerSupervisor) unregisterEgressLocked(ctx context.Context, taskID int64, id string) error {
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
-	if err := s.egress.Unregister(ctx, taskID); err == nil {
+	if err := s.egress.UnregisterAndClose(ctx, taskID); err == nil {
 		return nil
 	} else {
 		if id != "" {

@@ -179,6 +179,7 @@ func writeSOCKSReply(conn net.Conn, status byte) error {
 type socksConnection struct {
 	registration egressRegistration
 	cancel       context.CancelFunc
+	done         chan struct{}
 	established  bool
 }
 
@@ -197,7 +198,7 @@ func (p *EgressProxy) trackSOCKS(conn net.Conn, expected egressRegistration, can
 	if !ok || registration != expected {
 		return false
 	}
-	p.socksConnections[conn] = socksConnection{registration: registration, cancel: cancel}
+	p.socksConnections[conn] = socksConnection{registration: registration, cancel: cancel, done: make(chan struct{})}
 	return true
 }
 
@@ -225,5 +226,8 @@ func (p *EgressProxy) markSOCKSEstablished(conn net.Conn, expected egressRegistr
 func (p *EgressProxy) untrackSOCKS(conn net.Conn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.socksConnections, conn)
+	if connection, active := p.socksConnections[conn]; active {
+		delete(p.socksConnections, conn)
+		close(connection.done)
+	}
 }

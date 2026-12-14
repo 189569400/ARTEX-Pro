@@ -107,6 +107,34 @@ func TestSOCKSConnectPinsDestinationAndKeepsEstablishedTunnelAfterRevocation(t *
 	}
 }
 
+func TestSOCKSUnregisterAndCloseClosesEstablishedTunnel(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "test"}
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) { _, _ = io.Copy(conn, conn) }}
+	client := socksTestClient(t, proxy)
+	if status := socksTestConnect(t, client, "allowed.example.test", 1); status != 0 {
+		t.Fatalf("CONNECT status=%d", status)
+	}
+	if _, err := client.Write([]byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	var response [6]byte
+	if _, err := io.ReadFull(client, response[:]); err != nil || string(response[:]) != "before" {
+		t.Fatalf("pre-close tunnel response=%q err=%v", response, err)
+	}
+
+	unregisterAndCloseEgressTask(t, proxy, 42, "test")
+	if _, err := client.Read(response[:]); err == nil {
+		t.Fatal("SOCKS tunnel remained open after unregister-and-close")
+	}
+	proxy.mu.RLock()
+	active := len(proxy.socksConnections)
+	proxy.mu.RUnlock()
+	if active != 0 {
+		t.Fatalf("SOCKS connections after close = %d, want 0", active)
+	}
+}
+
 func TestSOCKSDeniesBeforeDial(t *testing.T) {
 	for _, test := range []struct {
 		name    string
