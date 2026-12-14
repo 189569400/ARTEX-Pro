@@ -844,7 +844,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 					JOIN task_target_honeypots risk ON risk.id=feature.risk_id AND risk.task_id=feature.task_id
 					WHERE feature.task_id=reviewed.task_id AND risk.asset_id=reviewed.asset_id
 					  AND risk.target_port=reviewed.target_port AND risk.target_scheme=reviewed.target_scheme
-					  AND feature.feature_version IN ('v1','v2','v3','v4','v5','v6')
+					  AND feature.feature_version IN ('v1','v2','v3','v4','v5','v6','v7','v8','v9','v10')
 					ORDER BY feature.id DESC
 					LIMIT 8
 				) snapshot

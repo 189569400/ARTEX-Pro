@@ -213,6 +213,16 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}); err != nil {
 		t.Fatal(err)
 	}
+	for version := 7; version <= 10; version++ {
+		featureVersion := fmt.Sprintf("v%d", version)
+		features := []byte(fmt.Sprintf(`{"schema_version":%d,"endpoint":{"port":9200},"http":{"response_text_shape_sha256":"fingerprint-%d"}}`, version, version))
+		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+			TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
+			FeatureVersion: featureVersion, Features: features,
+		}); err != nil {
+			t.Fatalf("create %s feature snapshot: %v", featureVersion, err)
+		}
+	}
 	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
 		RiskID: reviewedRisk.ID, TaskID: trainingTask.ID, SummaryHash: strings.Repeat("a", 64),
 		RuleVersion: "fixture-rules-v1", PromptVersion: "fixture-prompt-v1", AssessmentInput: []byte(`{"fixture":true}`),
@@ -237,7 +247,11 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	if !strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 1`) ||
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 2`) ||
 		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 5`) ||
-		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 6`) {
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 6`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 7`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 8`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 9`) ||
+		!strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 10`) {
 		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
 	}
 	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
