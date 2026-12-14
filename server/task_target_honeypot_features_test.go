@@ -275,6 +275,45 @@ func TestTargetHoneypotFeatureBodyStructureSeparatesJSONShapes(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotTextResponseShapeIsWeakAndPrivacyPreserving(t *testing.T) {
+	t.Parallel()
+	first := targetHoneypotFeatureHTTPBodyForTest(t, "text/plain; charset=utf-8", "Service error for session 1234")
+	second := targetHoneypotFeatureHTTPBodyForTest(t, "text/plain; charset=utf-8", "Service error for session 9876")
+	if first.HTTP.ResponseTextShapeSHA256 == "" || first.HTTP.ResponseTextShapeSHA256 != second.HTTP.ResponseTextShapeSHA256 {
+		t.Fatalf("dynamic text values did not preserve their shape: first=%+v second=%+v", first.HTTP, second.HTTP)
+	}
+	if first.HTTP.ResponseBodySHA256 == second.HTTP.ResponseBodySHA256 {
+		t.Fatal("different text bodies unexpectedly shared an exact fingerprint")
+	}
+	if got := targetHoneypotFeatureHTTPBodyForTest(t, "application/octet-stream", "Service error for session 1234"); got.HTTP.ResponseTextShapeSHA256 != "" {
+		t.Fatalf("binary media type received a plain-text shape: %+v", got.HTTP)
+	}
+	if got := targetHoneypotHTTPFeatures(&targetHoneypotAssessmentEvidence{
+		HTTPProbeAttempted: true, ResponseHeaders: map[string][]string{"Content-Type": {"text/plain"}},
+		ResponseBody: []byte("Service error for session 1234"), ResponseBodyTruncated: true,
+	}); got.ResponseTextShapeSHA256 != "" {
+		t.Fatalf("truncated text response received a reusable shape: %+v", got)
+	}
+
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal text features: %v", err)
+	}
+	if strings.Contains(string(encoded), "Service error for session 1234") || strings.Contains(string(encoded), "1234") {
+		t.Fatalf("raw text response was persisted in the feature snapshot: %s", encoded)
+	}
+	onlyTextShape := func(source targetHoneypotFeatureVector) targetHoneypotFeatureVector {
+		return targetHoneypotFeatureVector{HTTP: &targetHoneypotHTTPFeatureSnapshot{
+			ResponseTextShapeSHA256: source.HTTP.ResponseTextShapeSHA256,
+		}}
+	}
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(onlyTextShape(*first), onlyTextShape(*second))
+	if score != 1 || !containsTestString(kinds, "http.response_text_shape_match") ||
+		targetHoneypotReviewedFeatureHasAnchor(kinds) || !validTargetHoneypotFeatureMatchKind("http.response_text_shape_match") {
+		t.Fatalf("plain-text shape must remain weak and non-anchor: kinds=%v score=%d", kinds, score)
+	}
+}
+
 func TestTargetHoneypotHTMLStructureSimilarityIsWeakAndPrivacyPreserving(t *testing.T) {
 	t.Parallel()
 	first := targetHoneypotFeatureHTTPBodyForTest(t, "text/html", `<html><head><title>alpha</title></head><body><main class="wrap"><form action="/first"><input type="text" name="user"><button>enter</button></form></main></body></html>`)
@@ -481,6 +520,15 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 
 	baseSnapshot.SchemaVersion = 10
+	currentV10Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, currentV10Snapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("v10 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 11
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -835,7 +883,7 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
 	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
-	for _, expected := range []string{"v1 至 v9", "http.response_header_value_shape_match", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
+	for _, expected := range []string{"v1 至 v10", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}
