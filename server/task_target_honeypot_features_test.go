@@ -938,8 +938,8 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
-	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem
-	for _, expected := range []string{"v1 至 v12", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
+	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem + "\n" + targetHoneypotLLMFeatureV12System
+	for _, expected := range []string{"v1 至 v12", "v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion   = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v58"
+	targetHoneypotLLMPromptVersion = "target-honeypot-assessment-v59"
 	// The observed provider P95 exceeds two minutes, so allow slow valid responses
 	// to finish while keeping each assessment bounded.
 	targetHoneypotLLMTimeout                 = 4 * time.Minute
@@ -414,6 +414,8 @@ const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavio
 const targetHoneypotLLMTCPReadOutcomeSystem = `application_protocol 是资产服务元数据；tcp_probe_application_protocol 是本次 TCP 请求所选的 Runner 协议模板，不能据此认定目标确实运行该协议。tcp_application_request_sent=false 表示模板没有发送，响应属于被动读取。probe_kind=application 表示本次单独发送了所选的只读模板；probe_kind=auto 可能先收到服务主动响应而没有发送模板。
 
 tcp_response_phase 标明 tcp_response_termination 所属的读取阶段：banner 表示未发送应用层请求时读取服务主动响应；application_protocol 表示发送固定只读应用协议请求后的读取。前者要求 tcp_application_request_sent=false，后者要求其为 true。若 Runner 后续尝试 TLS 握手并将 probe_kind 标为 tls，阶段和结束状态仍描述之前的 TCP 读取，不描述 TLS 握手；TLS 握手失败本身不生成 tcp_response_termination。历史记录缺少 tcp_response_phase 时阶段未知，不要推断。tcp_response_termination 描述 Runner 读取目标 TCP 响应时观察到的结束方式：frame_complete 表示固定长度协议帧已完整读取；peer_closed 表示对端关闭连接；timeout 表示在有界等待期内未读到更多数据；read_error 表示读取失败；size_limit 表示达到采集上限。阶段与响应字节数共同解释采集状态，不等同于协议语义结论。超时、关闭、读取失败或达到上限单独都不能支持蜜罐判定；跨任务只有相同探测类型、相同 tcp_probe_application_protocol、应用层请求状态和已知响应阶段下相同的结束方式才是一项弱相似线索。`
+
+const targetHoneypotLLMFeatureV12System = `v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同；不同只读协议模板下的相同响应不构成相似线索。`
 
 const targetHoneypotLLMAdversarialSystem = `裁定时必须做双向反证，不能把“出现特征”直接当成蜜罐：先列出最强的蜜罐解释，再认真尝试用正常服务解释同一现象。正常解释至少检查：资产指纹或服务名过期/误报、反向代理或负载均衡、Host/SNI/虚拟主机差异、认证与权限边界、维护或部分部署、版本差异、协议协商阶段、错误路由和默认站点。对服务与行为不一致，判断该差异是否能由这些正常机制具体解释；对服务不完整，区分真实的部分部署/受限接口与诱饵式假实现。TLS 证书字段仅是未验证的观测元数据；若 http_allow_invalid_tls_cert=true，HTTP 页面也是在未验证证书链的条件下读取，不能把证书是否可信作为蜜罐证据。仅当正常解释无法解释本次直接交换明确呈现的协议语义矛盾，或当前直接交换与符合证据分级的多路径历史行为共同呈现的跨请求矛盾、稳定模拟行为或明确诱捕动作时，才确认蜜罐。正常结论必须指出输入中哪种具体正常机制解释了可疑现象及其支持证据；若两边都说得通或关键条件未验证，使用 inconclusive。adversarial_analysis 必须用中文写 2 至 4 句，依次概括最强蜜罐证据、最强正常解释及其是否成立、当前结论为何胜出或还缺什么证据；只能引用输入中实际存在的事实，不得臆测。`
 
@@ -2449,7 +2451,7 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 	started := time.Now()
 	temp := 0.0
 	request := llm.CompletionRequest{
-		System:   []string{targetHoneypotLLMSystem, targetHoneypotLLMAdversarialSystem, targetHoneypotLLMRelatedFactsSystem, targetHoneypotLLMBehaviorEvidenceSystem, targetHoneypotLLMRelatedActivitySystem, targetHoneypotLLMActivityEndpointSystem, targetHoneypotLLMActivityMatchBasisSystem, targetHoneypotLLMRelatedEndpointBehaviorSystem, targetHoneypotLLMTCPReadOutcomeSystem, targetHoneypotLLMAssetAnchorSystem, targetHoneypotLLMIPAssetSystem, targetHoneypotLLMToolSystem},
+		System:   []string{targetHoneypotLLMSystem, targetHoneypotLLMAdversarialSystem, targetHoneypotLLMRelatedFactsSystem, targetHoneypotLLMBehaviorEvidenceSystem, targetHoneypotLLMRelatedActivitySystem, targetHoneypotLLMActivityEndpointSystem, targetHoneypotLLMActivityMatchBasisSystem, targetHoneypotLLMRelatedEndpointBehaviorSystem, targetHoneypotLLMTCPReadOutcomeSystem, targetHoneypotLLMFeatureV12System, targetHoneypotLLMAssetAnchorSystem, targetHoneypotLLMIPAssetSystem, targetHoneypotLLMToolSystem},
 		Messages: []llm.Message{llm.UserText(string(payload))}, Tools: []llm.ToolSchema{targetHoneypotLLMOutputTool()},
 		MaxTokens: maxTokens, Temperature: &temp, Thinking: "disabled",
 	}
