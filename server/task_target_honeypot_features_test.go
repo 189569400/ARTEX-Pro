@@ -540,7 +540,16 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 		t.Fatalf("v11 feature snapshot was not accepted: kinds=%v score=%d", kinds, score)
 	}
 
-	baseSnapshot.SchemaVersion = 12
+	baseSnapshot.SchemaVersion = targetHoneypotFeatureSchemaVersion
+	currentVersionSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, currentVersionSnapshot); score == 0 || len(kinds) == 0 {
+		t.Fatalf("current feature version was not accepted: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = targetHoneypotFeatureSchemaVersion + 1
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
