@@ -539,3 +539,110 @@ func TestTaskTargetHoneypotOperatorReviewIsEndpointScopedAndTrainsWithoutAssessm
 		t.Fatalf("latest inconclusive label should suppress older training labels: cases=%+v err=%v", items, err)
 	}
 }
+
+func TestReviewedTaskTargetHoneypotCasesExcludesCurrentHostAliases(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	host := "same-host-" + suffix + ".example.test"
+	targetTask, err := d.CreateTaskWithOptions("当前评估任务", "排除相同主机的历史标签", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDs := []int64{targetTask.ID}
+	assetIDs := make([]int64, 0, 3)
+	t.Cleanup(func() {
+		for _, taskID := range taskIDs {
+			if err := d.DeleteTask(taskID); err != nil {
+				t.Errorf("delete fixture task %d: %v", taskID, err)
+			}
+		}
+		for _, assetID := range assetIDs {
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+				t.Errorf("delete fixture asset %d: %v", assetID, err)
+			}
+		}
+	})
+	sameHostTask, err := d.CreateTaskWithOptions("同主机历史任务", "通过 IP 资产绑定域名", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDs = append(taskIDs, sameHostTask.ID)
+	independentTask, err := d.CreateTaskWithOptions("独立主机历史任务", "保留独立来源案例", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDs = append(taskIDs, independentTask.ID)
+
+	ip := fmt.Sprintf("2001:db8::%04x", time.Now().UnixNano()&0xffff)
+	sameHostAssetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: ip, BoundDomains: []string{host}, TaskID: sameHostTask.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, sameHostAssetID)
+	sameHostDomainAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{
+		Domain: host, TaskID: sameHostTask.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, sameHostDomainAssetID)
+	independentHost := "independent-" + suffix + ".example.test"
+	independentAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{
+		Domain: independentHost, TaskID: independentTask.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, independentAssetID)
+
+	createReviewedCase := func(task *Task, assetID int64, port int) int64 {
+		t.Helper()
+		intentID, err := d.Exploration(task.ExplorationID).AddIntent(
+			map[string]any{"description": "记录蜜罐评估样例"}, 1, []int64{assetID}, "test",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, IntentID: intentID, Port: port, Scheme: "http",
+			Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+			TaskID: task.ID, RiskID: risk.ID, IntentID: intentID, FeatureVersion: "v1",
+			Features: []byte(`{"schema_version":1,"endpoint":{"scheme":"http","application_protocol":"http"}}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.RecordTaskTargetHoneypotOperatorReview(
+			task.ID, risk.ID, TaskTargetHoneypotOperatorReviewConfirmed,
+		); err != nil {
+			t.Fatal(err)
+		}
+		return risk.ID
+	}
+	createReviewedCase(sameHostTask, sameHostAssetID, 8401)
+	createReviewedCase(sameHostTask, sameHostDomainAssetID, 8403)
+	independentRiskID := createReviewedCase(independentTask, independentAssetID, 8402)
+
+	items, err := d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24, strings.ToUpper(host+"."), ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].State != TaskTargetHoneypotLLMAssessmentAccepted {
+		t.Fatalf("same-host alias was not excluded while independent case remained: %+v", items)
+	}
+	if items[0].RiskID != independentRiskID {
+		t.Fatalf("same-host sample was returned instead of the independent case: got=%+v want risk=%d", items[0], independentRiskID)
+	}
+}

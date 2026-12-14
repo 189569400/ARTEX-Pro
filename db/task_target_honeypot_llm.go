@@ -772,9 +772,24 @@ func (d *DB) LatestTaskTargetHoneypotOperatorReviews(taskID int64, riskIDs []int
 // ReviewedTaskTargetHoneypotCases returns bounded, task-diverse human-reviewed
 // examples from this local control-plane database. Raw inputs stay inside the
 // assessment pipeline and callers must reduce them before building a new prompt.
-func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]TaskTargetHoneypotReviewedCase, error) {
-	if excludeTaskID <= 0 || limit <= 0 || limit > 32 {
+// Known aliases for the currently assessed host are excluded so a repeated asset
+// cannot masquerade as cross-host generalization.
+func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int, excludeHostKeys ...string) ([]TaskTargetHoneypotReviewedCase, error) {
+	if excludeTaskID <= 0 || limit <= 0 || limit > 32 || len(excludeHostKeys) > 16 {
 		return nil, fmt.Errorf("%w: invalid reviewed honeypot case query", ErrTaskTargetHoneypotInvalid)
+	}
+	normalizedHostKeys := make([]string, 0, len(excludeHostKeys))
+	seenHostKeys := make(map[string]struct{}, len(excludeHostKeys))
+	for _, host := range excludeHostKeys {
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if host == "" || len(host) > 253 {
+			continue
+		}
+		if _, exists := seenHostKeys[host]; exists {
+			continue
+		}
+		seenHostKeys[host] = struct{}{}
+		normalizedHostKeys = append(normalizedHostKeys, host)
 	}
 	rows, err := d.Query(`
 		WITH latest_operator_review AS (
@@ -834,13 +849,25 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 			SELECT * FROM operator_reviewed
 			UNION ALL
 			SELECT * FROM legacy_reviewed
+		), reviewed_host_filtered AS (
+			SELECT reviewed.*
+			FROM reviewed
+			JOIN assets source_asset ON source_asset.id=reviewed.asset_id
+			WHERE NOT (
+				lower(rtrim(COALESCE(source_asset.domain,''),'.')) = ANY($4::text[]) OR
+				lower(rtrim(COALESCE(source_asset.ip,''),'.')) = ANY($4::text[]) OR
+				EXISTS (
+					SELECT 1 FROM unnest(source_asset.bound_domains) AS bound_domain(host_key)
+					WHERE lower(rtrim(bound_domain.host_key,'.')) = ANY($4::text[])
+				)
+			)
 		), reviewed_ranked AS (
 			SELECT reviewed.*,
 				ROW_NUMBER() OVER (
 					PARTITION BY reviewed.state, reviewed.task_id
 					ORDER BY reviewed.created_at DESC, reviewed.id DESC
 				) AS task_label_rank
-			FROM reviewed
+			FROM reviewed_host_filtered reviewed
 		), reviewed_diverse AS (
 			SELECT reviewed_ranked.*,
 				ROW_NUMBER() OVER (
@@ -900,7 +927,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 				), '[]'::jsonb) AS feature_snapshots
 		FROM reviewed_diverse reviewed
 		ORDER BY reviewed.label_rank, reviewed.created_at DESC, reviewed.id DESC
-		LIMIT $2`, excludeTaskID, limit, maxTaskTargetHoneypotReviewedCasesPerTask)
+		LIMIT $2`, excludeTaskID, limit, maxTaskTargetHoneypotReviewedCasesPerTask, normalizedHostKeys)
 	if err != nil {
 		return nil, err
 	}

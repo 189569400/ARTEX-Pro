@@ -28,6 +28,23 @@ type honeypotResponseSequenceProvider struct {
 	requests   []llm.CompletionRequest
 }
 
+func TestTargetHoneypotEndpointHostsIncludesKnownAliases(t *testing.T) {
+	asset := &db.Asset{
+		Type: "service", URL: "https://decoy.example.test:8443/health",
+		Domain: "decoy.example.test", IP: "192.0.2.84",
+	}
+	related := []db.TargetHoneypotRelatedAsset{{Type: "ip", IP: "192.0.2.84"}}
+
+	hosts := targetHoneypotEndpointHosts(asset, related)
+	got := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		got[strings.ToLower(host)] = true
+	}
+	if !got["decoy.example.test"] || !got["192.0.2.84"] {
+		t.Fatalf("current host aliases were not collected for reviewed-case filtering: %v", hosts)
+	}
+}
+
 func TestTargetHoneypotLLMAssessmentSlotsBoundConcurrency(t *testing.T) {
 	t.Parallel()
 	server := &Server{}

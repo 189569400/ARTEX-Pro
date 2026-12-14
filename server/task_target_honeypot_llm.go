@@ -1642,7 +1642,9 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 		return
 	}
 	summary.HostServiceProfile = targetHoneypotHostServiceProfileFromAssets(assets[0], relatedAssets)
-	summary.ReviewedCases = targetHoneypotReviewedCases(s.m.pg, task, summary)
+	summary.ReviewedCases = targetHoneypotReviewedCases(
+		s.m.pg, task, summary, targetHoneypotEndpointHosts(assets[0], relatedAssets)...,
+	)
 	if err := targetHoneypotFitRelatedFactsToInput(&summary); err != nil {
 		logTargetHoneypotLLMAssessmentFailure(risk.ID, "summary_invalid")
 		return
@@ -1666,7 +1668,7 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 	s.scheduleTargetHoneypotLLMAssessment(record, summary, payload)
 }
 
-func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLLMSummary) []targetHoneypotReviewedCase {
+func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLLMSummary, currentHostKeys ...string) []targetHoneypotReviewedCase {
 	if pg == nil || task == nil {
 		return nil
 	}
@@ -1674,7 +1676,7 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 	if err != nil || taskID <= 0 {
 		return nil
 	}
-	cases, err := pg.ReviewedTaskTargetHoneypotCases(taskID, 24)
+	cases, err := pg.ReviewedTaskTargetHoneypotCases(taskID, 24, currentHostKeys...)
 	if err != nil {
 		log.Printf("[target-honeypot-llm] task=%d 读取同实例已复核案例失败: %v", taskID, err)
 		return nil
