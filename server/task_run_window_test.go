@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -186,6 +187,43 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 	s.fillWindowDrainState(&dto, task)
 	if dto.RunWindowStatus != "closed" {
 		t.Fatalf("drained task status = %s, want closed", dto.RunWindowStatus)
+	}
+}
+
+func TestTaskRunWindowGuardPausesSandboxWhenPersistenceFails(t *testing.T) {
+	sqlDB, err := sql.Open("pgx", "postgres://unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	const taskID = "1"
+	task := &Task{
+		ID:     taskID,
+		Status: "running",
+		runWindow: taskRunWindowState{
+			policy:  mustRunWindow(t, "08:00"),
+			stopsAt: time.Now().Add(-time.Second),
+		},
+	}
+	m := &Manager{pg: &db.DB{DB: sqlDB}, tasks: map[string]*Task{taskID: task}}
+	s := newAdmissionTestServer(m, nil)
+	runnerFake := &taskRunnerLifecycleFake{}
+	s.workerCommandRunner = runnerFake
+
+	if !s.pauseOutsideRunWindows() {
+		t.Fatal("closing the run window did not report a lifecycle change")
+	}
+	if runnerFake.pausedTaskID != 1 || runnerFake.closedTaskID != 0 {
+		t.Fatalf("persistence failure must still freeze, not close, sandbox: paused=%d closed=%d", runnerFake.pausedTaskID, runnerFake.closedTaskID)
+	}
+	if got := task.lifecycleSnapshot().SandboxError; got != "" {
+		t.Fatalf("successful sandbox freeze retained lifecycle error %q", got)
+	}
+	if !s.engine.IsPaused(taskID) || s.resolvedTaskStatus(task) != "paused" {
+		t.Fatal("task was not held in the paused state after the run window closed")
 	}
 }
 
