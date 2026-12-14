@@ -1811,6 +1811,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
+  const tokenLimit = task?.id === taskId ? (task.token_limit ?? 0) : 0;
+  const billedTokens = task?.tokens ? task.tokens.input_tokens + task.tokens.output_tokens : null;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -2277,7 +2279,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
-      {/* LLM Token 用量：按模型分组，数据来自 llm_records（需开启 LLM 录制）。 */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
@@ -2288,6 +2289,27 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          {tokenLimit > 0 && (
+            <div className="grid gap-2 text-sm tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                <span>
+                  {billedTokens === null ? "用量待确认" : `已记账 ${billedTokens.toLocaleString("zh-CN")}`}
+                  {" / 上限 "}
+                  {tokenLimit.toLocaleString("zh-CN")} 个 Token
+                </span>
+                {billedTokens !== null && billedTokens >= tokenLimit && (
+                  <span className="text-destructive font-medium">
+                    {billedTokens === tokenLimit
+                      ? "已达到上限"
+                      : `已超出 ${(billedTokens - tokenLimit).toLocaleString("zh-CN")} 个 Token`}
+                  </span>
+                )}
+              </div>
+              {billedTokens !== null && (
+                <Progress value={Math.min(100, (billedTokens / tokenLimit) * 100)} aria-hidden="true" />
+              )}
+            </div>
+          )}
           {modelTokens.length > 0 ? (
             <>
               {/* 合计总览 */}

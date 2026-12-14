@@ -3,12 +3,14 @@ import { expect, test } from "@playwright/test";
 import { authCookieName } from "../src/lib/auth-cookie";
 import { randomUUID } from "node:crypto";
 
-test("任务额度使用精确的 Token 数，错误输入禁止提交，新任务默认不限额", async ({ context, page, baseURL }) => {
+test.beforeEach(async ({ context, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
   const token = randomUUID();
   await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
   await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+});
 
+test("任务额度使用精确的 Token 数，错误输入禁止提交，新任务默认不限额", async ({ page }) => {
   const creations: unknown[] = [];
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -58,4 +60,32 @@ test("任务额度使用精确的 Token 数，错误输入禁止提交，新任�
   await create.click();
   await expect(sheet).toBeHidden();
   expect(creations[1]).toMatchObject({ token_limit: 0 });
+});
+
+test("任务总览按输入和输出合计显示预算，保留超额部分", async ({ page }) => {
+  const tokens = { input_tokens: 900, output_tokens: 100, cache_read_tokens: 200, cache_write_tokens: 25 };
+  const task = { id: "42", name: "合成任务", status: "paused", paused: true, token_limit: 1000, tokens };
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let response: unknown = {};
+    if (path === "/api/tasks/42") response = task;
+    else if (path.startsWith("/api/exploration/")) response = [];
+    else if (path.endsWith("/scope")) response = { scope: [] };
+    else if (path.endsWith("/goals")) response = { goals: [] };
+    else if (path.endsWith("/by-model")) response = { models: [{ model: "fixture", calls: 1, ...tokens }] };
+    else if (path.endsWith("/constraints")) response = { constraints: [] };
+    else if (path.endsWith("/intercept-rules")) response = { rules: [] };
+    await route.fulfill({ json: response });
+  });
+  await page.goto("/function/tasks/detail?id=42&tab=overview");
+  await expect(page.getByText("已记账 1,000 / 上限 1,000 个 Token")).toBeVisible();
+  await expect(page.getByText("已达到上限", { exact: true })).toBeVisible();
+  tokens.output_tokens = 110;
+  await page.reload();
+  await expect(page.getByText("已记账 1,010 / 上限 1,000 个 Token")).toBeVisible();
+  await expect(page.getByText("已超出 10 个 Token")).toBeVisible();
+  task.token_limit = 0;
+  await page.reload();
+  await expect(page.getByText("LLM Token 用量")).toBeVisible();
+  await expect(page.getByText(/已记账 .*上限/)).toHaveCount(0);
 });
