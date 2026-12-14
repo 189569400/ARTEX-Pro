@@ -23,13 +23,14 @@ import (
 const (
 	// ProtocolVersion prevents control-plane and Runner binaries with incompatible
 	// capability claims from being paired during a rolling deployment.
-	ProtocolVersion = 4
-	commandAudience = "artex-worker-command/v4"
+	ProtocolVersion = 5
+	commandAudience = "artex-worker-command/v5"
 )
 
 const (
 	OperationCommand    = "command"
 	OperationFile       = "file"
+	OperationArtifact   = "artifact"
 	OperationHTTP       = "http"
 	OperationProbe      = "probe"
 	OperationEgress     = "egress"
@@ -38,6 +39,7 @@ const (
 
 	operationCommand    = OperationCommand
 	operationFile       = OperationFile
+	operationArtifact   = OperationArtifact
 	operationHTTP       = OperationHTTP
 	operationProbe      = OperationProbe
 	operationEgress     = OperationEgress
@@ -236,6 +238,19 @@ func (s *Signer) IssueFile(taskID, intentID int64, request FileRequest, lifetime
 	return s.issue(Capability{TaskID: taskID, IntentID: intentID, Operation: operationFile, RequestHash: requestHash}, lifetime)
 }
 
+// IssueArtifact authorizes one exact binary file read from task-local Runner
+// scratch. It never grants access to a control-plane path or another task.
+func (s *Signer) IssueArtifact(taskID, intentID int64, request ArtifactRequest, lifetime time.Duration) (string, error) {
+	if taskID <= 0 || intentID < 0 {
+		return "", fmt.Errorf("task id must be positive and intent id cannot be negative")
+	}
+	requestHash, err := artifactRequestHash(request)
+	if err != nil {
+		return "", err
+	}
+	return s.issue(Capability{TaskID: taskID, IntentID: intentID, Operation: operationArtifact, RequestHash: requestHash}, lifetime)
+}
+
 // IssueHTTP authorizes one exact HTTP request from the task Runner. It binds the
 // rendered request before it reaches the isolated network boundary.
 func (s *Signer) IssueHTTP(taskID, intentID int64, request HTTPRequest, lifetime time.Duration) (string, error) {
@@ -339,7 +354,7 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 		return Capability{}, fmt.Errorf("runner capability is invalid or expired")
 	}
 	switch claim.Operation {
-	case operationCommand, operationFile, operationHTTP, operationProbe:
+	case operationCommand, operationFile, operationArtifact, operationHTTP, operationProbe:
 		// intent=0 is reserved for a task's human-facing main-agent scratch;
 		// positive ids remain isolated worker intent directories.
 		if claim.IntentID < 0 || claim.RequestHash == "" {
@@ -398,6 +413,12 @@ func fileRequestHash(request FileRequest) (string, error) {
 		Offset:     request.Offset,
 		Limit:      request.Limit,
 	})
+}
+
+func artifactRequestHash(request ArtifactRequest) (string, error) {
+	return requestHash(struct {
+		Path string `json:"path"`
+	}{Path: request.Path})
 }
 
 func httpRequestHash(request HTTPRequest) (string, error) {

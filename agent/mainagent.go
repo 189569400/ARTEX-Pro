@@ -219,7 +219,7 @@ func (m *MainAgent) chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		runner = DirectWorkerCommandRunner{}
 	}
 	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
-	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: mainDir, ProxyAddr: runProxyAddr, ProxyCACert: m.proxyCACert}
+	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: mainDir, ArtifactDir: taskArtifactsDir(m.workDir, taskID), ProxyAddr: runProxyAddr, ProxyCACert: m.proxyCACert}
 	// 领域工具留在控制面；隔离模式只把文件和命令能力替换为 Runner 实现。
 	var base []actool.CoreTool
 	if paused {

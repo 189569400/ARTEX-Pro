@@ -17,6 +17,7 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	taskID := "42"
 	explorationID := int64(73)
 	taskFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.txt")
+	artifactFile := filepath.Join(dataDir, "tasks", taskID, "artifacts", "backup.bin")
 	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
 	unrelatedTranscript := filepath.Join(dataDir, "transcripts", "exp74-worker-1.jsonl")
 	for path, body := range map[string]string{
@@ -30,6 +31,13 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	artifactBody := []byte{0x00, 0xff, 0x42, 0x69, 0x6e}
+	if err := os.MkdirAll(filepath.Dir(artifactFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifactFile, artifactBody, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, explorationID)
@@ -88,6 +96,9 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Fatalf("restored %s = %q, %v; want %q", path, got, err, want)
 		}
+	}
+	if got, err := os.ReadFile(artifactFile); err != nil || !bytes.Equal(got, artifactBody) {
+		t.Fatalf("restored binary task artifact=%v err=%v", got, err)
 	}
 	if err := extractTaskArchivePackage(archivePath, "deadbeef", filepath.Join(dataDir, "bad-checksum")); err == nil {
 		t.Fatal("checksum mismatch was accepted")

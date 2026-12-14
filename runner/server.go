@@ -227,6 +227,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.command(w, r)
 	case "/v1/files":
 		s.file(w, r)
+	case "/v1/artifacts":
+		s.artifact(w, r)
 	case "/v1/http":
 		s.httpRequest(w, r)
 	case "/v1/probe":

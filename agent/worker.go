@@ -548,7 +548,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	commandRun := WorkerCommandRun{
-		TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert,
+		TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ArtifactDir: taskArtifactsDir(w.workDir, taskID), ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert,
 		TargetHoneypotDetectionReporter: w.targetHoneypotHTTPReporter,
 	}
 	if !verificationIntent && w.targetHoneypotReporter != nil {

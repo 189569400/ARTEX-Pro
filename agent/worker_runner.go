@@ -27,6 +27,7 @@ type WorkerCommandRun struct {
 	TaskID                          int64
 	IntentID                        int64
 	WorkingDir                      string
+	ArtifactDir                     string
 	ProxyAddr                       string
 	ProxyCACert                     string
 	TargetHoneypotDetectionReporter TargetHoneypotHTTPDetectionReporter
@@ -171,7 +172,8 @@ func (HardenedHostWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.Cor
 // The command request receives only a short-lived single-use capability signed
 // by the control plane; no control-plane credential is sent to the Runner.
 type RemoteWorkerCommandRunner struct {
-	client *runner.Client
+	client     *runner.Client
+	artifactMu sync.Mutex
 
 	integrityMu      sync.RWMutex
 	integrityHandler func(RunnerIntegritySignal)
@@ -383,12 +385,16 @@ func (r *RemoteWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.CoreTo
 // compatible with the standard tools, but every operation is signed and served
 // from the Runner's task/intent scratch rather than the control-plane workdir.
 func (r *RemoteWorkerCommandRunner) FileTools(run WorkerCommandRun) []actool.CoreTool {
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		r.remoteFileTool(run, "Read", runnerFileRead),
 		r.remoteFileTool(run, "Write", runnerFileWrite),
 		r.remoteFileTool(run, "Edit", runnerFileEdit),
 		r.remoteFileTool(run, "LS", runnerFileList),
 	}
+	if run.ArtifactDir != "" {
+		tools = append(tools, r.artifactTool(run))
+	}
+	return tools
 }
 
 const (

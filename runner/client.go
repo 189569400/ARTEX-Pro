@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -163,6 +164,65 @@ func (c *Client) File(ctx context.Context, taskID, intentID int64, request FileR
 		return FileResponse{}, fmt.Errorf("decode runner file response: %w", err)
 	}
 	return result, nil
+}
+
+// ArtifactStream is a bounded binary file stream from one task's Runner scratch.
+type ArtifactStream struct {
+	Body io.ReadCloser
+	Size int64
+}
+
+func (s *ArtifactStream) Close() error {
+	if s == nil || s.Body == nil {
+		return nil
+	}
+	return s.Body.Close()
+}
+
+// OpenArtifact streams one signed scratch file without materializing its contents
+// in memory or returning them as a model/tool response.
+func (c *Client) OpenArtifact(ctx context.Context, taskID, intentID int64, path string) (*ArtifactStream, error) {
+	if c == nil || c.signer == nil {
+		return nil, fmt.Errorf("runner client is unavailable")
+	}
+	request := ArtifactRequest{Path: path}
+	capability, err := c.signer.IssueArtifact(taskID, intentID, request, 2*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	request.Capability = capability
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/v1/artifacts", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("runner artifact request: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		errorBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		closeErr := resp.Body.Close()
+		if readErr != nil || closeErr != nil {
+			return nil, fmt.Errorf("read Runner artifact error response: %w", errors.Join(readErr, closeErr))
+		}
+		var response FileResponse
+		if json.Unmarshal(errorBody, &response) == nil && response.IntegrityEvent != nil {
+			return nil, &ArtifactError{IntegrityEvent: response.IntegrityEvent}
+		}
+		return nil, fmt.Errorf("Runner rejected artifact request: status %d", resp.StatusCode)
+	}
+	if resp.ContentLength < 0 || resp.ContentLength > MaxArtifactBytes {
+		if err := resp.Body.Close(); err != nil {
+			return nil, errors.Join(fmt.Errorf("Runner artifact transfer limit exceeded"), err)
+		}
+		return nil, fmt.Errorf("Runner artifact transfer limit exceeded")
+	}
+	return &ArtifactStream{Body: resp.Body, Size: resp.ContentLength}, nil
 }
 
 // HTTP executes one custom HTTP request from the task Runner using a single-use

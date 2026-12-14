@@ -99,6 +99,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.forward(w, r, endpoint, body)
+	case "/v1/artifacts":
+		endpoint, err := s.resolver.Ensure(r.Context(), claim.TaskID)
+		if err != nil {
+			log.Printf("[sandbox] task %d Runner unavailable: %v", claim.TaskID, err)
+			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
+			return
+		}
+		s.forwardArtifact(w, r, endpoint, body)
 	case "/v1/tasks/revoke":
 		endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
 		if err != nil {
@@ -196,6 +204,8 @@ func pathMatchesOperation(path, operation string) bool {
 		return operation == runner.OperationCommand
 	case "/v1/files":
 		return operation == runner.OperationFile
+	case "/v1/artifacts":
+		return operation == runner.OperationArtifact
 	case "/v1/http":
 		return operation == runner.OperationHTTP
 	case "/v1/probe":
@@ -206,6 +216,60 @@ func pathMatchesOperation(path, operation string) bool {
 		return operation == runner.OperationCloseTask
 	default:
 		return false
+	}
+}
+
+func (s *Server) forwardArtifact(w http.ResponseWriter, original *http.Request, endpoint string, body []byte) {
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if endpoint == "" {
+		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
+		return
+	}
+	req, err := http.NewRequestWithContext(original.Context(), http.MethodPost, endpoint+original.URL.Path, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.http.Do(req)
+	if err != nil {
+		http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if readErr != nil {
+			log.Printf("[sandbox] Runner artifact error response read failed: %v", readErr)
+			http.Error(w, "task Runner artifact request failed", http.StatusBadGateway)
+			return
+		}
+		if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(resp.StatusCode)
+		if _, err := w.Write(responseBody); err != nil {
+			log.Printf("[sandbox] Runner artifact error response forwarding failed: %v", err)
+		}
+		return
+	}
+	size := resp.ContentLength
+	if size < 0 || size > runner.MaxArtifactBytes {
+		http.Error(w, "task Runner artifact exceeds the Supervisor limit", http.StatusBadGateway)
+		return
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
+	if disposition := resp.Header.Get("Content-Disposition"); disposition != "" {
+		w.Header().Set("Content-Disposition", disposition)
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.CopyN(w, resp.Body, size); err != nil {
+		log.Printf("[sandbox] Runner artifact stream forwarding failed: %v", err)
 	}
 }
 

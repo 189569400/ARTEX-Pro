@@ -124,6 +124,9 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		if err := os.MkdirAll(filepath.Join(stage.payload, "files"), archiveDirMode); err != nil {
 			return nil, err
 		}
+		if err := cleanupIncompleteTaskArtifacts(filepath.Join(stage.payload, "files", "tasks", taskID)); err != nil {
+			return nil, fmt.Errorf("clean incomplete staged task artifacts: %w", err)
+		}
 		if err := stage.applyMoves(); err != nil {
 			_ = stage.rollback()
 			return nil, err
@@ -142,6 +145,9 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		workspaceKey = workspaceKeys[0]
 	}
 	taskDir := taskWorkspaceDir(dataDir, taskID, workspaceKey)
+	if err := cleanupIncompleteTaskArtifacts(taskDir); err != nil {
+		return nil, fmt.Errorf("clean incomplete task artifacts before archive: %w", err)
+	}
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
 	} else if !os.IsNotExist(err) {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -96,6 +98,51 @@ func TestSandboxServerForwardsOnlyVerifiedTaskCommand(t *testing.T) {
 	if !bytes.Equal(forwarded, body) {
 		t.Fatalf("forwarded request differs from signed request\n got: %s\nwant: %s", forwarded, body)
 	}
+}
+
+func TestSandboxServerStreamsVerifiedArtifact(t *testing.T) {
+	payload := bytes.Repeat([]byte{0, 0xff, 0x41}, 128*1024)
+	resolver := &fakeResolver{endpoint: "http://runner.invalid"}
+	signer, gateway := newSandboxServer(t, resolver)
+	gateway.http = &http.Client{Transport: artifactResponseTransport(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path != "/v1/artifacts" {
+			return nil, fmt.Errorf("backend path = %q", request.URL.Path)
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": {"application/octet-stream"}, "Content-Disposition": {`attachment; filename="evidence.img"`}},
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			ContentLength: int64(len(payload)),
+			Request:       request,
+		}, nil
+	})}
+	request := runner.ArtifactRequest{Path: "evidence.img"}
+	capability, err := signer.IssueArtifact(42, 9, request, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Capability = capability
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := httptest.NewRecorder()
+	gateway.ServeHTTP(result, httptest.NewRequest(http.MethodPost, "/v1/artifacts", bytes.NewReader(body)))
+	if result.Code != http.StatusOK {
+		t.Fatalf("gateway response = %d %s", result.Code, result.Body.String())
+	}
+	if !bytes.Equal(result.Body.Bytes(), payload) {
+		t.Fatalf("forwarded artifact length=%d, want %d", result.Body.Len(), len(payload))
+	}
+	if result.Header().Get("Content-Disposition") == "" || len(resolver.ensure) != 1 || resolver.ensure[0] != 42 {
+		t.Fatalf("artifact metadata or task routing missing: headers=%v ensure=%v", result.Header(), resolver.ensure)
+	}
+}
+
+type artifactResponseTransport func(*http.Request) (*http.Response, error)
+
+func (transport artifactResponseTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
 }
 
 func TestSandboxServerForwardsOnlyVerifiedTaskHTTP(t *testing.T) {

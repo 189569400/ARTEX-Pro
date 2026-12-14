@@ -599,7 +599,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		runner = DirectWorkerCommandRunner{}
 	}
 	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
-	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: taskDir, ProxyAddr: runProxyAddr, ProxyCACert: p.proxyCACert}
+	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: taskDir, ArtifactDir: taskArtifactsDir(p.workDir, taskID), ProxyAddr: runProxyAddr, ProxyCACert: p.proxyCACert}
 	// 领域规划工具留在控制面；隔离模式只替换文件和命令能力。
 	base := plannerTools(tsx, runner, commandRun)
 	ctx = WithRunInfo(ctx, RunInfo{
