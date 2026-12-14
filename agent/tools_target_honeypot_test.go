@@ -164,6 +164,9 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"登记资产不会扩大任务授权范围",
 		"单个产品标识",
 		"不足以确认蜜罐",
+		"协议原生服务字段",
+		"deception_fingerprint、low 置信度候选",
+		"不得仅凭自述确认或规避",
 		"所有线索先保持 suspected",
 		"review_target_honeypot",
 	} {
@@ -449,8 +452,19 @@ func TestWorkerToolsOnlyExposeTargetHoneypotReporterWhenWired(t *testing.T) {
 	tools.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
 		return TargetHoneypotReportResult{Status: "suspected"}, nil
 	})
-	if !containsWorkerTool(toolNames(tools.WorkerTools()), "report_target_honeypot_signal") {
+	var description string
+	for _, tool := range tools.WorkerTools() {
+		if tool.Name() == "report_target_honeypot_signal" {
+			description = tool.Description()
+		}
+	}
+	if description == "" {
 		t.Fatal("worker with reporter must expose target honeypot signal tool")
+	}
+	for _, phrase := range []string{"协议原生字段/当前直接响应明确自述蜜罐或诱饵", "deception_fingerprint、low 候选", "单独不确认或规避"} {
+		if !strings.Contains(description, phrase) {
+			t.Errorf("蜜罐线索工具描述缺少规则 %q", phrase)
+		}
 	}
 }
 
@@ -465,10 +479,12 @@ func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
 	if !containsWorkerTool(toolNames(tools.PlannerTools()), "report_target_honeypot_signal") {
 		t.Fatal("planner with reporter must expose target honeypot signal tool")
 	}
+	var description string
 	for _, tool := range tools.PlannerTools() {
 		if tool.Name() != "report_target_honeypot_signal" {
 			continue
 		}
+		description = tool.Description()
 		schema := tool.InputSchema()
 		properties, ok := schema["properties"].(map[string]any)
 		if !ok || properties["analysis_summary"] == nil {
@@ -478,9 +494,16 @@ func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
 		if !ok || !containsWorkerTool(required, "analysis_summary") {
 			t.Fatalf("Planner signal schema must require analysis_summary, got %v", schema["required"])
 		}
-		return
+		break
 	}
-	t.Fatal("Planner signal tool disappeared while checking its schema")
+	if description == "" {
+		t.Fatal("Planner signal tool disappeared while checking its schema")
+	}
+	for _, phrase := range []string{"协议原生字段明确自述蜜罐/诱饵", "deception_fingerprint、low 候选", "不能单独确认或规避"} {
+		if !strings.Contains(description, phrase) {
+			t.Errorf("Planner 蜜罐线索工具描述缺少规则 %q", phrase)
+		}
+	}
 }
 
 func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
@@ -495,6 +518,8 @@ func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
 		"inconclusive",
 		"risk_id",
 		"不能因 inconclusive",
+		"协议原生字段或当前直接响应明确自述蜜罐/诱饵",
+		"需核对其真实语义和端点归属",
 	} {
 		if !strings.Contains(targetHoneypotPlannerGuidance, phrase) {
 			t.Errorf("Planner 蜜罐提示缺少规则 %q", phrase)

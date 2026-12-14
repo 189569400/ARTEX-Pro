@@ -82,7 +82,7 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 		"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "线索置信度"},
 	}
 	required := []string{"asset_id", "port", "scheme", "signal", "confidence"}
-	description := "登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。所有新线索先记录为 suspected，由 Planner 派发专用核验子意图并在检查结果后更新状态。Worker 不得自行规避、标记误报或重复核验端点。"
+	description := "登记一个具体服务端点的疑似蜜罐行为线索。观察到交互陷阱、协议语义矛盾、跨请求状态矛盾、明确反制行为，或协议原生字段/当前直接响应明确自述蜜罐或诱饵时调用；最后一种情况只能报告为 deception_fingerprint、low 候选，单独不确认或规避。普通产品名、横幅、WAF、限流和错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。所有新线索先记录为 suspected，由 Planner 派发专用核验子意图并在检查结果后更新状态。Worker 不得自行规避、标记误报或重复核验端点。"
 	if t.worker == "planner" {
 		properties["intent_id"] = idp("实际观察该线索的已完成 Worker 意图 id；该意图必须锚定 asset_id")
 		properties["analysis_summary"] = map[string]any{
@@ -91,7 +91,7 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 		}
 		properties["confidence"] = map[string]any{"type": "string", "enum": []string{"low", "medium"}, "description": "Planner 的线索置信度；后续由主 Agent 根据核验子意图结果裁定状态"}
 		required = append(required, "intent_id", "analysis_summary")
-		description = "登记主 Agent 从已完成 Worker 轨迹中整理的具体蜜罐线索。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口、协议和 analysis_summary。摘要不超过 2048 字，归纳事实、最强蜜罐解释、最强正常解释和待核实点；它只是线索，不能替代子 Agent 核验。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接更新状态。后续由主 Agent 派发精确端点核验并调用 review_target_honeypot 更新状态。"
+		description = "登记主 Agent 从已完成 Worker 轨迹中整理的具体蜜罐线索。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口、协议和 analysis_summary。摘要不超过 2048 字，归纳事实、最强蜜罐解释、最强正常解释和待核实点；它只是线索，不能替代子 Agent 核验。只提交固定分类与 low/medium 置信度；协议原生字段明确自述蜜罐/诱饵时可作为 deception_fingerprint、low 候选上报，但不能单独确认或规避；普通产品名/横幅不能作为结论，也不能直接更新状态。后续由主 Agent 派发精确端点核验并调用 review_target_honeypot 更新状态。"
 	}
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
