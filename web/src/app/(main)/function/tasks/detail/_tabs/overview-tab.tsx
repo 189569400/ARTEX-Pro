@@ -430,7 +430,7 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "suspected" && risk.review_audit?.verdict === "inconclusive") {
-    return { label: "疑似蜜罐 · 证据不足", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (risk.status === "suspected" && risk.llm_assessment?.assessment === "suspected") {
     return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
@@ -439,7 +439,7 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     risk.status === "suspected" &&
     (risk.llm_assessment?.assessment === "inconclusive" || risk.llm_assessment?.assessment === "needs_verification")
   ) {
-    return { label: "疑似蜜罐 · 证据不足", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (risk.status === "suspected" && risk.confidence === "low" && risk.llm_assessment?.assessment === "normal") {
     return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
@@ -483,6 +483,12 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
 function targetHoneypotAssessmentLabel(risk: TaskTargetHoneypot): string | null {
   const assessment = risk.llm_assessment;
   if (assessment?.state !== "displayed") return null;
+  if (
+    risk.status === "suspected" &&
+    (assessment.assessment === "inconclusive" || assessment.assessment === "needs_verification")
+  ) {
+    return null;
+  }
   switch (assessment.assessment) {
     case "confirmed_honeypot":
       return "已确认蜜罐";

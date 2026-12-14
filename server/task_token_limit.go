@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	minTaskTokenReserve = 256
-	maxExactTaskTokens  = 1<<53 - 1
+	minTaskTokenReserve    = 256
+	maxTaskLLMOutputTokens = 8192
+	maxExactTaskTokens     = 1<<53 - 1
 )
 
 var (
@@ -110,7 +111,8 @@ func (s *Server) admitTaskTokenCallWithReservation(ctx context.Context, taskID s
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	reservationID, err := s.m.pg.BeginTaskLLMUsageReservation(ctx, taskID, remaining)
+	reservationTokens := taskLLMRequestTokenReservation(request)
+	reservationID, err := s.m.pg.BeginTaskLLMUsageReservation(ctx, taskID, reservationTokens)
 	if err != nil {
 		s.pauseTaskForTokenLimit(task, "token_usage_unavailable", 0)
 		release()
@@ -133,10 +135,28 @@ func fitTaskLLMRequestToTokenBudget(request *llm.CompletionRequest, remaining in
 		remaining = maxInt
 	}
 	limit := int(remaining)
-	if request.MaxTokens <= 0 || request.MaxTokens > limit {
+	if request.MaxTokens <= 0 {
+		request.MaxTokens = limit
+		if request.MaxTokens > maxTaskLLMOutputTokens {
+			request.MaxTokens = maxTaskLLMOutputTokens
+		}
+	} else if request.MaxTokens > limit {
 		request.MaxTokens = limit
 	}
 	return request.MaxTokens > 0
+}
+
+func taskLLMRequestTokenReservation(request *llm.CompletionRequest) int64 {
+	if request == nil || request.MaxTokens <= 0 {
+		return 0
+	}
+	inputReserve := taskLLMInputTokenReserve(request)
+	outputReserve := int64(request.MaxTokens)
+	maxInt64 := int64(^uint64(0) >> 1)
+	if inputReserve > maxInt64-outputReserve {
+		return maxInt64
+	}
+	return inputReserve + outputReserve
 }
 
 func taskLLMInputTokenReserve(request *llm.CompletionRequest) int64 {

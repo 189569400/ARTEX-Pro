@@ -68,6 +68,7 @@ func TestFitTaskLLMRequestToTokenBudget(t *testing.T) {
 		fits       bool
 	}{
 		{name: "unset cap uses budget after reserving input", remaining: inputReserve + 900, want: 900, fits: true},
+		{name: "unset cap is bounded for a large budget", remaining: inputReserve + 20000, want: maxTaskLLMOutputTokens, fits: true},
 		{name: "larger cap is reduced after reserving input", configured: 4096, remaining: inputReserve + 1200, want: 1200, fits: true},
 		{name: "smaller cap is retained", configured: 256, remaining: inputReserve + 1200, want: 256, fits: true},
 		{name: "input estimate leaves no output budget", configured: 256, remaining: inputReserve, want: 256, fits: false},
@@ -85,6 +86,19 @@ func TestFitTaskLLMRequestToTokenBudget(t *testing.T) {
 				t.Fatalf("MaxTokens=%d want %d", request.MaxTokens, tt.want)
 			}
 		})
+	}
+}
+
+func TestTaskLLMRequestTokenReservationUsesInputAndOutputBounds(t *testing.T) {
+	request := llm.CompletionRequest{
+		System:   []string{"system instruction"},
+		Messages: []llm.Message{llm.UserText(strings.Repeat("request content ", 40))},
+	}
+	inputReserve := taskLLMInputTokenReserve(&request)
+	request.MaxTokens = maxTaskLLMOutputTokens
+
+	if got, want := taskLLMRequestTokenReservation(&request), inputReserve+maxTaskLLMOutputTokens; got != want {
+		t.Fatalf("reservation=%d want input reserve plus output cap %d", got, want)
 	}
 }
 
