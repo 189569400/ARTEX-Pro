@@ -2086,3 +2086,25 @@ func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetHoneypotAssessmentAutoRetryPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		failure   string
+		attempt   int
+		wantRetry bool
+	}{
+		{name: "first invalid output", failure: "invalid_output", attempt: 1, wantRetry: true},
+		{name: "timeout before limit", failure: "timeout", attempt: 2, wantRetry: true},
+		{name: "provider failure", failure: "provider_error", attempt: 1},
+		{name: "interrupted", failure: "interrupted", attempt: 1},
+		{name: "zero attempt", failure: "invalid_output", attempt: 0},
+		{name: "attempt limit", failure: "timeout", attempt: db.MaxTaskTargetHoneypotLLMAssessmentAttempts},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := targetHoneypotAssessmentAutoRetryAllowed(test.failure, test.attempt); got != test.wantRetry {
+				t.Fatalf("auto retry allowed=%t, want %t", got, test.wantRetry)
+			}
+		})
+	}
+}

@@ -1863,6 +1863,7 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	if err != nil {
 		failureClass := targetHoneypotLLMAssessmentFailureClass(ctx, err)
 		s.failTargetHoneypotLLMAssessment(record, failureClass, latency, targetHoneypotLLMOutputFailureReason(err))
+		s.retryTargetHoneypotLLMAssessmentAfterFailure(record, summary, failureClass)
 		return
 	}
 	modelID := strings.TrimSpace(cfg.Model)
@@ -1918,6 +1919,47 @@ func targetHoneypotLLMAssessmentFailureClass(ctx context.Context, err error) str
 		return "invalid_output"
 	}
 	return "provider_error"
+}
+
+func targetHoneypotAssessmentAutoRetryAllowed(failureClass string, attempt int) bool {
+	if attempt < 1 || attempt >= db.MaxTaskTargetHoneypotLLMAssessmentAttempts {
+		return false
+	}
+	return failureClass == "timeout" || failureClass == "invalid_output"
+}
+
+func (s *Server) retryTargetHoneypotLLMAssessmentAfterFailure(record *db.TaskTargetHoneypotLLMAssessment, summary targetHoneypotLLMSummary, failureClass string) {
+	if s == nil || s.m == nil || s.m.pg == nil || record == nil ||
+		!targetHoneypotAssessmentAutoRetryAllowed(failureClass, record.Attempt) {
+		return
+	}
+	task, err := s.m.pg.GetTask(record.TaskID)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(record.RiskID, "retry_task_read_failed")
+		return
+	}
+	if task == nil || !task.AntiHoneypotEnabled {
+		return
+	}
+	summaryHash, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(record.RiskID, "retry_summary_invalid")
+		return
+	}
+	retry, created, err := s.m.pg.RetryFailedTaskTargetHoneypotLLMAssessment(record.ID, db.TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: record.RiskID, TaskID: record.TaskID, SummaryHash: summaryHash,
+		RuleVersion: targetHoneypotLLMRuleVersion, PromptVersion: targetHoneypotLLMPromptVersion, AssessmentInput: payload,
+	})
+	if err != nil {
+		logTargetHoneypotLLMAssessmentFailure(record.RiskID, "retry_enqueue_failed")
+		return
+	}
+	if !created || retry == nil {
+		return
+	}
+	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(retry, summary, payload) }) {
+		s.failTargetHoneypotLLMAssessment(retry, "provider_unavailable", 0, "")
+	}
 }
 
 func targetHoneypotLLMFormatRetryFeedback(err error) llm.Message {
