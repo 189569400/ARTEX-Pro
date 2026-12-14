@@ -97,6 +97,9 @@ const maxTaskTargetHoneypotLLMAssessmentHistoryLimit = 32
 const maxTaskTargetHoneypotRelatedAssessmentAssetIDs = 265
 const maxTaskTargetHoneypotReviewedCasesPerTask = 8
 
+// MaxTaskTargetHoneypotReviewedCaseHostKeys bounds alias filtering per assessment.
+const MaxTaskTargetHoneypotReviewedCaseHostKeys = 64
+
 type TaskTargetHoneypotReviewedCase struct {
 	RiskID           int64
 	State            string
@@ -775,7 +778,7 @@ func (d *DB) LatestTaskTargetHoneypotOperatorReviews(taskID int64, riskIDs []int
 // Known aliases for the currently assessed host are excluded so a repeated asset
 // cannot masquerade as cross-host generalization.
 func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int, excludeHostKeys ...string) ([]TaskTargetHoneypotReviewedCase, error) {
-	if excludeTaskID <= 0 || limit <= 0 || limit > 32 || len(excludeHostKeys) > 16 {
+	if excludeTaskID <= 0 || limit <= 0 || limit > 32 || len(excludeHostKeys) > MaxTaskTargetHoneypotReviewedCaseHostKeys {
 		return nil, fmt.Errorf("%w: invalid reviewed honeypot case query", ErrTaskTargetHoneypotInvalid)
 	}
 	normalizedHostKeys := make([]string, 0, len(excludeHostKeys))

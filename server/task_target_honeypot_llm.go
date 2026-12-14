@@ -1643,7 +1643,7 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 	}
 	summary.HostServiceProfile = targetHoneypotHostServiceProfileFromAssets(assets[0], relatedAssets)
 	summary.ReviewedCases = targetHoneypotReviewedCases(
-		s.m.pg, task, summary, targetHoneypotEndpointHosts(assets[0], relatedAssets)...,
+		s.m.pg, task, summary, targetHoneypotReviewedCaseHostKeys(assets[0], relatedAssets)...,
 	)
 	if err := targetHoneypotFitRelatedFactsToInput(&summary); err != nil {
 		logTargetHoneypotLLMAssessmentFailure(risk.ID, "summary_invalid")
@@ -1669,7 +1669,7 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 }
 
 func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLLMSummary, currentHostKeys ...string) []targetHoneypotReviewedCase {
-	if pg == nil || task == nil {
+	if pg == nil || task == nil || len(currentHostKeys) == 0 {
 		return nil
 	}
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
@@ -1748,6 +1748,32 @@ func targetHoneypotReviewedCases(pg *db.DB, task *Task, current targetHoneypotLL
 		if len(result) == 3 {
 			break
 		}
+	}
+	return result
+}
+
+func targetHoneypotReviewedCaseHostKeys(primary *db.Asset, related []db.TargetHoneypotRelatedAsset) []string {
+	if primary == nil {
+		return nil
+	}
+	result := make([]string, 0, min(len(related)+len(primary.BoundDomains)+1, db.MaxTaskTargetHoneypotReviewedCaseHostKeys))
+	seen := make(map[string]struct{}, cap(result))
+	add := func(host string) {
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if host == "" || len(host) > 253 || len(result) >= db.MaxTaskTargetHoneypotReviewedCaseHostKeys {
+			return
+		}
+		if _, exists := seen[host]; exists {
+			return
+		}
+		seen[host] = struct{}{}
+		result = append(result, host)
+	}
+	for _, host := range targetHoneypotEndpointHosts(primary, related) {
+		add(host)
+	}
+	for _, host := range primary.BoundDomains {
+		add(host)
 	}
 	return result
 }

@@ -45,6 +45,24 @@ func TestTargetHoneypotEndpointHostsIncludesKnownAliases(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotReviewedCaseHostKeysIncludesIPBoundDomains(t *testing.T) {
+	asset := &db.Asset{
+		Type: "ip", IP: "192.0.2.84",
+		BoundDomains: []string{"decoy.example.test", "DECOY-ALT.example.test."},
+	}
+
+	hosts := targetHoneypotReviewedCaseHostKeys(asset, nil)
+	got := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		got[host] = true
+	}
+	for _, expected := range []string{"192.0.2.84", "decoy.example.test", "decoy-alt.example.test"} {
+		if !got[expected] {
+			t.Fatalf("current IP bound-domain alias %q missing from %v", expected, hosts)
+		}
+	}
+}
+
 func TestTargetHoneypotLLMAssessmentSlotsBoundConcurrency(t *testing.T) {
 	t.Parallel()
 	server := &Server{}
