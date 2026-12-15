@@ -159,7 +159,14 @@ test("a chat proposal saves one pause time and resumes without another confirmat
 for (const action of ["pause", "resume"] as const) {
   test(`task detail refreshes the persisted state after a failed ${action}`, async ({ page }) => {
     const startsPaused = action === "resume";
-    let currentTask = { ...task, status: startsPaused ? "paused" : "running", paused: startsPaused, runner_released: false };
+    let currentTask = {
+      ...task,
+      status: startsPaused ? "paused" : "running",
+      paused: startsPaused,
+      runner_paused: false,
+      runner_released: false,
+    };
+    let controlFailed = false;
     const refresh = Promise.withResolvers<void>();
     const releaseRefresh = Promise.withResolvers<void>();
 
@@ -172,13 +179,15 @@ for (const action of ["pause", "resume"] as const) {
           ...currentTask,
           status: startsPaused ? "stopped" : "paused",
           paused: !startsPaused,
-          runner_released: true,
+          runner_paused: !startsPaused,
+          runner_released: startsPaused,
         };
+        controlFailed = true;
         await route.fulfill({ status: 500, json: { error: "合成状态更新故障" } });
         return;
       }
       if (path === "/api/tasks/42") {
-        if (currentTask.runner_released) {
+        if (controlFailed) {
           refresh.resolve();
           await releaseRefresh.promise;
         }
@@ -201,7 +210,7 @@ for (const action of ["pause", "resume"] as const) {
     } finally {
       releaseRefresh.resolve();
     }
-    await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
+    await expect(page.getByText(startsPaused ? "沙箱已关闭" : "沙箱已冻结", { exact: true })).toBeVisible();
     const nextControl = page.getByRole("button", { name: startsPaused ? "已结束" : "恢复", exact: true });
     if (startsPaused) await expect(nextControl).toBeDisabled();
     else await expect(nextControl).toBeEnabled();

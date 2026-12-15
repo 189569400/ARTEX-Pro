@@ -94,7 +94,14 @@ test("task overview archives isolation and false-positive actions with a recover
         honeypot_avoidance_enabled: true,
         items: viewItems.slice(pageIndex * size, (pageIndex + 1) * size).map((item) =>
           item.id === risk.id && item.status === "suspected" && writes.length === 0
-            ? { ...item, review_audit: { verdict: "inconclusive", verification_intent_id: 19, reviewed_at: "2026-12-07T00:00:01Z" } }
+            ? {
+                ...item,
+                review_audit: {
+                  verdict: "inconclusive",
+                  verification_intent_id: 19,
+                  reviewed_at: "2026-12-07T00:00:01Z",
+                },
+              }
             : item,
         ),
         page: pageIndex,
@@ -113,7 +120,9 @@ test("task overview archives isolation and false-positive actions with a recover
           resolved: Number(risk.status === "resolved"),
           unmapped_records: 0,
         },
-        token_usage: [{ group: "verification", input_tokens: 20, output_tokens: 4, cache_read_tokens: 8, cache_write_tokens: 0 }],
+        token_usage: [
+          { group: "verification", input_tokens: 20, output_tokens: 4, cache_read_tokens: 8, cache_write_tokens: 0 },
+        ],
       };
     } else if (url.pathname === "/api/tasks/42/target-honeypots/201/isolate" && request.method() === "POST") {
       writes.push("isolate");
@@ -383,7 +392,7 @@ test("task details only offer Stop and release while the task has a Runner", asy
   expect(actions).toEqual([]);
   await confirmation.getByRole("button", { name: "确认停止", exact: true }).click();
   await expect(stop).toBeHidden();
-  await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
+  await expect(page.getByText("沙箱已关闭", { exact: true })).toBeVisible();
   await expect(page.getByText("已停止", { exact: true })).toBeVisible();
   expect(actions).toEqual(["stop"]);
 });
