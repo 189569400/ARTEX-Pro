@@ -14,6 +14,28 @@ import (
 // FOR UPDATE SKIP LOCKED、make_interval、JSONB、多行 IN(...) 占位符拼接，
 // 都是「编译通过但可能运行时报错」的写法，必须实跑才算验证过。
 
+func TestFormatTokenMillions(t *testing.T) {
+	cases := []struct {
+		tokens int64
+		want   string
+	}{
+		{tokens: -1, want: "0M"},
+		{tokens: 0, want: "0M"},
+		{tokens: 1_000_000, want: "1M"},
+		{tokens: 1_200_000, want: "1.2M"},
+		{tokens: 1_250_000, want: "1.25M"},
+		{tokens: 20_010_145, want: "20.01M"},
+		{tokens: 20_994_999, want: "20.99M"},
+		{tokens: 20_995_000, want: "21M"},
+		{tokens: 20_999_999, want: "21M"},
+	}
+	for _, tc := range cases {
+		if got := formatTokenMillions(tc.tokens); got != tc.want {
+			t.Errorf("formatTokenMillions(%d) = %q, want %q", tc.tokens, got, tc.want)
+		}
+	}
+}
+
 func notifyTestDB(t *testing.T) *DB {
 	t.Helper()
 	d, err := Open(testDSN(t))
