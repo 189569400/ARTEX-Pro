@@ -416,6 +416,15 @@ func (s *Server) preserveAdmittedTaskPause(t *Task, reason string) {
 	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
 		log.Printf("[concurrency] task %s %s could not freeze sandbox: %v", t.ID, reason, err)
 	}
+	if s.m == nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+		})
+		log.Printf("[concurrency] task %s %s could not persist paused state: manager is unavailable", t.ID, reason)
+		return
+	}
 	if err := s.m.ApplyTaskPause(t.ID); err != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = true
