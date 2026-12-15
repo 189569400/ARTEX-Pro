@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -124,6 +127,77 @@ func TestApplyTaskRunnerLifecycleExposesStoppedSandboxReleaseRetry(t *testing.T)
 	s.applyTaskRunnerLifecycle(&dto, task, now)
 	if dto.Status != "stopping" || !dto.RunnerExists || dto.RunnerReleased {
 		t.Fatalf("live stopped Runner DTO=%+v, want stopping and unreleased Runner", dto)
+	}
+}
+
+func TestListTasksReflectsSupervisorSandboxState(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	previousAntiHoneypotEnabled := m.AntiHoneypotEnabled()
+	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := m.PG().SetBool(settingAntiHoneypotEnabled, previousAntiHoneypotEnabled); err != nil {
+			t.Errorf("恢复系统蜜罐策略失败：%v", err)
+		}
+	}()
+
+	enabled := true
+	task, err := m.CreateTaskWithOptions("沙箱状态 API 验证", "合成任务", db.TaskCreateOptions{
+		AntiHoneypotEnabledOverride: &enabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("清理合成任务失败：%v", err)
+		}
+	}()
+	if err := m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newAdmissionTestServer(t, m, nil)
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{taskRunnerLifecycleFake: &taskRunnerLifecycleFake{}}
+	taskID := mustTaskID(t, task.ID)
+	readTask := func() TaskDTO {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+		response := httptest.NewRecorder()
+		s.listTasks(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("读取任务列表失败：HTTP %d，%s", response.Code, response.Body.String())
+		}
+		var payload struct {
+			Tasks []TaskDTO `json:"tasks"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range payload.Tasks {
+			if item.ID == task.ID {
+				return item
+			}
+		}
+		t.Fatalf("任务列表未返回任务 #%s", task.ID)
+		return TaskDTO{}
+	}
+
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: taskID, Paused: true}}}, time.Now())
+	frozen := readTask()
+	if frozen.Status != "paused" || !frozen.RunnerExists || frozen.RunnerActive || !frozen.RunnerPaused {
+		t.Fatalf("冻结 Runner 的任务 API 状态不符：%+v", frozen)
+	}
+
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: taskID}}}, time.Now())
+	active := readTask()
+	if active.Status != "sandbox_lifecycle_error" || !active.RunnerExists || !active.RunnerActive || active.RunnerPaused {
+		t.Fatalf("仍活动的 Runner 不应显示为已暂停：%+v", active)
 	}
 }
 
