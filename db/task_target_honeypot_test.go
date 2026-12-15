@@ -1528,6 +1528,83 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesDeduplicatesHostPortAcrossAssets
 	}
 }
 
+func TestEnsureTaskTargetHoneypotProbeCandidatesIncludesTaskServicesOnAnchoredHost(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("同主机服务候选覆盖", "仅观察当前意图锚定主机上的任务服务", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().UnixNano()
+	address := fmt.Sprintf("198.18.%d.%d", (stamp>>8)%253+1, stamp%253+1)
+	otherAddress := fmt.Sprintf("198.19.%d.%d", (stamp>>16)%253+1, (stamp>>24)%253+1)
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE ip=ANY($1::text[])`, []string{address, otherAddress}); err != nil {
+			t.Errorf("delete fixture assets: %v", err)
+		}
+	})
+
+	const port = 18080
+	ipAssetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: address, OpenPorts: []PortService{{Port: port, Service: "http"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceURL := fmt.Sprintf("http://%s:%d/login", address, port)
+	serviceAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: serviceURL, IP: address, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherServiceID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL: fmt.Sprintf("http://%s:%d/", otherAddress, port), IP: otherAddress, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(
+		map[string]any{"summary": "观察已锚定主机上的服务"}, 5, []int64{ipAssetID}, "planner",
+	)
+	if err != nil {
+		t.Fatalf("create IP-anchored intent: %v", err)
+	}
+
+	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
+	if err != nil || created != 1 {
+		t.Fatalf("created %d candidates, err=%v; want one same-host candidate", created, err)
+	}
+	targets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].AssetID != serviceAssetID || targets[0].TargetURL != serviceURL {
+		t.Fatalf("targets=%+v; want the task service URL %q on the anchored host", targets, serviceURL)
+	}
+	var unrelatedRiskCount int
+	if err := d.QueryRow(`SELECT count(*) FROM task_target_honeypots WHERE task_id=$1 AND asset_id=$2`, task.ID, otherServiceID).Scan(&unrelatedRiskCount); err != nil {
+		t.Fatal(err)
+	}
+	if unrelatedRiskCount != 0 {
+		t.Fatalf("unanchored host received %d candidate risks", unrelatedRiskCount)
+	}
+
+	attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, targets[0].RiskID)
+	if err != nil || attempt != 1 {
+		t.Fatalf("claim attempt=%d err=%v; want first attempt", attempt, err)
+	}
+	active, found, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, targets[0].RiskID)
+	if err != nil || !found || active.AssetID != serviceAssetID || active.TargetURL != serviceURL {
+		t.Fatalf("active target=%+v found=%t err=%v", active, found, err)
+	}
+}
+
 func TestEnsureTaskTargetHoneypotProbeCandidatesAppliesTaskAssetGatePerEndpoint(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {

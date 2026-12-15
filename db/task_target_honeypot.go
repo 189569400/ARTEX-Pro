@@ -647,9 +647,9 @@ func validateTaskTargetHoneypotIntentAsset(queryer taskTargetHoneypotIntentQuery
 	return nil
 }
 
-func taskTargetHoneypotIntentAnchorsHost(queryer interface {
+func taskTargetHoneypotIntentAnchoredHosts(queryer interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, taskID, intentID int64, hostKey string) (bool, error) {
+}, taskID, intentID int64) (map[string]struct{}, error) {
 	rows, err := queryer.Query(`
 		SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
 		FROM tasks task
@@ -658,27 +658,40 @@ func taskTargetHoneypotIntentAnchorsHost(queryer interface {
 		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND intent.id=$2 AND intent.kind='intent'`, taskID, intentID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
+	hosts := make(map[string]struct{})
 	for rows.Next() {
 		var assetID int64
 		var assetURL, domain, ip string
 		if err := rows.Scan(&assetID, &assetURL, &domain, &ip); err != nil {
-			return false, err
+			return nil, err
 		}
-		anchoredHost := targetHoneypotAssetHostKey(assetURL, domain, ip)
-		if anchoredHost == "" {
-			anchoredHost = fmt.Sprintf("asset:%d", assetID)
-		}
-		if anchoredHost == hostKey {
-			return true, nil
-		}
+		hosts[taskTargetHoneypotHostKeyFromFields(assetID, assetURL, domain, ip)] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hosts, nil
+}
+
+func taskTargetHoneypotIntentAnchorsHost(queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, taskID, intentID int64, hostKey string) (bool, error) {
+	hosts, err := taskTargetHoneypotIntentAnchoredHosts(queryer, taskID, intentID)
+	if err != nil {
 		return false, err
 	}
-	return false, nil
+	_, anchored := hosts[hostKey]
+	return anchored, nil
+}
+
+func taskTargetHoneypotHostKeyFromFields(assetID int64, assetURL, domain, ip string) string {
+	if hostKey := targetHoneypotAssetHostKey(assetURL, domain, ip); hostKey != "" {
+		return hostKey
+	}
+	return fmt.Sprintf("asset:%d", assetID)
 }
 
 func targetHoneypotAssetHostKey(assetURL, domain, ip string) string {

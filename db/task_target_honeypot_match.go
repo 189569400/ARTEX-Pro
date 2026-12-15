@@ -22,8 +22,8 @@ type TaskTargetHoneypotProbeTarget struct {
 	TargetURL                string
 }
 
-// EnsureTaskTargetHoneypotProbeCandidates creates neutral candidates for
-// authorized services anchored to this intent. A candidate is an observation
+// EnsureTaskTargetHoneypotProbeCandidates creates neutral candidates for task
+// services whose host is anchored to this intent. A candidate is an observation
 // target, not a honeypot verdict.
 func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID int64) (int, error) {
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 {
@@ -33,17 +33,22 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 	if err != nil {
 		return 0, fmt.Errorf("load task port authorization scope: %w", err)
 	}
+	anchoredHosts, err := taskTargetHoneypotIntentAnchoredHosts(s.db, taskID, intentID)
+	if err != nil {
+		return 0, fmt.Errorf("load intent-anchored task hosts: %w", err)
+	}
+	if len(anchoredHosts) == 0 {
+		return 0, nil
+	}
 	rows, err := s.db.Query(`
 		SELECT asset.id, asset.type, COALESCE(asset.url,''), COALESCE(asset.domain,''),
 		       COALESCE(asset.ip,''), COALESCE(asset.port,0), COALESCE(asset.service_type,''),
 		       COALESCE(asset.service_name,''), COALESCE(array_to_json(asset.open_ports)::text,'[]')
 		FROM tasks task
-		JOIN exploration_nodes intent
-		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN assets asset ON task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
-		ORDER BY asset.id`, taskID, intentID)
+		  AND asset.type IN ('ip','service','endpoint')
+		ORDER BY asset.id`, taskID)
 	if err != nil {
 		return 0, err
 	}
@@ -60,6 +65,9 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 			&asset.serviceType, &asset.serviceName, &asset.openPortsJSON); err != nil {
 			rows.Close()
 			return 0, err
+		}
+		if _, anchored := anchoredHosts[taskTargetHoneypotHostKeyFromFields(asset.id, asset.rawURL, asset.domain, asset.ip)]; !anchored {
+			continue
 		}
 		assets = append(assets, asset)
 	}
@@ -239,8 +247,8 @@ func targetHoneypotServiceScheme(serviceType, serviceName string) string {
 }
 
 // ListTaskTargetHoneypotProbeTargets returns bounded service candidates whose
-// assets are anchored to the current intent, including neutral observations
-// waiting for their first read-only probe.
+// host is anchored to the current intent, including neutral observations waiting
+// for their first read-only probe.
 func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, limit int) ([]TaskTargetHoneypotProbeTarget, error) {
 	targets, _, err := s.ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, 0, limit)
 	return targets, err
@@ -261,11 +269,14 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 		FROM tasks task
 		JOIN exploration_nodes intent
 		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
-		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
+		JOIN task_target_honeypots risk ON risk.task_id=task.id
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
+		  AND (risk.intent_id=intent.id OR EXISTS (
+			SELECT 1 FROM exploration_anchors anchor
+			WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
+		  ))
 		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND $4
 		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).
 		Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
@@ -275,6 +286,13 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 	}
 	if err != nil {
 		return TaskTargetHoneypotProbeTarget{}, false, err
+	}
+	anchoredHosts, err := taskTargetHoneypotIntentAnchoredHosts(s.db, taskID, intentID)
+	if err != nil {
+		return TaskTargetHoneypotProbeTarget{}, false, err
+	}
+	if _, anchored := anchoredHosts[taskTargetHoneypotHostKeyFromFields(target.AssetID, assetURL, domain, ip)]; !anchored {
+		return TaskTargetHoneypotProbeTarget{}, false, nil
 	}
 	portPolicy, err := s.db.TaskPortPolicy(taskID)
 	if err != nil {
@@ -363,16 +381,26 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 	if err != nil {
 		return nil, afterRiskID, err
 	}
+	anchoredHosts, err := taskTargetHoneypotIntentAnchoredHosts(s.db, taskID, intentID)
+	if err != nil {
+		return nil, afterRiskID, err
+	}
+	if len(anchoredHosts) == 0 {
+		return nil, afterRiskID, nil
+	}
 	if _, err := s.db.Exec(`
 		UPDATE task_target_honeypots risk
 		SET probe_status='failed', probe_completed_at=NOW(), probe_error_class=$3
 		FROM tasks task
 		JOIN exploration_nodes intent ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN assets asset ON task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.task_id=task.id AND risk.asset_id=asset.id
 		  AND risk.signal='service_observation' AND risk.probe_status='running'
+		  AND (risk.intent_id=intent.id OR EXISTS (
+			SELECT 1 FROM exploration_anchors anchor
+			WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
+		  ))
 		  AND risk.probe_attempts >= $4 AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'`,
 		taskID, intentID, TaskTargetHoneypotProbeErrorInterrupted, MaxTaskTargetHoneypotProbeAttempts); err != nil {
 		return nil, afterRiskID, err
@@ -383,11 +411,14 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		FROM tasks task
 		JOIN exploration_nodes intent
 		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN assets asset ON task.id=ANY(asset.task_ids)
 		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 		WHERE task.id=$1 AND task.deleted_at IS NULL
 		  AND task.anti_honeypot_enabled AND risk.status='suspected'
+		  AND (risk.intent_id=intent.id OR EXISTS (
+			SELECT 1 FROM exploration_anchors anchor
+			WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
+		  ))
 		  AND risk.target_port BETWEEN 1 AND 65535
 		  AND risk.id > $3
 		  AND ((intent.payload->>'target_honeypot_risk_id' IS NOT NULL
@@ -413,6 +444,9 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 			return nil, nextRiskID, err
 		}
 		nextRiskID = target.RiskID
+		if _, anchored := anchoredHosts[taskTargetHoneypotHostKeyFromFields(target.AssetID, assetURL, domain, ip)]; !anchored {
+			continue
+		}
 		if !portPolicy.Allows(target.Port) {
 			continue
 		}
@@ -463,7 +497,14 @@ func (s *AssetStore) claimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 		return 0, err
 	}
 	var port int
-	err = s.db.QueryRow(`SELECT target_port FROM task_target_honeypots WHERE task_id=$1 AND id=$2`, taskID, riskID).Scan(&port)
+	var assetID int64
+	var assetURL, domain, ip string
+	err = s.db.QueryRow(`
+		SELECT risk.target_port, asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND risk.id=$2`, taskID, riskID).Scan(&port, &assetID, &assetURL, &domain, &ip)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -473,6 +514,13 @@ func (s *AssetStore) claimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 	if !portPolicy.Allows(port) {
 		return 0, nil
 	}
+	anchoredHosts, err := taskTargetHoneypotIntentAnchoredHosts(s.db, taskID, intentID)
+	if err != nil {
+		return 0, err
+	}
+	if _, anchored := anchoredHosts[taskTargetHoneypotHostKeyFromFields(assetID, assetURL, domain, ip)]; !anchored {
+		return 0, nil
+	}
 	var attempt int
 	err = s.db.QueryRow(`
 		WITH candidate AS (
@@ -480,11 +528,14 @@ func (s *AssetStore) claimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 			FROM tasks task
 			JOIN exploration_nodes intent
 			  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-			JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-			JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
-			JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
+				JOIN assets asset ON task.id=ANY(asset.task_ids)
+				JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 			WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 			  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
+			  AND (risk.intent_id=intent.id OR EXISTS (
+				SELECT 1 FROM exploration_anchors anchor
+				WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
+			  ))
 			  AND ($4='' OR risk.target_scheme='tcp')
 			  AND risk.probe_attempts < $5
 			  AND (risk.probe_status IN ('pending','failed')
