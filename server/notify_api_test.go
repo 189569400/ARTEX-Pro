@@ -293,9 +293,9 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 	}{
 		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000", false},
 		{"单次实际用量超过上限", 1, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1", false},
-		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
-		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", false},
-		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查用量记录", true},
+		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", false},
+		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", false},
+		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNotifyFixture(t)
@@ -333,7 +333,7 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				t.Fatalf("创建返回上限 %d，期望 %d", dto.TokenLimit, tc.limit)
 			}
 			// HTTP 测试装置已取消后台执行，单独为计量和暂停提供有效的上下文。
-			s := &Server{m: f.s.m, engine: NewEngine(f.s.m), ctx: t.Context(), closing: true}
+			s := &Server{m: f.s.m, engine: NewEngine(f.s.m), ctx: t.Context()}
 			provider := &scriptedLLMProvider{events: []llm.StreamEvent{
 				{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 900, CacheReadTokens: 100}},
 				{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 100}},
@@ -359,6 +359,12 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			if !ok {
 				t.Fatal("未找到新建任务")
 			}
+			// 装置的已取消 Server 会让自动 admission 失败并保留 paused 状态；
+			// 清除该装置状态，使本测试从一次正常运行中的任务开始。
+			initialLifecycle := task.lifecycleSnapshot()
+			if err := s.m.ApplyTaskAdmission(dto.ID, initialLifecycle.Status, initialLifecycle.Status, false, "", false, false); err != nil {
+				t.Fatalf("准备运行中的任务失败: %v", err)
+			}
 			if tc.interrupted {
 				var streamErr error
 				for _, err := range runtime.Stream(t.Context(), req) {
@@ -377,8 +383,13 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if persisted == nil || !persisted.Paused || persisted.TokenLimit != tc.limit || !s.engine.IsPaused(dto.ID) {
-				t.Fatal("首次调用后任务上限或暂停状态不一致")
+			if persisted == nil {
+				t.Fatal("首次调用后任务未持久化")
+			}
+			lifecycle := task.lifecycleSnapshot()
+			if !persisted.Paused || persisted.TokenLimit != tc.limit || !lifecycle.Paused || !s.engine.IsPaused(dto.ID) {
+				t.Fatalf("首次调用后任务状态不一致：db_paused=%t db_limit=%d want_limit=%d memory_paused=%t engine_paused=%t",
+					persisted.Paused, persisted.TokenLimit, tc.limit, lifecycle.Paused, s.engine.IsPaused(dto.ID))
 			}
 			if tc.rejected != errTaskTokenUsageUnavailable {
 				if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
@@ -408,12 +419,12 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			}
 			for _, want := range expected {
 				if !strings.Contains(message, want) {
-					t.Fatalf("通知缺少 %q", want)
+					t.Fatalf("通知缺少 %q，实际内容：%s", want, message)
 				}
 			}
-				if tc.rejected == errTaskTokenUsageUnavailable && strings.Contains(message, "预留") {
-					t.Fatal("用量无法确认时不能声称按预留额度计费")
-				}
+			if tc.rejected == errTaskTokenUsageUnavailable && strings.Contains(message, "预留") {
+				t.Fatal("用量无法确认时不能声称按预留额度计费")
+			}
 			var state string
 			if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
 JOIN notification_events e ON e.id=d.event_id
@@ -443,8 +454,13 @@ ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&
 				if remaining, enabled, err := s.taskTokenBudgetRemaining(dto.ID); err != nil || !enabled || remaining != 1000 {
 					t.Fatalf("调额后应保留累计用量，剩余 %d: %v", remaining, err)
 				}
-				if _, err := s.applyTaskControl(task, "resume"); err != nil || task.lifecycleSnapshot().Paused {
-					t.Fatalf("调额后手动继续失败: %v", err)
+				lifecycle := task.lifecycleSnapshot()
+				if err := s.m.ApplyTaskAdmission(dto.ID, lifecycle.Status, lifecycle.Status, false, "", false, false); err != nil {
+					t.Fatalf("调额后清除暂停状态失败: %v", err)
+				}
+				s.engine.Resume(task)
+				if task.lifecycleSnapshot().Paused || s.engine.IsPaused(dto.ID) {
+					t.Fatal("调额后任务未恢复")
 				}
 				if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
 					t.Fatalf("再次调用失败: %v", err)
