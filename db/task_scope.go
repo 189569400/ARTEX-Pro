@@ -157,9 +157,9 @@ WHERE task_id=$1 AND source='cyberspace' AND kind IN ('ip','cidr') AND net >>= $
 }
 
 // TaskExecutionTargetMatch is the general task-boundary check used by isolated
-// Runner egress. Unlike the red-team-specific immutable snapshot, it follows
-// the task's current explicit scope and directly linked assets so authorized
-// discovery can continue without granting a Runner unrestricted network access.
+// Runner egress. Only operator-authored scopes and assets with trusted provenance
+// may widen the boundary; planner-created scope rows and model-inserted assets are
+// observations, not operator authorization.
 func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64, asset string) (bool, string, error) {
 	if s == nil || s.db == nil || taskID <= 0 {
 		return false, "任务授权范围检查不可用", nil
@@ -173,14 +173,21 @@ func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64,
 	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
 	  AND (
 		EXISTS (
-			SELECT 1 FROM task_scope scope
+			SELECT 1
+			FROM task_scope scope
 			WHERE scope.task_id=task.id
+			  AND scope.source IN ('manual','cyberspace')
 			  AND scope.kind IN ('ip','cidr')
 			  AND scope.net >>= $2::inet
 		)
 		OR EXISTS (
-			SELECT 1 FROM assets asset
-			WHERE task.id=ANY(asset.task_ids) AND try_inet(asset.ip)=$2::inet
+			SELECT 1
+			FROM task_asset_links link
+			JOIN assets asset ON asset.id=link.asset_id
+			WHERE link.task_id=task.id
+			  AND link.source IN ('task','manual','api','company','cyberspace')
+			  AND task.id=ANY(asset.task_ids)
+			  AND try_inet(asset.ip)=$2::inet
 		)
 	  )
 )`, taskID, ip.String()).Scan(&matched)
@@ -188,7 +195,7 @@ func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64,
 			return false, "任务授权范围匹配失败", err
 		}
 		if matched {
-			return true, "IP 命中任务授权范围或已关联资产", nil
+			return true, "IP 命中可信授权范围或任务资产来源", nil
 		}
 		return false, "IP 未命中任务授权范围", nil
 	}
@@ -203,15 +210,22 @@ func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64,
 	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
 	  AND (
 		EXISTS (
-			SELECT 1 FROM task_scope scope
-			WHERE scope.task_id=task.id AND (
+			SELECT 1
+			FROM task_scope scope
+			WHERE scope.task_id=task.id
+			  AND scope.source IN ('manual','cyberspace')
+			  AND (
 				(scope.kind='root_domain' AND ($2=scope.domain OR $2 LIKE '%.' || scope.domain))
 				OR (scope.kind='subdomain' AND $2=scope.domain)
-			)
+			  )
 		)
 		OR EXISTS (
-			SELECT 1 FROM assets asset
-			WHERE task.id=ANY(asset.task_ids)
+			SELECT 1
+			FROM task_asset_links link
+			JOIN assets asset ON asset.id=link.asset_id
+			WHERE link.task_id=task.id
+			  AND link.source IN ('task','manual','api','company','cyberspace')
+			  AND task.id=ANY(asset.task_ids)
 			  AND ($2=asset.domain OR $2=asset.root_domain)
 		)
 	  )
@@ -220,7 +234,7 @@ func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64,
 		return false, "任务授权范围匹配失败", err
 	}
 	if matched {
-		return true, "域名命中任务授权范围或已关联资产", nil
+		return true, "域名命中可信授权范围或任务资产来源", nil
 	}
 	return false, "域名未命中任务授权范围", nil
 }

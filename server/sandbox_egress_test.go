@@ -402,15 +402,45 @@ func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var createdAssetIDs []int64
 	t.Cleanup(func() {
 		if err := m.pg.DeleteTask(taskID); err != nil {
 			t.Errorf("cleanup task: %v", err)
 		}
+		if len(createdAssetIDs) > 0 {
+			if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=ANY($1::bigint[])`, createdAssetIDs); err != nil {
+				t.Errorf("cleanup test assets: %v", err)
+			}
+		}
 	})
 	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
 	task.AntiHoneypotEnabled = true
-	if assetID := s.seed(task, task.Description); assetID <= 0 {
+	seedAssetID := s.seed(task, task.Description)
+	if seedAssetID <= 0 {
 		t.Fatal("failed to seed task target")
+	}
+	createdAssetIDs = append(createdAssetIDs, seedAssetID)
+
+	assets := m.Assets()
+	agentAssetDomain := "agent-asset-" + task.ID + ".example.test"
+	agentScopeDomain := "agent-scope-" + task.ID + ".example.test"
+	manualScopeDomain := "manual-scope-" + task.ID + ".example.test"
+	agentAssetID, err := assets.UpsertRootDomain(db.UpsertRootDomainReq{Domain: agentAssetDomain, TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdAssetIDs = append(createdAssetIDs, agentAssetID)
+	if err := assets.SetTaskAssetSource(taskID, agentAssetID, "agent", "model-created asset", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.AddAutoScope(taskID, "root_domain", agentAssetDomain, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddAgentScope(taskID, "subdomain", agentScopeDomain, "planner extension", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddAgentScope(taskID, "subdomain", manualScopeDomain, "operator approved", "manual"); err != nil {
+		t.Fatal(err)
 	}
 
 	requestDecision := func(host string) sandbox.EgressPolicyResponse {
@@ -438,6 +468,14 @@ func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
 	}
 	if decision := requestDecision("unrelated.example.test"); decision.Allowed {
 		t.Fatalf("out-of-scope destination allowed: %+v", decision)
+	}
+	for _, host := range []string{agentAssetDomain, agentScopeDomain} {
+		if decision := requestDecision(host); decision.Allowed {
+			t.Errorf("model-created destination %q expanded Runner authorization: %+v", host, decision)
+		}
+	}
+	if decision := requestDecision(manualScopeDomain); !decision.Allowed {
+		t.Fatalf("operator-approved task scope denied: %+v", decision)
 	}
 }
 
