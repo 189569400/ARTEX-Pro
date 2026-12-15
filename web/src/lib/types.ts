@@ -1397,6 +1397,7 @@ export interface SandboxProfileApplyResult {
   applied_task_ids: number[];
   pending_task_ids: number[];
   failed_tasks: SandboxProfileTaskApplyResult[];
+  discovery_error?: string;
 }
 
 export interface Settings {

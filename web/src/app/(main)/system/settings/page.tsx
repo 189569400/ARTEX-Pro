@@ -131,9 +131,12 @@ export default function SystemSettingsPage() {
         const failed = result?.failed_tasks ?? [];
         const applied = result?.applied_task_ids ?? [];
         const pending = result?.pending_task_ids ?? [];
-        if (failed.length > 0) {
+        if (failed.length > 0 || result?.discovery_error) {
           const taskIDs = failed.map((item) => item.task_id).filter((id) => id > 0).join("、");
-          toast.error(`配置已保存；${applied.length} 个活动 Runner 已更新，${pending.length} 个等待 Runner 启动，${failed.length} 个失败${taskIDs ? `（任务 ${taskIDs}）` : ""}。失败任务的新工具请求会在限额更新成功前被阻止。`);
+          const failures = failed.length > 0
+            ? `${failed.length} 个 Runner 更新失败${taskIDs ? `（任务 ${taskIDs}）` : ""}；失败任务的新工具请求会在限额更新成功前被阻止。`
+            : "";
+          toast.error(`配置已保存；即时更新 ${applied.length} 个 Runner，${pending.length} 个等待 Runner 启动。${failures}${result?.discovery_error ?? ""}`);
         } else if (applied.length > 0 || pending.length > 0) {
           toast.success(`沙箱配置已保存；即时更新 ${applied.length} 个活动 Runner，${pending.length} 个任务会在 Runner 启动前应用`);
         } else {

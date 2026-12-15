@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -197,10 +198,11 @@ type SandboxProfileTaskApplyResult struct {
 }
 
 type SandboxProfileApplyResult struct {
-	Revision int64                           `json:"revision"`
-	Applied  []int64                         `json:"applied_task_ids"`
-	Pending  []int64                         `json:"pending_task_ids"`
-	Failed   []SandboxProfileTaskApplyResult `json:"failed_tasks"`
+	Revision       int64                           `json:"revision"`
+	Applied        []int64                         `json:"applied_task_ids"`
+	Pending        []int64                         `json:"pending_task_ids"`
+	Failed         []SandboxProfileTaskApplyResult `json:"failed_tasks"`
+	DiscoveryError string                          `json:"discovery_error,omitempty"`
 }
 
 func NewRemoteWorkerCommandRunner(client *runner.Client) (*RemoteWorkerCommandRunner, error) {
@@ -276,12 +278,36 @@ func (r *RemoteWorkerCommandRunner) PersistAndApplySandboxProfile(ctx context.Co
 
 func (r *RemoteWorkerCommandRunner) applySandboxProfileLocked(ctx context.Context, profile runner.SandboxProfile) SandboxProfileApplyResult {
 	result := SandboxProfileApplyResult{Revision: profile.Revision, Applied: []int64{}, Pending: []int64{}, Failed: []SandboxProfileTaskApplyResult{}}
+	taskSet := make(map[int64]struct{})
 	r.profileMu.RLock()
-	taskIDs := make([]int64, 0, len(r.profiles))
 	for taskID := range r.profiles {
-		taskIDs = append(taskIDs, taskID)
+		if taskID > 0 {
+			taskSet[taskID] = struct{}{}
+		}
 	}
 	r.profileMu.RUnlock()
+
+	metrics, metricsErr := r.client.SandboxMetrics(ctx)
+	if metricsErr != nil {
+		log.Printf("[sandbox-settings] 读取现存 Runner 清单失败，无法确认全部存活沙箱的即时更新: %v", metricsErr)
+		result.DiscoveryError = "无法读取现存 Runner 清单，未能确认全部存活沙箱已即时更新。"
+	} else {
+		for _, task := range metrics.Tasks {
+			if task.TaskID <= 0 {
+				continue
+			}
+			if task.DestroyedAt != nil {
+				delete(taskSet, task.TaskID)
+				continue
+			}
+			taskSet[task.TaskID] = struct{}{}
+		}
+	}
+	taskIDs := make([]int64, 0, len(taskSet))
+	for taskID := range taskSet {
+		taskIDs = append(taskIDs, taskID)
+	}
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	for _, taskID := range taskIDs {
 		client, err := r.client.WithSandboxProfile(profile)
 		applied := false
