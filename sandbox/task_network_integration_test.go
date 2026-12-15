@@ -222,6 +222,21 @@ sys.exit(0 if status == 200 else 24)`
 	if err != nil || !paused.Exists || !paused.Running || !paused.Paused {
 		t.Fatalf("paused task Runner state=%+v err=%v", paused, err)
 	}
+	profile := runner.DefaultSandboxProfile()
+	profile.Revision = 1
+	updated, err := resolver.UpdateSandboxProfile(ctx, 1, profile)
+	if err != nil || !updated {
+		t.Fatalf("update paused task Runner profile: updated=%v err=%v", updated, err)
+	}
+	limits := run(ctx, "container", "inspect", "--format", "{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.PidsLimit}}", a)
+	wantLimits := fmt.Sprintf("%d|%d|%d|%d", int64(1_000_000_000), int64(1<<30), int64(1<<30), int64(256))
+	if limits != wantLimits {
+		t.Fatalf("paused Runner limits=%q, want %q", limits, wantLimits)
+	}
+	paused, err = resolver.TaskRunnerState(ctx, 1)
+	if err != nil || !paused.Exists || !paused.Running || !paused.Paused {
+		t.Fatalf("profile update changed paused Runner state=%+v err=%v", paused, err)
+	}
 	if err := resolver.Resume(ctx, 1); err != nil {
 		t.Fatalf("resume task Runner: %v", err)
 	}
