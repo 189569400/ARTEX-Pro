@@ -46,6 +46,7 @@ export interface Task {
   paused?: boolean;
   sandbox_lifecycle_error?: string;
   queued?: boolean;
+  runner_exists?: boolean;
   runner_active?: boolean;
   runner_paused?: boolean;
   runner_released?: boolean;

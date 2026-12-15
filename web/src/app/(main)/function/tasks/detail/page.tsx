@@ -347,7 +347,10 @@ function TaskDetailInner() {
   async function stopTask() {
     if (
       task?.id !== id ||
-      (!task.runner_active && task.status !== "stopping" && task.status !== "sandbox_lifecycle_error") ||
+      (!task.runner_exists &&
+        !task.runner_active &&
+        task.status !== "stopping" &&
+        task.status !== "sandbox_lifecycle_error") ||
       terminal ||
       stopping
     ) {
@@ -363,6 +366,7 @@ function TaskDetailInner() {
               ...current,
               status: "stopped",
               paused: false,
+              runner_exists: false,
               runner_active: false,
               runner_paused: false,
               runner_released: result.runner_released,
@@ -548,7 +552,7 @@ function TaskDetailInner() {
           )}
           {!terminal &&
             task.id === id &&
-            (task.runner_active || stoppingStatus || pauseUnconfirmed) &&
+            (task.runner_exists || task.runner_active || stoppingStatus || pauseUnconfirmed) &&
             (stoppingStatus ? (
               stopTrigger
             ) : (

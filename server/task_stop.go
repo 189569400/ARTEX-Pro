@@ -82,7 +82,7 @@ func (s *Server) stopTask(t *Task) (taskControlResult, error) {
 	var releaseErr error
 	_, hasCauseAwareCloser := s.workerCommandRunner.(agent.TaskCommandCloserWithCause)
 	_, hasCloser := s.workerCommandRunner.(agent.TaskCommandCloser)
-	needsRunnerRelease := t.AntiHoneypotEnabled || s.taskRunnerActive(taskID, time.Now()) ||
+	needsRunnerRelease := t.AntiHoneypotEnabled || s.taskRunnerExists(taskID, time.Now()) ||
 		hasCauseAwareCloser || hasCloser || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)
 	if needsRunnerRelease {
 		if s.workerCommandRunner == nil {

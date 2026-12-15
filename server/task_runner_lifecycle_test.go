@@ -12,11 +12,11 @@ import (
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
-func TestTaskRunnerActiveUsesLatestSupervisorSnapshot(t *testing.T) {
+func TestTaskRunnerExistsUsesLatestSupervisorSnapshot(t *testing.T) {
 	t.Parallel()
 	s := &Server{}
 	now := time.Now()
-	if s.taskRunnerActive(29, now) {
+	if s.taskRunnerExists(29, now) {
 		t.Fatal("Supervisor 未返回快照时无法确认 Runner 存在")
 	}
 	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{
@@ -24,21 +24,40 @@ func TestTaskRunnerActiveUsesLatestSupervisorSnapshot(t *testing.T) {
 		{TaskID: 30, DestroyedAt: &now},
 		{TaskID: 31, Paused: true},
 	}}, now)
-	if !s.taskRunnerActive(29, now) || s.taskRunnerActive(30, now) || !s.taskRunnerActive(31, now) || s.taskRunnerActive(32, now) {
+	if !s.taskRunnerExists(29, now) || s.taskRunnerExists(30, now) || !s.taskRunnerExists(31, now) || s.taskRunnerExists(32, now) {
 		t.Fatal("只有 Supervisor 仍在管理的任务 Runner 可以释放")
 	}
 	if !s.taskRunnerFrozen(31, now) || s.taskRunnerFrozen(29, now) || s.taskRunnerFrozen(30, now) {
 		t.Fatal("只有 Supervisor 确认已冻结的活动容器才标记为沙箱已冻结")
 	}
-	if s.taskRunnerActive(29, now.Add(3*sandboxMetricsPollInterval)) {
+	if s.taskRunnerExists(29, now.Add(3*sandboxMetricsPollInterval)) {
 		t.Fatal("过期快照无法确认 Runner 仍然存在")
 	}
 	if s.taskRunnerFrozen(31, now.Add(3*sandboxMetricsPollInterval)) {
 		t.Fatal("过期快照无法确认沙箱仍处于冻结状态")
 	}
 	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(time.Second))
-	if s.taskRunnerActive(29, now.Add(time.Second)) {
+	if s.taskRunnerExists(29, now.Add(time.Second)) {
 		t.Fatal("Supervisor 返回空快照后应移除旧 Runner 状态")
+	}
+}
+
+func TestTaskRunnerUnfrozenDistinguishesFrozenSandbox(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		exists bool
+		frozen bool
+		want   bool
+	}{
+		{name: "running sandbox", exists: true, want: true},
+		{name: "frozen sandbox remains allocated", exists: true, frozen: true, want: false},
+		{name: "closed sandbox", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := taskRunnerUnfrozen(tt.exists, tt.frozen); got != tt.want {
+				t.Fatalf("taskRunnerUnfrozen() = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -46,20 +65,20 @@ func TestTaskRunnerPausedRequiresConfirmedLiveSandbox(t *testing.T) {
 	tests := []struct {
 		name       string
 		status     string
-		active     bool
+		exists     bool
 		frozen     bool
 		sandboxErr string
 		want       bool
 	}{
-		{name: "paused sandbox is frozen and allocated", status: "paused", active: true, frozen: true, want: true},
-		{name: "paused sandbox is still executing", status: "paused", active: true, want: false},
+		{name: "paused sandbox is frozen and allocated", status: "paused", exists: true, frozen: true, want: true},
+		{name: "paused sandbox is still executing", status: "paused", exists: true, want: false},
 		{name: "no sandbox allocated", status: "paused", want: false},
-		{name: "freeze failed", status: "paused", active: true, frozen: true, sandboxErr: "pause failed", want: false},
-		{name: "running task", status: "running", active: true, want: false},
+		{name: "freeze failed", status: "paused", exists: true, frozen: true, sandboxErr: "pause failed", want: false},
+		{name: "running task", status: "running", exists: true, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := taskRunnerPaused(tt.status, tt.active, tt.frozen, tt.sandboxErr); got != tt.want {
+			if got := taskRunnerPaused(tt.status, tt.exists, tt.frozen, tt.sandboxErr); got != tt.want {
 				t.Fatalf("taskRunnerPaused() = %t, want %t", got, tt.want)
 			}
 		})

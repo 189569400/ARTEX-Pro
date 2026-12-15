@@ -53,13 +53,17 @@ func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
 	return snapshot
 }
 
-func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
+func (s *Server) taskRunnerExists(taskID int64, now time.Time) bool {
 	snapshot := s.taskRunnerSnapshotAt(now)
 	if snapshot == nil {
 		return false
 	}
 	_, ok := snapshot.active[taskID]
 	return ok
+}
+
+func taskRunnerUnfrozen(exists, frozen bool) bool {
+	return exists && !frozen
 }
 
 func (s *Server) taskRunnerFrozen(taskID int64, now time.Time) bool {

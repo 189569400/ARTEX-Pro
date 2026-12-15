@@ -1420,12 +1420,12 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" {
-			if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-				now := time.Now()
-				dto.RunnerActive = s.taskRunnerActive(taskID, now)
-				dto.RunnerPaused = taskRunnerPaused("paused", dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
-			}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			now := time.Now()
+			dto.RunnerExists = !isTerminalStatus(dto.Status) && s.taskRunnerExists(taskID, now)
+			frozen := s.taskRunnerFrozen(taskID, now)
+			dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
+			dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
 		}
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
@@ -1489,7 +1489,7 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 			return "sandbox_lifecycle_error"
 		}
 		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			if s.taskRunnerActive(taskID, now) && !s.taskRunnerFrozen(taskID, now) {
+			if s.taskRunnerExists(taskID, now) && !s.taskRunnerFrozen(taskID, now) {
 				return "sandbox_lifecycle_error"
 			}
 		}
@@ -2311,9 +2311,11 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				dto.RunnerReleased = released
 			}
 		}
-		dto.RunnerActive = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && s.taskRunnerActive(taskID, time.Now())
 		now := time.Now()
-		dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerActive, s.taskRunnerFrozen(taskID, now), dto.SandboxError)
+		dto.RunnerExists = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && s.taskRunnerExists(taskID, now)
+		frozen := s.taskRunnerFrozen(taskID, now)
+		dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
+		dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
 	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
