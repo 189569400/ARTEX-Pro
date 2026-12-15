@@ -274,6 +274,13 @@ func formatTokenMillions(tokens int64) string {
 	if tokens <= 0 {
 		return "0M"
 	}
+	if tokens < 10_000 {
+		fraction := fmt.Sprintf("%06d", tokens)
+		for len(fraction) > 0 && fraction[len(fraction)-1] == '0' {
+			fraction = fraction[:len(fraction)-1]
+		}
+		return "0." + fraction + "M"
+	}
 
 	whole := tokens / 1_000_000
 	hundredths := (tokens%1_000_000 + 5_000) / 10_000

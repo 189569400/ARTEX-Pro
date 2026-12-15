@@ -21,6 +21,10 @@ func TestFormatTokenMillions(t *testing.T) {
 	}{
 		{tokens: -1, want: "0M"},
 		{tokens: 0, want: "0M"},
+		{tokens: 1, want: "0.000001M"},
+		{tokens: 1_000, want: "0.001M"},
+		{tokens: 9_999, want: "0.009999M"},
+		{tokens: 10_000, want: "0.01M"},
 		{tokens: 1_000_000, want: "1M"},
 		{tokens: 1_200_000, want: "1.2M"},
 		{tokens: 1_250_000, want: "1.25M"},

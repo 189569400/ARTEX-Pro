@@ -253,7 +253,7 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		retry, retried, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
 			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(string(hashByte[0]+1), 64),
 			RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v4",
-			AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+			AssessmentInput: []byte(assessmentInput),
 		})
 		if err != nil || !retried || retry == nil || retry.ID == assessment.ID {
 			t.Fatalf("create corrected-prompt retry=(%+v, %v), previous=%+v, err=%v", retry, retried, assessment, err)
@@ -1525,6 +1525,104 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesDeduplicatesHostPortAcrossAssets
 	}
 	if riskCount != 1 {
 		t.Fatalf("candidate risk rows=%d; want 1", riskCount)
+	}
+}
+
+func TestTaskTargetHoneypotRegisteredPathsAreBoundedAndGated(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("已登记 HTTP 路径审计", "只观察任务资产中授权且有界的路径", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := d.CreateTaskWithOptions("其他任务路径隔离", "不可读取其他任务路径", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := fmt.Sprintf("198.18.%d.%d", byte(time.Now().UnixNano()>>8), byte(time.Now().UnixNano()))
+	const port = 18080
+	assetIDs := make([]int64, 0, 13)
+	t.Cleanup(func() {
+		if err := d.DeleteTask(otherTask.ID); err != nil {
+			t.Errorf("delete secondary fixture task: %v", err)
+		}
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := assets.DeleteByIDs(assetIDs); err != nil {
+			t.Errorf("delete fixture assets: %v", err)
+		}
+	})
+
+	ipAssetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: address, OpenPorts: []PortService{{Port: port, Service: "http"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, ipAssetID)
+	rootAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL: fmt.Sprintf("http://%s:%d/", address, port), IP: address, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, rootAssetID)
+	anchoredIDs := []int64{ipAssetID, rootAssetID}
+	for index := 0; index < 10; index++ {
+		id, err := assets.UpsertEndpoint(UpsertEndpointReq{
+			URL: fmt.Sprintf("http://%s:%d/path-%02d", address, port, index), Method: "GET", IP: address, TaskID: task.ID,
+		})
+		if err != nil {
+			t.Fatalf("insert registered path %d: %v", index, err)
+		}
+		assetIDs = append(assetIDs, id)
+		anchoredIDs = append(anchoredIDs, id)
+	}
+	foreignPathID, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL: fmt.Sprintf("http://%s:%d/foreign", address, port), Method: "GET", IP: address, TaskID: otherTask.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs = append(assetIDs, foreignPathID)
+	blockedURL := fmt.Sprintf("http://%s:%d/path-09", address, port)
+	if _, err := assets.CreateTaskInterceptRule(task.ID, "block", "exact_url", blockedURL, "", true); err != nil {
+		t.Fatalf("create path block rule: %v", err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(
+		map[string]any{"summary": "读取任务已登记 HTTP 路径"}, 5, anchoredIDs, "planner",
+	)
+	if err != nil {
+		t.Fatalf("create anchored intent: %v", err)
+	}
+	if _, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID); err != nil {
+		t.Fatalf("create endpoint candidate: %v", err)
+	}
+	targets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].TargetURL != fmt.Sprintf("http://%s:%d/path-00", address, port) {
+		t.Fatalf("deduplicated registered-path target=%+v", targets)
+	}
+	if len(targets[0].RegisteredPaths) != MaxTaskTargetHoneypotRegisteredPaths || targets[0].OmittedRegisteredPaths != 1 {
+		t.Fatalf("registered path bound: paths=%v omitted=%d; want %d and 1", targets[0].RegisteredPaths, targets[0].OmittedRegisteredPaths, MaxTaskTargetHoneypotRegisteredPaths)
+	}
+	wantPaths := []string{"/", "/path-01", "/path-02", "/path-03", "/path-04", "/path-05", "/path-06", "/path-07"}
+	for index, path := range wantPaths {
+		if targets[0].RegisteredPaths[index] != path {
+			t.Fatalf("registered path %d=%q; want %q", index, targets[0].RegisteredPaths[index], path)
+		}
+	}
+	for _, path := range targets[0].RegisteredPaths {
+		if path == "/path-09" || path == "/foreign" {
+			t.Fatalf("registered path escaped block rule or task ownership: %v", targets[0].RegisteredPaths)
+		}
 	}
 }
 

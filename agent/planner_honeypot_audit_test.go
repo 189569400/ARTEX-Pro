@@ -178,13 +178,20 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 		t.Fatal(err)
 	}
 	probedPaths := make(map[string]bool)
+	serviceTargetCount := 0
+	var expectedRegisteredPaths []string
 	for _, target := range auditTargets {
 		if target.Host == "192.0.2.211" && target.Port == 8080 {
+			serviceTargetCount++
 			probedPaths[target.TargetURL] = true
+			for _, path := range target.RegisteredPaths {
+				probedPaths[path] = true
+				expectedRegisteredPaths = append(expectedRegisteredPaths, path)
+			}
 		}
 	}
-	if !probedPaths["http://192.0.2.211:8080/"] || !probedPaths["http://192.0.2.211:8080/login"] {
-		t.Fatalf("service audit omitted a registered 8080 path: paths=%v", probedPaths)
+	if serviceTargetCount != 1 || !probedPaths["http://192.0.2.211:8080/"] && !probedPaths["/"] || !probedPaths["http://192.0.2.211:8080/login"] && !probedPaths["/login"] {
+		t.Fatalf("service audit did not preserve one endpoint and both registered paths: targets=%d paths=%v", serviceTargetCount, probedPaths)
 	}
 	tools := NewToolSet(exploration, "worker")
 	tools.as = assets
@@ -192,6 +199,7 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	tools.SetOwnerNode(intentID)
 	var probed atomic.Int32
 	probedURLs := make(chan string, 64)
+	probedRegisteredPaths := make(chan string, 64)
 	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		probed.Add(1)
 		if target.Port == 8080 {
@@ -199,16 +207,26 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 		}
 		return map[string]any{"risk_id": target.RiskID, "port": target.Port, "observation_status": "observed"}, nil
 	})
+	tools.setTargetHoneypotServicePathProbe(func(_ context.Context, _ db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+		probedRegisteredPaths <- path
+		return map[string]any{"observation_status": "observed"}, nil
+	})
 	completed, failed, err := tools.preflightTargetHoneypotServices(context.Background())
-	if err != nil || failed != 0 || completed != 21 || probed.Load() != 21 {
-		t.Fatalf("preflight=(%d complete, %d failed, %d probed), err=%v; want 21 successful targets", completed, failed, probed.Load(), err)
+	if err != nil || failed != 0 || completed != len(auditTargets) || int(probed.Load()) != completed {
+		t.Fatalf("preflight=(%d complete, %d failed, %d probed), err=%v; want one candidate per authorized service", completed, failed, probed.Load(), err)
 	}
 	probedPaths = make(map[string]bool)
 	for len(probedURLs) > 0 {
 		probedPaths[<-probedURLs] = true
 	}
-	if !probedPaths["http://192.0.2.211:8080/"] || !probedPaths["http://192.0.2.211:8080/login"] {
-		t.Fatalf("Runner preflight did not request all registered 8080 paths: %v", probedPaths)
+	registeredPaths := make(map[string]bool)
+	for len(probedRegisteredPaths) > 0 {
+		registeredPaths[<-probedRegisteredPaths] = true
+	}
+	for _, path := range expectedRegisteredPaths {
+		if !registeredPaths[path] {
+			t.Fatalf("Runner preflight omitted a registered 8080 path: base=%v supplemental=%v", probedPaths, registeredPaths)
+		}
 	}
 
 	if nextID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || !pending || nextID != intentID {

@@ -67,7 +67,11 @@ func TestTaskLLMTokenTotalIgnoresLegacyReservations(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}

@@ -289,13 +289,14 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 		calls          int
 		rejected       error
 		title, summary string
+		usedDisplay    string
 		interrupted    bool
 	}{
-		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1000", false},
-		{"单次实际用量超过上限", 1, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 1", false},
-		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", false},
-		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", false},
-		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", true},
+		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 0.001M", "0.001M", false},
+		{"单次实际用量超过上限", 1, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 0.000001M", "0.001M", false},
+		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", false},
+		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", false},
+		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNotifyFixture(t)
@@ -415,7 +416,7 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 			message := markdownText(t, hook.last(t))
 			expected := []string{tc.title, tc.summary, "自动暂停"}
 			if tc.rejected != errTaskTokenUsageUnavailable {
-				expected = append(expected, fmt.Sprintf("%d 个输入与输出 Token", tc.used))
+				expected = append(expected, tc.usedDisplay+" 个输入与输出 Token")
 			}
 			for _, want := range expected {
 				if !strings.Contains(message, want) {
@@ -473,7 +474,7 @@ ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&
 				if hook.count() != 2 {
 					t.Fatalf("两次独立暂停各应投递一次，实际 %d 次", hook.count())
 				}
-				if !strings.Contains(markdownText(t, hook.last(t)), "达到设置上限 2000") {
+				if !strings.Contains(markdownText(t, hook.last(t)), "达到设置上限 0.002M") {
 					t.Fatal("第二次暂停通知未包含新上限")
 				}
 			}

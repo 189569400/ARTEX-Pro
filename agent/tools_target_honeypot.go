@@ -187,7 +187,7 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回预检结果；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。HTTP(S) 端点的初始响应为空、状态码为 404 或 5xx 时，预检会自动使用只读 GET 观察 /robots.txt、/favicon.ico、/login、/.well-known/security.txt，响应只作为模型证据，不按路径分类。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。需要进一步观察 HTTP 行为时，可传 risk_id 和最多 4 个只读路径；软 404 对照可使用随机唯一的不存在路径。同一服务最多探测 8 个不同补充路径，每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
+		fmt.Sprintf("普通 Worker 可用此工具观察当前意图绑定的服务候选。无参数时返回预检结果；传 risk_id 不带补充参数时读取该服务已采集的响应，不重复请求。HTTP(S) 预检会对当前任务资产中已登记、且与该服务主机/端口/协议完全匹配的其他路径执行只读 GET；初始服务请求不计入补充路径预算。初始响应为空、状态码为 404 或 5xx 时，还会在每服务最多 8 条补充路径总上限内观察 /robots.txt、/favicon.ico、/login、/.well-known/security.txt。超出预算的已登记或基线路径会报告省略数量；模型单独请求超限路径时会返回错误。响应只作为模型证据，不按路径分类。服务探测每个风险最多尝试 %d 次。初始响应不足以判断时，可传 risk_id 和 application_protocol，选择一个有限的只读协议模板进行一次补充交互；仅限 Runner 已实现模板，且只用于 TCP 服务。需要进一步观察 HTTP 行为时，可传 risk_id 和最多 4 个只读路径；软 404 对照可使用随机唯一的不存在路径。每条路径最多尝试 %d 次。所有请求均由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机或端口。离线核验子意图不会获得此工具。", db.MaxTaskTargetHoneypotProbeAttempts, maxTargetHoneypotPathAttempts),
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
@@ -381,7 +381,7 @@ func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target
 					pathCount++
 				}
 			}
-			if pathCount >= 8 {
+			if pathCount >= maxTargetHoneypotPathsPerService {
 				t.targetHoneypotProbeMu.Unlock()
 				results = append(results, map[string]any{"path": probePath, "error": "该服务已达到补充路径探测上限"})
 				failed++
@@ -416,6 +416,7 @@ const (
 	maxTargetHoneypotProbeResults    = 24
 	maxTargetHoneypotProbeBody       = 1024
 	maxTargetHoneypotServiceAttempts = db.MaxTaskTargetHoneypotProbeAttempts
+	maxTargetHoneypotPathsPerService = db.MaxTaskTargetHoneypotRegisteredPaths
 	maxTargetHoneypotPathAttempts    = 2
 )
 
@@ -738,8 +739,25 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 				if jobs[index].result == nil {
 					jobs[index].result = make(map[string]any)
 				}
+				paths := append([]string(nil), jobs[index].target.RegisteredPaths...)
 				if status, ok := jobs[index].result["observation_status"].(string); (!ok || status != "failed") && targetHoneypotHTTPBaselineNeeded(jobs[index].result) {
-					observations, completed, failed := t.runTargetHoneypotServicePathProbes(ctx, jobs[index].target, targetHoneypotHTTPBaselinePaths())
+					baselinePaths := targetHoneypotHTTPBaselinePaths()
+					remaining := maxTargetHoneypotPathsPerService - len(paths)
+					if remaining > 0 {
+						if remaining < len(baselinePaths) {
+							jobs[index].result["http_baseline_paths_omitted"] = len(baselinePaths) - remaining
+							baselinePaths = baselinePaths[:remaining]
+						}
+						paths = append(paths, baselinePaths...)
+					} else {
+						jobs[index].result["http_baseline_paths_omitted"] = len(baselinePaths)
+					}
+				}
+				if jobs[index].target.OmittedRegisteredPaths > 0 {
+					jobs[index].result["http_registered_paths_omitted"] = jobs[index].target.OmittedRegisteredPaths
+				}
+				if len(paths) > 0 {
+					observations, completed, failed := t.runTargetHoneypotServicePathProbes(ctx, jobs[index].target, paths)
 					jobs[index].result["http_path_observations"] = compactTargetHoneypotProbeResults(observations)
 					jobs[index].result["http_path_probes_completed"] = completed
 					jobs[index].result["http_path_probes_failed"] = failed

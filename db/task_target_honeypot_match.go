@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -20,7 +21,11 @@ type TaskTargetHoneypotProbeTarget struct {
 	ApplicationProtocol      string
 	ProbeApplicationProtocol string
 	TargetURL                string
+	RegisteredPaths          []string
+	OmittedRegisteredPaths   int
 }
+
+const MaxTaskTargetHoneypotRegisteredPaths = 8
 
 // EnsureTaskTargetHoneypotProbeCandidates creates neutral candidates for task
 // services whose host is anchored to this intent. A candidate is an observation
@@ -318,7 +323,11 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 		target.TargetURL = taskTargetHoneypotOriginURL(target.Host, target.Port, target.Scheme)
 	}
 	target.CoverageRiskIDs = []int64{target.RiskID}
-	return target, true, nil
+	activeTargets := []TaskTargetHoneypotProbeTarget{target}
+	if err := s.attachTaskTargetHoneypotRegisteredPaths(taskID, activeTargets); err != nil {
+		return TaskTargetHoneypotProbeTarget{}, false, err
+	}
+	return activeTargets[0], true, nil
 }
 
 func setTaskTargetHoneypotProbeURL(target *TaskTargetHoneypotProbeTarget, rawURL string) {
@@ -357,6 +366,133 @@ func setTaskTargetHoneypotProbeURL(target *TaskTargetHoneypotProbeTarget, rawURL
 		parsed.Path = "/"
 	}
 	target.TargetURL = parsed.String()
+}
+
+func (s *AssetStore) attachTaskTargetHoneypotRegisteredPaths(taskID int64, targets []TaskTargetHoneypotProbeTarget) error {
+	pathsByEndpoint := make(map[string]map[string]struct{})
+	basePaths := make(map[string]map[string]struct{})
+	for _, target := range targets {
+		if (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s\x00%d\x00%s", target.Host, target.Port, target.Scheme)
+		if pathsByEndpoint[key] == nil {
+			pathsByEndpoint[key] = make(map[string]struct{})
+		}
+		if basePaths[key] == nil {
+			basePaths[key] = make(map[string]struct{})
+		}
+		basePath := "/"
+		if parsed, err := url.Parse(target.TargetURL); err == nil && parsed != nil && parsed.EscapedPath() != "" {
+			basePath = parsed.EscapedPath()
+		}
+		basePaths[key][basePath] = struct{}{}
+	}
+	if len(pathsByEndpoint) == 0 {
+		return nil
+	}
+
+	blockRules, err := s.ListAssetInterceptRules()
+	if err != nil {
+		return fmt.Errorf("load global asset block rules for registered paths: %w", err)
+	}
+	taskBlockRules, allowRules, err := s.TaskInterceptRulesSplit(taskID)
+	if err != nil {
+		return fmt.Errorf("load task asset gate rules for registered paths: %w", err)
+	}
+	blockRules = append(blockRules, taskBlockRules...)
+	applyAssetGate := len(blockRules) > 0 || hasEnabledRule(allowRules)
+	rows, err := s.db.Query(`
+		SELECT asset.type, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''), COALESCE(asset.port,0)
+		FROM tasks task
+		JOIN assets asset ON task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+		  AND asset.type IN ('service','endpoint') AND COALESCE(asset.url,'')<>''
+		ORDER BY asset.id`, taskID)
+	if err != nil {
+		return fmt.Errorf("load task registered HTTP paths: %w", err)
+	}
+	for rows.Next() {
+		var assetType, rawURL, domain, ip string
+		var assetPort int
+		if err := rows.Scan(&assetType, &rawURL, &domain, &ip, &assetPort); err != nil {
+			rows.Close()
+			return err
+		}
+		parsed, err := url.Parse(strings.TrimSpace(rawURL))
+		if err != nil || parsed == nil || parsed.Hostname() == "" {
+			continue
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme != "http" && scheme != "https" {
+			continue
+		}
+		port := assetPort
+		if rawPort := parsed.Port(); rawPort != "" {
+			port, err = strconv.Atoi(rawPort)
+			if err != nil {
+				continue
+			}
+		} else if port == 0 {
+			if scheme == "https" {
+				port = 443
+			} else {
+				port = 80
+			}
+		}
+		host := normalizeHoneypotTargetHost(parsed.Hostname())
+		key := fmt.Sprintf("%s\x00%d\x00%s", host, port, scheme)
+		paths, exists := pathsByEndpoint[key]
+		if !exists {
+			continue
+		}
+		parsed.Scheme = scheme
+		parsed.Host = net.JoinHostPort(host, strconv.Itoa(port))
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		parsed.RawFragment = ""
+		if parsed.Path == "" {
+			parsed.Path = "/"
+		}
+		path := parsed.EscapedPath()
+		if len(path) > 512 || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "?#\\") {
+			continue
+		}
+		if _, duplicate := basePaths[key][path]; duplicate {
+			continue
+		}
+		if applyAssetGate {
+			probeAsset := Asset{Type: assetType, URL: parsed.String(), Domain: domain, IP: ip, Port: &port}
+			domains, ips, urls := probeAsset.interceptCandidates()
+			if decision := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !decision.Allowed {
+				continue
+			}
+		}
+		paths[path] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for i := range targets {
+		key := fmt.Sprintf("%s\x00%d\x00%s", targets[i].Host, targets[i].Port, targets[i].Scheme)
+		paths := make([]string, 0, len(pathsByEndpoint[key]))
+		for path := range pathsByEndpoint[key] {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		if len(paths) > MaxTaskTargetHoneypotRegisteredPaths {
+			targets[i].OmittedRegisteredPaths = len(paths) - MaxTaskTargetHoneypotRegisteredPaths
+			paths = paths[:MaxTaskTargetHoneypotRegisteredPaths]
+		}
+		targets[i].RegisteredPaths = paths
+	}
+	return nil
 }
 
 func taskTargetHoneypotOriginURL(host string, port int, scheme string) string {
@@ -469,7 +605,16 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		target.CoverageRiskIDs = []int64{target.RiskID}
 		targets = append(targets, target)
 	}
-	return targets, nextRiskID, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nextRiskID, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nextRiskID, err
+	}
+	if err := s.attachTaskTargetHoneypotRegisteredPaths(taskID, targets); err != nil {
+		return nil, nextRiskID, err
+	}
+	return targets, nextRiskID, nil
 }
 
 // ClaimTaskTargetHoneypotProbe acquires one durable probe attempt for an anchored

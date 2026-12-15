@@ -135,7 +135,7 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 		t.Fatalf("自动投递条数 %d，期望 1", hook.count())
 	}
 	message := strings.ReplaceAll(markdownText(t, hook.last(t)), `\#`, "#")
-	if !strings.Contains(message, fmt.Sprintf("任务 #%d ", taskID)) || !strings.Contains(message, "达到设置上限 4000") {
+	if !strings.Contains(message, fmt.Sprintf("任务 #%d ", taskID)) || !strings.Contains(message, "达到设置上限 0.004M") {
 		t.Fatal("暂停通知缺少对应任务或额度")
 	}
 }

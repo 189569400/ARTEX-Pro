@@ -433,8 +433,8 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if live.TokenLimit != wantLimit {
 		t.Fatalf("restored token limit=%d want %d", live.TokenLimit, wantLimit)
 	}
-	if used, err := d.TaskLLMTokenTotal(fmt.Sprint(task.ID)); err != nil || used != 718 {
-		t.Fatalf("restored input + output tokens and reservation=%d want 718, err=%v", used, err)
+	if used, err := d.TaskLLMTokenTotal(fmt.Sprint(task.ID)); err != nil || used != 18 {
+		t.Fatalf("restored input + output tokens=%d want 18, err=%v", used, err)
 	}
 	if err := d.QueryRow(`SELECT status,COALESCE(last_error,''),exhausted_at,created_at FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`,
 		task.ID, llmProfileID).Scan(&restoredStatus, &restoredError, &restoredExhaustedAt, &restoredCreatedAt); err != nil {
