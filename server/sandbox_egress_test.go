@@ -384,6 +384,63 @@ func TestSandboxEgressAllowsPublicCollectionDestinations(t *testing.T) {
 	}
 }
 
+func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTask("https://target.example.test", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+	})
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	task.AntiHoneypotEnabled = true
+	if assetID := s.seed(task, task.Description); assetID <= 0 {
+		t.Fatal("failed to seed task target")
+	}
+
+	requestDecision := func(host string) sandbox.EgressPolicyResponse {
+		t.Helper()
+		body, err := json.Marshal(sandbox.EgressPolicyRequest{TaskID: taskID, Host: host, Port: 443, Scheme: "https"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(body)))
+		request.Header.Set("Authorization", "Bearer fixture-policy")
+		response := httptest.NewRecorder()
+		s.authorizeSandboxEgress(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("host=%s status=%d body=%s", host, response.Code, response.Body.String())
+		}
+		var decision sandbox.EgressPolicyResponse
+		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+			t.Fatal(err)
+		}
+		return decision
+	}
+
+	if decision := requestDecision("target.example.test"); !decision.Allowed {
+		t.Fatalf("declared task target denied: %+v", decision)
+	}
+	if decision := requestDecision("unrelated.example.test"); decision.Allowed {
+		t.Fatalf("out-of-scope destination allowed: %+v", decision)
+	}
+}
+
 func TestSandboxEgressPolicyRouteIsExact(t *testing.T) {
 	t.Parallel()
 	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/authorize") {
