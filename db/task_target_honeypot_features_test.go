@@ -213,7 +213,7 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for version := 7; version <= 11; version++ {
+	for version := 7; version <= 12; version++ {
 		featureVersion := fmt.Sprintf("v%d", version)
 		features := []byte(fmt.Sprintf(`{"schema_version":%d,"endpoint":{"port":9200,"scheme":"http","application_protocol":"current-variant"},"http":{"response_text_shape_sha256":"fingerprint-%d"}}`, version, version))
 		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
@@ -257,7 +257,7 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	for _, snapshot := range selected {
 		versions[snapshot.SchemaVersion] = true
 	}
-	if !versions[5] || !versions[6] || !versions[7] || !versions[8] || !versions[9] || !versions[10] || !versions[11] || versions[2] {
+	if !versions[5] || !versions[6] || versions[7] || !versions[8] || !versions[9] || !versions[10] || !versions[11] || !versions[12] || versions[2] {
 		t.Fatalf("unexpected representative snapshot versions: %+v", selected)
 	}
 	if _, err := d.RecordTaskTargetHoneypotOperatorReview(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotOperatorReviewFalsePositive); err != nil {
