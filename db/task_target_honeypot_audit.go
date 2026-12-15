@@ -27,6 +27,31 @@ type TaskTargetHoneypotSummary struct {
 	OutOfScope   int `json:"out_of_scope_records"`
 }
 
+type taskTargetHoneypotServiceClassification struct {
+	candidate    bool
+	suspicious   bool
+	pending      bool
+	inconclusive bool
+}
+
+func classifyTaskTargetHoneypotService(assessment, assessmentState string, reviewInconclusive bool) taskTargetHoneypotServiceClassification {
+	if assessmentState == TaskTargetHoneypotLLMAssessmentDisplayed {
+		switch assessment {
+		case "suspected":
+			return taskTargetHoneypotServiceClassification{suspicious: true}
+		case "inconclusive", "needs_verification":
+			return taskTargetHoneypotServiceClassification{inconclusive: true}
+		}
+	}
+	if reviewInconclusive {
+		return taskTargetHoneypotServiceClassification{inconclusive: true}
+	}
+	if assessmentState == TaskTargetHoneypotLLMAssessmentShadow || assessmentState == TaskTargetHoneypotLLMAssessmentFailed {
+		return taskTargetHoneypotServiceClassification{pending: true}
+	}
+	return taskTargetHoneypotServiceClassification{candidate: true, pending: true}
+}
+
 type TaskTargetHoneypotEvaluationSummary struct {
 	LabeledEndpoints     int `json:"labeled_endpoints"`
 	PositiveLabels       int `json:"positive_labels"`
@@ -264,6 +289,7 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		candidateIDs                                                                         []int64
 	}
 	endpoints := make(map[endpoint]endpointStatus)
+	endpointByRiskID := make(map[int64]endpoint)
 	for rows.Next() {
 		var id int64
 		var port sql.NullInt64
@@ -291,45 +317,30 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 			continue
 		}
 		key := endpoint{host: host, scheme: scheme, port: port.Int64}
+		endpointByRiskID[id] = key
 		state := endpoints[key]
 		matches := filter == "observed" || (filter == "confirmed" && verified)
 		switch status {
 		case TaskTargetHoneypotStatusSuspected:
 			if signal == "service_observation" {
-				if reviewed && review.Verdict == "inconclusive" {
-					state.inconclusive = true
-					matches = matches || filter == "inconclusive"
-				}
-				switch llmAssessment {
-				case "suspected":
-					state.suspicious = true
-					matches = matches || filter == "suspicious"
-				case "inconclusive", "needs_verification":
-					state.inconclusive = true
-					matches = matches || filter == "inconclusive"
-				default:
-					if llmState == "shadow" || llmState == "failed" {
-						state.pending = true
-						matches = matches || filter == "pending"
-					} else {
-						state.candidate = true
-						state.pending = true
-						matches = matches || filter == "pending"
-						if filter == "candidates" {
-							state.candidateIDs = append(state.candidateIDs, id)
-						}
-					}
+				classification := classifyTaskTargetHoneypotService(
+					llmAssessment, llmState, reviewed && review.Verdict == "inconclusive",
+				)
+				state.candidate = state.candidate || classification.candidate
+				state.suspicious = state.suspicious || classification.suspicious
+				state.pending = state.pending || classification.pending
+				state.inconclusive = state.inconclusive || classification.inconclusive
+				matches = matches || (filter == "suspicious" && classification.suspicious) ||
+					(filter == "pending" && classification.pending) ||
+					(filter == "inconclusive" && classification.inconclusive)
+				if filter == "candidates" && classification.candidate {
+					state.candidateIDs = append(state.candidateIDs, id)
 				}
 			} else {
 				state.suspicious = true
 				matches = matches || filter == "suspicious"
-				if reviewed && review.Verdict == "inconclusive" || llmAssessment == "inconclusive" || llmAssessment == "needs_verification" {
-					state.inconclusive = true
-					matches = matches || filter == "inconclusive"
-				} else {
-					state.pending = true
-					matches = matches || filter == "pending"
-				}
+				state.pending = true
+				matches = matches || filter == "pending"
 			}
 		case TaskTargetHoneypotStatusAvoided:
 			state.avoided = true
@@ -362,7 +373,7 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		if state.pending {
 			summary.Pending++
 		}
-		if state.inconclusive {
+		if state.inconclusive && !state.suspicious {
 			summary.Inconclusive++
 		}
 		if state.confirmed {
@@ -377,6 +388,16 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		if state.resolved {
 			summary.Resolved++
 		}
+	}
+	if filter == "inconclusive" {
+		filtered := matchingIDs[:0]
+		for _, id := range matchingIDs {
+			key, mapped := endpointByRiskID[id]
+			if !mapped || !endpoints[key].suspicious {
+				filtered = append(filtered, id)
+			}
+		}
+		matchingIDs = filtered
 	}
 	return summary, reviews, matchingIDs, nil
 }

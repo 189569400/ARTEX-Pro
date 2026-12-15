@@ -428,10 +428,33 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 }
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
+  if (risk.status === "suspected" && risk.signal === "service_observation") {
+    const assessment = risk.llm_assessment;
+    if (
+      (assessment?.state === "displayed" && assessment.assessment === "suspected") ||
+      risk.operator_review?.verdict === "confirmed_honeypot" ||
+      risk.review_audit?.verdict === "confirmed"
+    ) {
+      return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    }
+    if (assessment?.state === "displayed" && assessment.assessment === "normal" && risk.confidence === "low") {
+      return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    }
+    if (assessment?.state === "failed") {
+      return {
+        label: risk.llm_assessment_retryable ? "待重试识别" : "评估失败（当前不可重试）",
+        className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300",
+      };
+    }
+    if (assessment?.state === "shadow") {
+      return { label: "引擎评估中", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    }
+    return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+  }
   if (risk.status === "suspected" && risk.review_audit?.verdict === "inconclusive") {
     return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
-  if (risk.status === "suspected" && risk.llm_assessment?.assessment === "suspected") {
+  if (risk.status === "suspected" && risk.llm_assessment?.state === "displayed" && risk.llm_assessment.assessment === "suspected") {
     return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (
@@ -440,20 +463,11 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
   ) {
     return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
-  if (risk.status === "suspected" && risk.confidence === "low" && risk.llm_assessment?.assessment === "normal") {
+  if (
+    risk.status === "suspected" && risk.confidence === "low" &&
+    risk.llm_assessment?.state === "displayed" && risk.llm_assessment.assessment === "normal"
+  ) {
     return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
-  }
-  if (risk.status === "suspected" && risk.signal === "service_observation") {
-    if (risk.llm_assessment?.state === "failed") {
-      return {
-        label: risk.llm_assessment_retryable ? "待重试识别" : "评估失败（当前不可重试）",
-        className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300",
-      };
-    }
-    if (risk.llm_assessment?.state === "shadow") {
-      return { label: "引擎评估中", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
-    }
-    return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
   }
   if (risk.status === "avoided") {
     if (risk.source !== "operator") {

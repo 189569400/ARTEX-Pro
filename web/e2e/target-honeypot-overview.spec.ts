@@ -169,7 +169,8 @@ test("task overview archives isolation and false-positive actions with a recover
   await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "疑似蜜罐 1", exact: true })).toBeVisible();
-  await expect(page.getByText("疑似蜜罐 · 证据不足", { exact: true })).toBeVisible();
+  await expect(page.getByText("疑似蜜罐", { exact: true })).toBeVisible();
+  await expect(page.getByText("证据不足", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "核验意图 #19" })).toBeVisible();
 
   await page.getByRole("button", { name: "确认隔离端点" }).click();
@@ -247,15 +248,58 @@ test("overview evidence links still navigate after returning from a session", as
             status: "suspected",
             verified: false,
             intent_id: 19,
+            llm_assessment: {
+              id: 301,
+              risk_id: 201,
+              task_id: 42,
+              assessment: "suspected",
+              confidence: "medium",
+              supporting_signal_ids: [],
+              counter_signal_ids: [],
+              summary_hash: "shadow-assessment",
+              rule_version: "test-rules",
+              prompt_version: "test-prompt",
+              state: "shadow",
+              attempt: 1,
+            },
+            created_at: "2026-12-12T00:00:00Z",
+            updated_at: "2026-12-12T00:00:00Z",
+          },
+          {
+            id: 202,
+            task_id: 42,
+            asset_id: 89,
+            asset_label: "已展示评估服务",
+            port: 9444,
+            scheme: "http",
+            source: "worker",
+            signal: "service_observation",
+            confidence: "low",
+            status: "suspected",
+            verified: false,
+            llm_assessment: {
+              id: 302,
+              risk_id: 202,
+              task_id: 42,
+              assessment: "suspected",
+              confidence: "medium",
+              supporting_signal_ids: [],
+              counter_signal_ids: [],
+              summary_hash: "displayed-assessment",
+              rule_version: "test-rules",
+              prompt_version: "test-prompt",
+              state: "displayed",
+              attempt: 1,
+            },
             created_at: "2026-12-12T00:00:00Z",
             updated_at: "2026-12-12T00:00:00Z",
           },
         ],
         page: 0,
         size: 5,
-        total: 1,
-        total_all: 1,
-        endpoint_summary: { observed: 1, candidates: 1, suspicious: 1 },
+        total: 2,
+        total_all: 2,
+        endpoint_summary: { observed: 2, candidates: 0, suspicious: 1, pending: 1 },
         token_usage: [],
       };
     } else if (url.pathname === "/api/tasks/42/coverage") {
@@ -279,6 +323,14 @@ test("overview evidence links still navigate after returning from a session", as
   });
 
   await page.goto("/function/tasks/detail?id=42&tab=overview");
+  const shadowCard = page.locator("div.rounded-md.border").filter({ hasText: "合成服务" });
+  await expect(shadowCard.getByText("引擎评估中", { exact: true })).toBeVisible();
+  await expect(shadowCard.getByText("原始服务观测", { exact: true })).toBeVisible();
+  await expect(shadowCard.getByText("疑似蜜罐", { exact: true })).toHaveCount(0);
+  const displayedCard = page.locator("div.rounded-md.border").filter({ hasText: "已展示评估服务" });
+  await expect(displayedCard.getByText("模型疑似", { exact: true })).toBeVisible();
+  await expect(displayedCard.getByText("疑似蜜罐", { exact: true })).toBeVisible();
+  await expect(page.getByText("证据不足", { exact: true })).toHaveCount(0);
   const evidenceLink = page.getByRole("link", { name: "查看关联意图 #19" });
   await expect(evidenceLink).toBeVisible();
   await evidenceLink.click();

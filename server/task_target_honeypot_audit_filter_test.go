@@ -55,6 +55,20 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 	if err != nil || completed == nil || completed.Assessment != "suspected" || isolation != nil {
 		t.Fatalf("疑似评估应保留为端点疑点且不触发隔离：assessment=%+v isolation=%+v err=%v", completed, isolation, err)
 	}
+	shadowRisk, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskRow.ID, AssetID: assetID, Port: 18448, Scheme: "https",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shadowAssessment, created, err := pg.CreateTaskTargetHoneypotLLMAssessment(db.TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: shadowRisk.ID, TaskID: taskRow.ID, SummaryHash: fmt.Sprintf("%064x", 2),
+		RuleVersion: "test-rules", PromptVersion: "test-prompt", AssessmentInput: []byte(`{"http_exchange_available":true}`),
+	})
+	if err != nil || !created || shadowAssessment == nil || shadowAssessment.State != db.TaskTargetHoneypotLLMAssessmentShadow {
+		t.Fatalf("创建待展示模型评估失败：assessment=%+v created=%v err=%v", shadowAssessment, created, err)
+	}
 	task := taskFromPG(taskRow, nil, nil)
 	s := &Server{m: &Manager{pg: pg, assets: assets, tasks: map[string]*Task{task.ID: task}}}
 
@@ -83,8 +97,8 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 	}
 	first, second, third := read("suspicious", 0), read("suspicious", 1), read("suspicious", 2)
 	for _, response := range []result{first, second, third} {
-		if response.Total != 3 || response.AllTotal != 4 || len(response.Items) != 1 ||
-			response.Summary.Observed != 4 || response.Summary.Suspicious != 3 || response.Summary.Candidates != 1 {
+		if response.Total != 3 || response.AllTotal != 5 || len(response.Items) != 1 ||
+			response.Summary.Observed != 5 || response.Summary.Suspicious != 3 || response.Summary.Candidates != 1 || response.Summary.Pending != 4 {
 			t.Fatalf("归档疑点分页或全量汇总不符：%+v", response)
 		}
 		if response.EvaluationSummary == nil || response.EvaluationSummary.LabeledEndpoints != 0 {
@@ -98,8 +112,11 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatal("疑似筛选的三页返回了重复记录")
 	}
+	if _, included := seen[shadowRisk.ID]; included {
+		t.Fatal("尚未展示的 shadow 模型裁定不应计入疑似蜜罐")
+	}
 	candidates := read("candidates", 0)
-	if candidates.Total != 1 || len(candidates.Items) != 1 || candidates.Items[0].Signal != "service_observation" {
+	if candidates.Total != 1 || len(candidates.Items) != 1 || candidates.Items[0].Signal != "service_observation" || candidates.Items[0].ID == shadowRisk.ID {
 		t.Fatalf("归档普通候选筛选不符：%+v", candidates)
 	}
 	activeReq := httptest.NewRequest(http.MethodGet,
@@ -114,7 +131,7 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 	if err := json.NewDecoder(activeRes.Body).Decode(&active); err != nil {
 		t.Fatal(err)
 	}
-	if active.Total != 3 || len(active.Items) != 3 || active.Summary.Suspicious != 3 {
+	if active.Total != 3 || len(active.Items) != 3 || active.Summary.Suspicious != 3 || active.Summary.Candidates != 1 || active.Summary.Pending != 4 {
 		t.Fatalf("模型疑似服务应进入当前线索，普通候选继续单独归类：%+v", active)
 	}
 	empty := read("unmapped_records", 0)
