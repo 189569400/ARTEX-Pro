@@ -74,6 +74,32 @@ func TestStoreArtifactEnforcesTaskQuotaAndUniqueNames(t *testing.T) {
 	}
 }
 
+func TestStoreArtifactEnforcesTaskTotalByteQuota(t *testing.T) {
+	dir := t.TempDir()
+	const maxTotalBytes = 3
+	first, err := storeArtifactWithLimits(dir, "first.bin", 2, maxTotalBytes, 2, bytes.NewReader([]byte("ab")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeArtifactWithLimits(dir, "second.bin", 2, maxTotalBytes, 2, bytes.NewReader([]byte("cd"))); err == nil {
+		t.Fatal("expected total-byte quota to reject the second artifact")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != first.Name {
+		t.Fatalf("quota rejection changed saved artifacts: %v", entries)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, first.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ab" {
+		t.Fatalf("existing artifact changed to %q", got)
+	}
+}
+
 type artifactProfileChangingReader struct {
 	reader io.Reader
 	after  func()
