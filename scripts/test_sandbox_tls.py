@@ -11,12 +11,18 @@ GENERATOR = ROOT / "scripts" / "generate-sandbox-tls.sh"
 
 
 def run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    result = subprocess.run(
         [str(GENERATOR), *args],
-        check=True,
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        command = " ".join((str(GENERATOR), *args))
+        raise AssertionError(
+            f"命令失败（退出码 {result.returncode}）：{command}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result
 
 
 def fingerprint(path: Path) -> str:

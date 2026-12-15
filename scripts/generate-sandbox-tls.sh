@@ -91,7 +91,14 @@ valid_materials() {
       matches_key "$cert" "$key" || return 1
     fi
     has_metadata "$cert" '0:0:644' || return 1
-    has_metadata "$key" '0:0:600' || return 1
+    if [[ "$name" == egress-admin-server ]]; then
+      # egress 以 65532 运行，私钥必须归该身份所有才能保持最小读取权限。
+      validation_reason='egress 服务权限'
+      has_metadata "$key" '65532:65532:600' || return 1
+      validation_reason='服务端证书'
+    else
+      has_metadata "$key" '0:0:600' || return 1
+    fi
   done
 
   validation_reason='客户端证书'
@@ -113,8 +120,6 @@ valid_materials() {
     fi
   done
 
-  validation_reason='egress 服务权限'
-  has_metadata "$cert_dir/egress-admin-server.key" '65532:65532:600' || return 1
   validation_reason='CA 信任别名'
   for alias in "${ca_aliases[@]}"; do
     [[ -s "$cert_dir/$alias.crt" ]] || return 1
