@@ -87,7 +87,7 @@ func (s *Server) stopTask(t *Task) (taskControlResult, error) {
 	if needsRunnerRelease {
 		if s.workerCommandRunner == nil {
 			releaseErr = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已释放，可重试停止")
-		} else if err := s.closeTaskRunner(ctx, taskID, runner.TaskDestructionCauseStoppedByUser); err != nil {
+		} else if err := s.closeTaskRunnerForTask(ctx, t, taskID, runner.TaskDestructionCauseStoppedByUser); err != nil {
 			releaseErr = fmt.Errorf("释放执行环境失败，可重试停止: %w", err)
 		} else {
 			out.RunnerReleased = true

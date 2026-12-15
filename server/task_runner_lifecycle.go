@@ -99,6 +99,21 @@ func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string
 	return nil
 }
 
+// 蜜罐隔离任务从旧配置恢复时，不能把兼容 Runner 的空操作视为生命周期确认。
+func (s *Server) requireDedicatedSandboxLifecycle(task *Task, state string) error {
+	if task == nil || !task.AntiHoneypotEnabled || (s != nil && agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)) {
+		return nil
+	}
+	return fmt.Errorf("蜜罐对抗任务未配置专用 Worker Runner，无法确认沙箱已%s", state)
+}
+
+func (s *Server) closeTaskRunnerForTask(ctx context.Context, task *Task, taskID int64, cause string) error {
+	if err := s.requireDedicatedSandboxLifecycle(task, "释放"); err != nil {
+		return err
+	}
+	return s.closeTaskRunner(ctx, taskID, cause)
+}
+
 func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
 	if s == nil || taskID <= 0 || s.workerCommandRunner == nil {
 		return nil
@@ -121,6 +136,10 @@ func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
 func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
 	if task == nil {
 		return nil
+	}
+	if err := s.requireDedicatedSandboxLifecycle(task, "冻结"); err != nil {
+		setTaskSandboxError(task, err)
+		return err
 	}
 	if s == nil || s.workerCommandRunner == nil {
 		var err error
@@ -165,6 +184,10 @@ func (s *Server) resumeTaskRunner(ctx context.Context, taskID int64) error {
 func (s *Server) resumeTaskSandbox(ctx context.Context, task *Task) error {
 	if task == nil {
 		return nil
+	}
+	if err := s.requireDedicatedSandboxLifecycle(task, "恢复"); err != nil {
+		setTaskSandboxError(task, err)
+		return err
 	}
 	if s == nil || s.workerCommandRunner == nil {
 		var err error

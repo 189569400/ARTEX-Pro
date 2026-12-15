@@ -262,6 +262,24 @@ func TestSandboxPauseRequiresSupervisorForIsolatedTask(t *testing.T) {
 	}
 }
 
+func TestIsolatedTaskSandboxLifecycleFailsClosedWithoutDedicatedRunner(t *testing.T) {
+	task := &Task{ID: "29", AntiHoneypotEnabled: true}
+	s := &Server{workerCommandRunner: agent.DirectWorkerCommandRunner{}}
+
+	if err := s.pauseTaskSandbox(context.Background(), task); err == nil {
+		t.Fatal("isolated task pause succeeded with the compatibility Runner")
+	}
+	if task.lifecycleSnapshot().SandboxError == "" {
+		t.Fatal("missing dedicated Runner must be visible as a sandbox lifecycle error")
+	}
+	if err := s.resumeTaskSandbox(context.Background(), task); err == nil {
+		t.Fatal("isolated task resume succeeded with the compatibility Runner")
+	}
+	if err := s.closeTaskRunnerForTask(context.Background(), task, 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
+		t.Fatal("isolated task stop succeeded without a dedicated Runner")
+	}
+}
+
 func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
