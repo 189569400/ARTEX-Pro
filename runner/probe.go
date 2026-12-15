@@ -3,8 +3,10 @@ package runner
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -80,7 +82,9 @@ func normalizeProbeRequest(request ProbeRequest) (ProbeRequest, error) {
 		return ProbeRequest{}, fmt.Errorf("TCP probe application protocol is invalid")
 	}
 	if request.Kind == "application" {
-		if _, ok := applicationProbeRequest(request.ApplicationProtocol); !ok {
+		if _, ok, err := applicationProbeRequest(request.ApplicationProtocol); err != nil {
+			return ProbeRequest{}, fmt.Errorf("build TCP application probe: %w", err)
+		} else if !ok {
 			return ProbeRequest{}, fmt.Errorf("TCP application probe template is unavailable")
 		}
 	}
@@ -107,7 +111,7 @@ func probeRequestHash(request ProbeRequest) (string, error) {
 
 func validProbeApplicationProtocol(protocol string) bool {
 	switch protocol {
-	case "", "redis", "mysql", "postgresql", "mongodb", "mssql", "ssh", "smtp", "ftp", "telnet", "dns", "ldap", "amqp", "memcached", "kafka", "mqtt":
+	case "", "redis", "mysql", "postgresql", "mongodb", "mssql", "ssh", "smtp", "ftp", "telnet", "dns", "ldap", "amqp", "memcached", "kafka", "mqtt", "rdp", "smb":
 		return true
 	default:
 		return false
@@ -117,7 +121,7 @@ func validProbeApplicationProtocol(protocol string) bool {
 // SupportedApplicationProbeProtocols returns the bounded read-only templates
 // available to an agent when passive evidence is inconclusive.
 func SupportedApplicationProbeProtocols() []string {
-	return []string{"amqp", "dns", "kafka", "ldap", "memcached", "mongodb", "mssql", "mqtt", "postgresql", "redis"}
+	return []string{"amqp", "dns", "kafka", "ldap", "memcached", "mongodb", "mssql", "mqtt", "postgresql", "rdp", "redis", "smb"}
 }
 
 func (s *Server) tcpProbe(w http.ResponseWriter, r *http.Request) {
@@ -241,7 +245,10 @@ func probeReadTermination(err error) string {
 }
 
 func probeApplicationProtocol(ctx context.Context, conn net.Conn, host, protocol string, timeout time.Duration) ProbeResponse {
-	request, ok := applicationProbeRequest(protocol)
+	request, ok, err := applicationProbeRequest(protocol)
+	if err != nil {
+		return ProbeResponse{Kind: "banner", ResponsePhase: "application_protocol", ApplicationRequestSent: boolPointer(false), IsError: true, Error: "服务协议探测请求生成失败"}
+	}
 	if !ok {
 		return ProbeResponse{}
 	}
@@ -295,37 +302,70 @@ func probeApplicationProtocol(ctx context.Context, conn net.Conn, host, protocol
 	return ProbeResponse{Kind: "banner", Data: data, ResponsePhase: "application_protocol", ResponseTermination: readTermination, ApplicationRequestSent: applicationRequestSent}
 }
 
-func applicationProbeRequest(protocol string) ([]byte, bool) {
+func applicationProbeRequest(protocol string) ([]byte, bool, error) {
 	switch protocol {
 	case "redis":
-		return []byte("*1\r\n$4\r\nPING\r\n"), true
+		return []byte("*1\r\n$4\r\nPING\r\n"), true, nil
 	case "memcached":
-		return []byte("version\r\n"), true
+		return []byte("version\r\n"), true, nil
 	case "postgresql":
-		return []byte{0, 0, 0, 8, 4, 210, 22, 47}, true
+		return []byte{0, 0, 0, 8, 4, 210, 22, 47}, true, nil
 	case "kafka":
-		return []byte{0, 0, 0, 10, 0, 18, 0, 0, 0, 1, 0, 0}, true
+		return []byte{0, 0, 0, 10, 0, 18, 0, 0, 0, 1, 0, 0}, true, nil
 	case "amqp":
-		return []byte("AMQP\x00\x01\x00\x00"), true
+		return []byte("AMQP\x00\x01\x00\x00"), true, nil
 	case "mqtt":
-		return []byte{0x10, 0x17, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x01, 0x00, 0x0b, 'a', 'r', 't', 'e', 'x', '-', 'p', 'r', 'o', 'b', 'e'}, true
+		return []byte{0x10, 0x17, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x01, 0x00, 0x0b, 'a', 'r', 't', 'e', 'x', '-', 'p', 'r', 'o', 'b', 'e'}, true, nil
 	case "ldap":
 		return []byte{0x30, 0x25, 0x02, 0x01, 0x01, 0x63, 0x20, 0x04, 0x00, 0x0a, 0x01, 0x00,
 			0x0a, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01, 0x01, 0x00,
-			0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's', 0x30, 0x00}, true
+			0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's', 0x30, 0x00}, true, nil
 	case "mssql":
 		return []byte{0x12, 0x01, 0x00, 0x16, 0x00, 0x00, 0x01, 0x00,
 			0x00, 0x00, 0x06, 0x01, 0x00, 0x0c, 0xff,
-			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, true
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, true, nil
 	case "dns":
 		query := []byte{0x41, 0x52, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
 			7, 'v', 'e', 'r', 's', 'i', 'o', 'n', 4, 'b', 'i', 'n', 'd', 0, 0, 16, 0, 3}
-		return append([]byte{byte(len(query) >> 8), byte(len(query))}, query...), true
+		return append([]byte{byte(len(query) >> 8), byte(len(query))}, query...), true, nil
 	case "mongodb":
-		return mongoHelloProbeRequest(), true
+		return mongoHelloProbeRequest(), true, nil
+	case "rdp":
+		return []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x01, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x00, 0x00}, true, nil
+	case "smb":
+		request, err := smb2NegotiateProbeRequest()
+		return request, err == nil, err
 	default:
-		return nil, false
+		return nil, false, nil
 	}
+}
+
+func smb2NegotiateProbeRequest() ([]byte, error) {
+	const smb2MessageBytes = 104
+	request := make([]byte, 4+smb2MessageBytes)
+	clientGUID := make([]byte, 16)
+	// A fresh client identity avoids making the probe a stable cross-target fingerprint.
+	if _, err := rand.Read(clientGUID); err != nil {
+		return nil, fmt.Errorf("generate SMB client GUID: %w", err)
+	}
+	request[0] = 0
+	request[1] = byte(smb2MessageBytes >> 16)
+	request[2] = byte(smb2MessageBytes >> 8)
+	request[3] = byte(smb2MessageBytes)
+	copy(request[4:8], []byte{0xfe, 'S', 'M', 'B'})
+	binary.LittleEndian.PutUint16(request[8:10], 64)
+	binary.LittleEndian.PutUint16(request[16:18], 0)
+	binary.LittleEndian.PutUint16(request[18:20], 1)
+	message := request[4:]
+	negotiate := message[64:]
+	binary.LittleEndian.PutUint16(negotiate[0:2], 36)
+	binary.LittleEndian.PutUint16(negotiate[2:4], 2)
+	binary.LittleEndian.PutUint16(negotiate[4:6], 1)
+	copy(negotiate[12:28], clientGUID)
+	binary.LittleEndian.PutUint16(negotiate[36:38], 0x0202)
+	binary.LittleEndian.PutUint16(negotiate[38:40], 0x0210)
+	return request, nil
 }
 
 func mongoHelloProbeRequest() []byte {

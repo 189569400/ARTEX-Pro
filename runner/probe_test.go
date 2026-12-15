@@ -31,9 +31,9 @@ func TestProbeRequestHashBindsApplicationProtocol(t *testing.T) {
 }
 
 func TestApplicationProbeRequestsHaveValidFraming(t *testing.T) {
-	for _, protocol := range []string{"redis", "memcached", "postgresql", "kafka", "amqp", "mqtt", "ldap", "mssql", "dns", "mongodb"} {
-		request, ok := applicationProbeRequest(protocol)
-		if !ok || len(request) == 0 || len(request) > maxTCPProbeResponseBytes {
+	for _, protocol := range []string{"redis", "memcached", "postgresql", "kafka", "amqp", "mqtt", "ldap", "mssql", "dns", "mongodb", "rdp", "smb"} {
+		request, ok, err := applicationProbeRequest(protocol)
+		if err != nil || !ok || len(request) == 0 || len(request) > maxTCPProbeResponseBytes {
 			t.Fatalf("protocol %q has no bounded probe request", protocol)
 		}
 		switch protocol {
@@ -52,6 +52,26 @@ func TestApplicationProbeRequestsHaveValidFraming(t *testing.T) {
 			bson := request[21:]
 			if int(binary.LittleEndian.Uint32(bson[:4])) != len(bson) {
 				t.Fatalf("MongoDB BSON length=%d document=%d", binary.LittleEndian.Uint32(bson[:4]), len(bson))
+			}
+		case "rdp":
+			want := []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x01, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x00, 0x00}
+			if !bytes.Equal(request, want) {
+				t.Fatalf("RDP probe is not an X.224 pre-auth negotiation request: %x", request)
+			}
+		case "smb":
+			message := request[4:]
+			negotiate := message[64:]
+			netBIOSLength := uint32(request[1])<<16 | uint32(request[2])<<8 | uint32(request[3])
+			if len(request) != 108 || request[0] != 0 || netBIOSLength != 104 ||
+				!bytes.Equal(message[:4], []byte{0xfe, 'S', 'M', 'B'}) ||
+				binary.LittleEndian.Uint16(message[12:14]) != 0 ||
+				binary.LittleEndian.Uint16(negotiate[0:2]) != 36 ||
+				binary.LittleEndian.Uint16(negotiate[2:4]) != 2 ||
+				binary.LittleEndian.Uint16(negotiate[36:38]) != 0x0202 ||
+				binary.LittleEndian.Uint16(negotiate[38:40]) != 0x0210 ||
+				bytes.Equal(negotiate[12:28], make([]byte, 16)) {
+				t.Fatalf("SMB2 probe is not a bounded pre-auth NEGOTIATE request: %x", request)
 			}
 		}
 	}
@@ -155,8 +175,8 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 		serverDone := make(chan error, 1)
 		go func() {
 			defer server.Close()
-			request, ok := applicationProbeRequest("redis")
-			if !ok {
+			request, ok, err := applicationProbeRequest("redis")
+			if err != nil || !ok {
 				serverDone <- io.ErrUnexpectedEOF
 				return
 			}
@@ -169,7 +189,7 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 				serverDone <- io.ErrUnexpectedEOF
 				return
 			}
-			_, err := io.Copy(io.Discard, server)
+			_, err = io.Copy(io.Discard, server)
 			serverDone <- err
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -196,8 +216,8 @@ func TestRunTCPProbeSendsSelectedApplicationTemplateDirectly(t *testing.T) {
 	serverDone := make(chan error, 1)
 	go func() {
 		defer server.Close()
-		request, ok := applicationProbeRequest("redis")
-		if !ok {
+		request, ok, err := applicationProbeRequest("redis")
+		if err != nil || !ok {
 			serverDone <- io.ErrUnexpectedEOF
 			return
 		}
@@ -231,17 +251,67 @@ func TestRunTCPProbeSendsSelectedApplicationTemplateDirectly(t *testing.T) {
 
 func TestSupportedApplicationProbeProtocolsHaveTemplates(t *testing.T) {
 	for _, protocol := range SupportedApplicationProbeProtocols() {
-		if request, ok := applicationProbeRequest(protocol); !ok || len(request) == 0 {
+		if request, ok, err := applicationProbeRequest(protocol); err != nil || !ok || len(request) == 0 {
 			t.Errorf("supported protocol %q has no probe template", protocol)
 		}
 	}
-	if _, ok := applicationProbeRequest("not-a-protocol"); ok {
+	if _, ok, err := applicationProbeRequest("not-a-protocol"); err != nil || ok {
 		t.Fatal("unsupported application protocol unexpectedly has a probe template")
 	}
 	if _, err := normalizeProbeRequest(ProbeRequest{
 		Host: "fixture.invalid", Port: 22, Kind: "application", ApplicationProtocol: "ssh", TimeoutMS: 1000,
 	}); err == nil {
 		t.Fatal("application probe accepted a protocol without a Runner template")
+	}
+}
+
+func TestProtocolHandshakeProbesSendOnlyPreAuthenticationNegotiation(t *testing.T) {
+	for _, protocol := range []string{"rdp", "smb"} {
+		t.Run(protocol, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			serverDone := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				requestLength := 19
+				if protocol == "smb" {
+					requestLength = 108
+				}
+				request := make([]byte, requestLength)
+				if _, err := io.ReadFull(server, request); err != nil {
+					serverDone <- err
+					return
+				}
+				if protocol == "rdp" {
+					want := []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,
+						0x01, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x00, 0x00}
+					if !bytes.Equal(request, want) {
+						serverDone <- io.ErrUnexpectedEOF
+						return
+					}
+				} else if !bytes.Equal(request[4:8], []byte{0xfe, 'S', 'M', 'B'}) ||
+					binary.LittleEndian.Uint16(request[16:18]) != 0 ||
+					binary.LittleEndian.Uint16(request[68:70]) != 36 {
+					serverDone <- io.ErrUnexpectedEOF
+					return
+				}
+				if _, err := server.Write([]byte("negotiation-response")); err != nil {
+					serverDone <- err
+					return
+				}
+				serverDone <- nil
+			}()
+
+			response := probeApplicationProtocol(context.Background(), client, "fixture.invalid", protocol, time.Second)
+			if response.IsError || response.ResponsePhase != "application_protocol" ||
+				response.ApplicationRequestSent == nil || !*response.ApplicationRequestSent ||
+				string(response.Data) != "negotiation-response" {
+				t.Fatalf("%s pre-auth negotiation response=%+v", protocol, response)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("%s pre-auth negotiation fixture failed: %v", protocol, err)
+			}
+		})
 	}
 }
 
