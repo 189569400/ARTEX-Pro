@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
 )
 
@@ -25,6 +26,14 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
+	provider := &scriptedLLMProvider{events: []llm.StreamEvent{
+		{Type: llm.SETextDelta, Text: `{"state":"none","allow":[],"deny":[]}`},
+		{Type: llm.SEMessageStop},
+	}}
+	s.cfgMu.Lock()
+	s.llmOn = true
+	s.llmProv = provider
+	s.cfgMu.Unlock()
 	h := s.Handler()
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -63,7 +72,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 
 	// create a task → 201, returns PG task (string id + exploration_id)
 	code, out := doRetry("POST", "/api/tasks", map[string]any{
-		"description": "smoke", "goal": "测试 SQLi/XSS", "honeypot_avoidance_enabled": false,
+		"description": "smoke target http://artex-test.invalid:18080", "goal": "测试 SQLi/XSS", "honeypot_avoidance_enabled": false,
 	})
 	if code != 201 {
 		t.Fatalf("create task: %d (%v)", code, out)

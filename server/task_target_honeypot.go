@@ -1837,8 +1837,12 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	var summary *db.TaskTargetHoneypotSummary
 	var reviews map[int64]db.TaskTargetHoneypotReviewAudit
 	var matchingIDs []int64
-	if includeSummary || filter != "" {
-		totals, audit, matches, err := pg.TaskTargetHoneypotAuditFiltered(taskID, filter)
+	if includeSummary || filter != "" || view == "active" {
+		auditFilter := filter
+		if auditFilter == "" && view == "active" {
+			auditFilter = "suspicious"
+		}
+		totals, audit, matches, err := pg.TaskTargetHoneypotAuditFiltered(taskID, auditFilter)
 		if err != nil {
 			log.Printf("[target-honeypot] task %d audit query failed: %v", taskID, err)
 			writeTaskTargetHoneypotReadError(w, err, "统计")

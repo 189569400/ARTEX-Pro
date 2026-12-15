@@ -58,7 +58,7 @@ func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
 	if err != nil || failed == nil || failed.State != "archive_failed" || !strings.Contains(failed.Error, "空间不足") {
 		t.Fatalf("磁盘空间不足后应保留可重试状态：%+v err=%v", failed, err)
 	}
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	retry := httptest.NewRequest(http.MethodPost, "/archive", nil)
 	retry.SetPathValue("id", task.ID)
 	response := httptest.NewRecorder()
@@ -126,7 +126,7 @@ VALUES(?,'POST /test HTTP/1.1',?,'HTTP/1.1 200 OK',?)`, exchange, []byte("payloa
 	if _, err := index.Exec(`INSERT INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, exchange); err != nil {
 		t.Fatal(err)
 	}
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	request := func(body string, want int) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/archive", strings.NewReader(body))

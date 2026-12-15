@@ -33,7 +33,7 @@ func TestStopTaskReleasesRunnerForPreviouslyStoppedTask(t *testing.T) {
 	})
 
 	closer := &taskRunnerLifecycleFake{}
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{taskRunnerLifecycleFake: closer}
 	result, err := s.stopTask(task)
 	if err != nil {

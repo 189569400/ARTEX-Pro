@@ -15,9 +15,10 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
-func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {
+func newAdmissionTestServer(t *testing.T, m *Manager, available func(*Task) bool) *Server {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	t.Cleanup(cancel)
 	e := NewEngine(m)
 	planner, worker := new(agent.Planner), new(agent.Worker)
 	e.SetAuthoritativeAgentResolver(func(task *Task) (*agent.Planner, *agent.Worker) {
@@ -26,7 +27,11 @@ func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {
 		}
 		return nil, nil
 	})
-	return &Server{m: m, engine: e, ctx: ctx, chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
+	return &Server{
+		m: m, engine: e, ctx: ctx,
+		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{},
+		taskAgents: make(map[string]*taskAgentBundle),
+	}
 }
 
 func restoreConcurrencySetting(t *testing.T, m *Manager) func() {
@@ -71,7 +76,7 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 		_, _ = m.DeleteTask(holder.ID, DeleteTaskOptions{})
 	}()
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	// Simulate a task whose long-lived loops were admitted before the limit was
 	// lowered. The other live task makes the current count exceed the new limit.
 	s.engine.started.Store(running.ID, true)
@@ -108,7 +113,7 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 	if err := m.pg.SetStatus(taskID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	if _, err := s.admitTask(task, "resume"); err == nil {
 		t.Fatal("stale admission overwrote a concurrent terminal transition")
 	}
@@ -154,7 +159,7 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 	}
 	firstQueuedAt := queuedTask.QueuedAt
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	queued, err := s.admitTask(queuedTask, "resume")
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +200,7 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	queued, err := s.admitTask(task, "resume")
 	if err != nil {
 		t.Fatal(err)
@@ -246,7 +251,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	s.engine.settling.Store(task.ID, true)
 	s.engine.deadline.Store(task.ID, oldClock.DeadlineAt)
 	s.engine.stamped.Store(task.ID, true)
@@ -321,7 +326,7 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 		_, _ = m.DeleteTask(holder.ID, DeleteTaskOptions{})
 		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
 	}()
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	if err := m.SetTaskPaused(task.ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +381,7 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 		_, _ = m.DeleteTask(older.ID, DeleteTaskOptions{})
 		_, _ = m.DeleteTask(incoming.ID, DeleteTaskOptions{})
 	}()
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	if err := m.EnqueueTask(older.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +423,7 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 		_, _ = m.DeleteTask(unavailable.ID, DeleteTaskOptions{})
 		_, _ = m.DeleteTask(ready.ID, DeleteTaskOptions{})
 	}()
-	s := newAdmissionTestServer(m, func(task *Task) bool { return task.ID != unavailable.ID })
+	s := newAdmissionTestServer(t, m, func(task *Task) bool { return task.ID != unavailable.ID })
 	s.engine.started.Store(unavailable.ID, true)
 	if err := m.EnqueueTask(ready.ID, "resume"); err != nil {
 		t.Fatal(err)
@@ -459,7 +464,7 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 	}()
 
 	available := map[string]bool{active.ID: true, waiting.ID: true}
-	s := newAdmissionTestServer(m, func(task *Task) bool { return available[task.ID] })
+	s := newAdmissionTestServer(t, m, func(task *Task) bool { return available[task.ID] })
 	s.engine.started.Store(active.ID, true)
 	if err := m.EnqueueTask(waiting.ID, "resume"); err != nil {
 		t.Fatal(err)
@@ -517,7 +522,7 @@ func TestRerunAdmissionFailureRestoresIntentState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/intents/1/rerun", nil)
 	req.SetPathValue("id", task.ID)
 	req.SetPathValue("iid", fmt.Sprintf("%d", intentID))
@@ -691,7 +696,7 @@ func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer m.Close()
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 
 	request := func(handler http.HandlerFunc, path string, pathValues map[string]string, payload any) *httptest.ResponseRecorder {
 		body, marshalErr := json.Marshal(payload)
@@ -774,7 +779,7 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	s.engine.Pause(task.ID, agent.Causef("queued_for_admission", "queued", "test queue barrier"))
 	input, err := json.Marshal(map[string]string{"task_id": task.ID})
 	if err != nil {
@@ -807,7 +812,7 @@ func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
 
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	execCtx := s.engine.execContextFor(context.Background(), task.ID)
 	input, err := json.Marshal(map[string]string{"task_id": task.ID})
 	if err != nil {

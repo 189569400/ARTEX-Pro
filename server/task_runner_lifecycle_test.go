@@ -400,8 +400,8 @@ func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 	}
 
 	fake := &taskRunnerLifecycleFake{}
-	s := newAdmissionTestServer(m, nil)
-	s.workerCommandRunner = fake
+	s := newAdmissionTestServer(t, m, nil)
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{taskRunnerLifecycleFake: fake}
 	runCtx, finish, ok := s.startTaskBoundRun(t.Context(), taskID)
 	if !ok {
 		t.Fatal("未能登记合成报告运行")
@@ -464,6 +464,7 @@ func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(plain.ID, DeleteTaskOptions{}) }()
+	s.workerCommandRunner = agent.DirectWorkerCommandRunner{}
 	fake.err = errors.New("Sandbox Supervisor unavailable")
 	result, err = s.applyTaskControl(plain, "stop")
 	if err != nil || result.Status != "stopped" || result.RunnerReleased || fake.closedTaskID != taskID {

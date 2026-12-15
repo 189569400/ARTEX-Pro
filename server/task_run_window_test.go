@@ -52,7 +52,7 @@ func TestTaskRunWindowRejectsRerunAfterStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	task := &Task{ID: "1", runWindow: taskRunWindowState{policy: policy, stopsAt: time.Now().Add(-time.Second)}}
-	s := newAdmissionTestServer(&Manager{tasks: map[string]*Task{task.ID: task}}, nil)
+	s := newAdmissionTestServer(t, &Manager{tasks: map[string]*Task{task.ID: task}}, nil)
 	for _, route := range []struct {
 		name    string
 		handler http.HandlerFunc
@@ -117,7 +117,7 @@ func TestTaskRunWindowReportsDrainAfterStop(t *testing.T) {
 			stopsAt:  time.Now().Add(-time.Second),
 		},
 	}
-	s := newAdmissionTestServer(&Manager{tasks: map[string]*Task{taskID: task}}, nil)
+	s := newAdmissionTestServer(t, &Manager{tasks: map[string]*Task{taskID: task}}, nil)
 	s.chatBusy[taskID] = true
 	dto := taskDTO(task, s.resolvedTaskStatus(task))
 	s.fillWindowDrainState(&dto, task)
@@ -149,7 +149,7 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	runnerFake := &taskRunnerLifecycleFake{}
 	s.workerCommandRunner = runnerFake
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
@@ -209,7 +209,7 @@ func TestTaskRunWindowGuardPausesSandboxWhenPersistenceFails(t *testing.T) {
 		},
 	}
 	m := &Manager{pg: &db.DB{DB: sqlDB}, tasks: map[string]*Task{taskID: task}}
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	runnerFake := &taskRunnerLifecycleFake{}
 	s.workerCommandRunner = runnerFake
 
@@ -279,7 +279,7 @@ func TestTaskRunWindowHTTPDoesNotApplyStaleEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	s := newAdmissionTestServer(m, nil)
+	s := newAdmissionTestServer(t, m, nil)
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatal(err)

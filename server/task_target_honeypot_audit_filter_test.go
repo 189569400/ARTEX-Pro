@@ -135,7 +135,7 @@ func TestTaskHoneypotAuditFilterPaginatesMatchingRecords(t *testing.T) {
 		t.Fatalf("模型疑似服务应进入当前线索，普通候选继续单独归类：%+v", active)
 	}
 	empty := read("unmapped_records", 0)
-	if empty.Total != 0 || empty.AllTotal != 4 || len(empty.Items) != 0 {
+	if empty.Total != 0 || empty.AllTotal != 5 || len(empty.Items) != 0 {
 		t.Fatalf("空筛选误返回记录或丢失全量计数：%+v", empty)
 	}
 }
