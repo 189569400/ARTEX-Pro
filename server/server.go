@@ -2903,9 +2903,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 				f.TrafficBindings[i].Snapshot.ReqHead = ""
 				f.TrafficBindings[i].Snapshot.RespHead = ""
 			}
-			dto := findingFromDB(f, assets)
-			dto.HoneypotSuspected = f.HoneypotSuspected
-			out = append(out, dto)
+			out = append(out, findingDTOForExport(f, assets))
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
@@ -2914,6 +2912,13 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
+}
+
+func findingDTOForExport(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
+	dto := findingFromDB(f, assets)
+	dto.HoneypotSuspected = f.HoneypotSuspected
+	dto.Name = report.FindingReportTitle(f)
+	return dto
 }
 
 func findingProvenanceInTask(contextTask *Task, findingTaskID *int64) (sourceTaskID string, inherited, allowed bool) {

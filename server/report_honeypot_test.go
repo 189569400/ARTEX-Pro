@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -169,6 +170,33 @@ func TestDeduplicateTaskHoneypotReportSignalsUsesHostEndpointIdentity(t *testing
 	}
 }
 
+func TestFindingDTOForExportMarksOnlySuspectedHoneypots(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		finding       *db.DBFinding
+		wantName      string
+		wantSuspected bool
+	}{
+		{
+			name:     "suspected honeypot",
+			finding:  &db.DBFinding{Name: "匿名 Redis 访问", HoneypotSuspected: true},
+			wantName: "【疑似蜜罐】匿名 Redis 访问", wantSuspected: true,
+		},
+		{
+			name:     "ordinary finding",
+			finding:  &db.DBFinding{Name: "普通服务漏洞"},
+			wantName: "普通服务漏洞",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findingDTOForExport(tc.finding, nil)
+			if got.Name != tc.wantName || got.HoneypotSuspected != tc.wantSuspected {
+				t.Fatalf("export DTO = name %q suspected %t, want name %q suspected %t", got.Name, got.HoneypotSuspected, tc.wantName, tc.wantSuspected)
+			}
+		})
+	}
+}
+
 func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -290,5 +318,19 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	s.findingsExport(exportResponse, exportReq)
 	if exportResponse.Code != http.StatusOK || !strings.Contains(exportResponse.Body.String(), "【疑似蜜罐】"+reportableSummary) {
 		t.Fatalf("findings export omits suspected honeypot title: status=%d body=%s", exportResponse.Code, exportResponse.Body.String())
+	}
+	jsonExportReq := httptest.NewRequest(http.MethodGet,
+		"/api/exploration/findings/export?scope=selected&ids="+strconv.FormatInt(reportable.FindingID, 10)+"&format=json", nil)
+	jsonExportResponse := httptest.NewRecorder()
+	s.findingsExport(jsonExportResponse, jsonExportReq)
+	if jsonExportResponse.Code != http.StatusOK {
+		t.Fatalf("JSON findings export status=%d body=%s", jsonExportResponse.Code, jsonExportResponse.Body.String())
+	}
+	var jsonFindings []FindingDTO
+	if err := json.Unmarshal(jsonExportResponse.Body.Bytes(), &jsonFindings); err != nil {
+		t.Fatalf("decode JSON findings export: %v", err)
+	}
+	if len(jsonFindings) != 1 || jsonFindings[0].Name != "【疑似蜜罐】"+reportableSummary || !jsonFindings[0].HoneypotSuspected {
+		t.Fatalf("JSON findings export omits suspected honeypot title: %#v", jsonFindings)
 	}
 }
