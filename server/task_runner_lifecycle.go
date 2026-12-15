@@ -79,10 +79,67 @@ func taskRunnerPaused(status string, active, frozen bool, sandboxError string) b
 	return status == "paused" && active && frozen && sandboxError == ""
 }
 
+func taskRunnerReleaseExpected(task *Task, commandRunner agent.WorkerCommandRunner) bool {
+	if task == nil {
+		return false
+	}
+	_, hasCauseAwareCloser := commandRunner.(agent.TaskCommandCloserWithCause)
+	_, hasCloser := commandRunner.(agent.TaskCommandCloser)
+	return task.AntiHoneypotEnabled || hasCauseAwareCloser || hasCloser || agent.IsDedicatedWorkerCommandRunner(commandRunner)
+}
+
+func stoppedTaskStatus(status string, requiresSandbox bool, released, runnerExists bool) string {
+	if status == "stopped" && (runnerExists || (requiresSandbox && !released)) {
+		return "stopping"
+	}
+	return status
+}
+
+func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Time) {
+	if s == nil || dto == nil || task == nil {
+		return
+	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+
+	runnerExists := s.taskRunnerExists(taskID, now)
+	requiresSandbox := taskRunnerReleaseExpected(task, s.workerCommandRunner)
+	if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" ||
+		dto.Status == "stopping" || (dto.Status == "stopped" && (requiresSandbox || runnerExists)) {
+		if s.m != nil {
+			if pg := s.m.PG(); pg != nil {
+				released, queryErr := pg.TaskSandboxRunnerReleased(taskID)
+				if queryErr != nil {
+					log.Printf("[tasks] runner lifecycle task=%s: %v", task.ID, queryErr)
+				} else {
+					dto.RunnerReleased = released
+				}
+			}
+		}
+	}
+	if runnerExists {
+		// A newer live Supervisor snapshot takes precedence over an older release marker.
+		dto.RunnerReleased = false
+	}
+	dto.Status = stoppedTaskStatus(dto.Status, requiresSandbox, dto.RunnerReleased, runnerExists)
+	dto.RunnerExists = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && runnerExists
+	frozen := s.taskRunnerFrozen(taskID, now)
+	dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
+	dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
+}
+
 // closeTaskRunner releases a task-owned Runner synchronously so an operator can
 // retry a failed explicit stop instead of assuming the execution boundary ended.
 func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string) error {
-	if s == nil || taskID <= 0 || s.workerCommandRunner == nil {
+	if s == nil || taskID <= 0 {
+		return nil
+	}
+	if s.workerCommandRunner == nil {
+		if s.taskRunnerExists(taskID, time.Now()) {
+			return errors.New("Runner is active but the Sandbox Supervisor is unavailable")
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, taskRunnerCloseTimeout)
@@ -95,6 +152,9 @@ func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string
 	}
 	if agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
 		return errors.New("dedicated Runner does not support sandbox release")
+	}
+	if s.taskRunnerExists(taskID, time.Now()) {
+		return errors.New("Runner is active but the command runner has no sandbox release control")
 	}
 	return nil
 }

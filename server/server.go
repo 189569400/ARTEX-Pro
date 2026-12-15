@@ -521,6 +521,23 @@ func (s *Server) restoreTaskRuntimes() {
 			continue
 		}
 		if lifecycle.Status == "stopped" {
+			taskID, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil || taskID <= 0 {
+				log.Printf("[task] #%s 沙箱恢复核验跳过：任务编号无效", t.ID)
+			} else if taskRunnerReleaseExpected(t, s.workerCommandRunner) || s.taskRunnerExists(taskID, time.Now()) {
+				released, releaseErr := m.PG().TaskSandboxRunnerReleased(taskID)
+				if releaseErr != nil || !released || s.taskRunnerExists(taskID, time.Now()) {
+					task := t
+					s.goBackground(func() {
+						if _, err := s.stopTask(task); err != nil {
+							log.Printf("[task] #%s 恢复已停止任务的沙箱释放失败: %v", task.ID, err)
+						}
+					})
+				}
+				if releaseErr != nil {
+					log.Printf("[task] #%s 查询已停止任务的沙箱状态失败，将重试释放: %v", t.ID, releaseErr)
+				}
+			}
 			continue
 		}
 		if t.llmStateSnapshot().FailoverState == "chain_exhausted" && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
@@ -1420,13 +1437,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			now := time.Now()
-			dto.RunnerExists = !isTerminalStatus(dto.Status) && s.taskRunnerExists(taskID, now)
-			frozen := s.taskRunnerFrozen(taskID, now)
-			dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
-			dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
-		}
+		s.applyTaskRunnerLifecycle(&dto, t, time.Now())
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric, hasMetrics := metrics[t.ExpID]
@@ -2294,7 +2305,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
-	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+	s.applyTaskRunnerLifecycle(&dto, t, time.Now())
+	if _, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
 		if pg := s.m.PG(); pg != nil {
 			usage, usageErr := pg.TaskLLMTokenUsage(t.ID)
 			if usageErr != nil {
@@ -2303,19 +2315,6 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				dto.Tokens = tokenTotalDTO(usage)
 			}
 		}
-		if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" || db.IsTaskStopState(dto.Status) {
-			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
-			if metricErr != nil {
-				log.Printf("[tasks] runner lifecycle task=%s: %v", t.ID, metricErr)
-			} else {
-				dto.RunnerReleased = released
-			}
-		}
-		now := time.Now()
-		dto.RunnerExists = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && s.taskRunnerExists(taskID, now)
-		frozen := s.taskRunnerFrozen(taskID, now)
-		dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
-		dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
 	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {

@@ -17,7 +17,7 @@ func (d *DB) BeginTaskStop(ctx context.Context, id int64) (bool, error) {
 	var taskID int64
 	err = tx.QueryRowContext(ctx, `UPDATE tasks
 		SET status='stopping', paused=true, queued=false, queued_at=NULL, queue_mode=''
-		WHERE id=$1 AND deleted_at IS NULL AND status IN ('created','running','paused','stopping')
+		WHERE id=$1 AND deleted_at IS NULL AND status IN ('created','running','paused','stopping','stopped')
 		RETURNING id`, id).Scan(&taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

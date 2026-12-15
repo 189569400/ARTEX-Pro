@@ -25,10 +25,7 @@ func (s *Server) startTaskStop(ctx context.Context, t *Task, taskID int64) (bool
 	s.m.taskStateMu.Lock()
 	defer s.m.taskStateMu.Unlock()
 	lifecycle := t.lifecycleSnapshot()
-	if lifecycle.Status == "stopped" {
-		return false, nil
-	}
-	if isTerminalStatus(lifecycle.Status) {
+	if isTerminalStatus(lifecycle.Status) && lifecycle.Status != "stopped" {
 		return false, errors.New("任务已结束")
 	}
 	changed, err := s.m.pg.BeginTaskStop(ctx, taskID)
@@ -80,10 +77,7 @@ func (s *Server) stopTask(t *Task) (taskControlResult, error) {
 	// Release after draining so an in-flight Runner request cannot recreate
 	// the environment after a successful close. Still attempt release on timeout.
 	var releaseErr error
-	_, hasCauseAwareCloser := s.workerCommandRunner.(agent.TaskCommandCloserWithCause)
-	_, hasCloser := s.workerCommandRunner.(agent.TaskCommandCloser)
-	needsRunnerRelease := t.AntiHoneypotEnabled || s.taskRunnerExists(taskID, time.Now()) ||
-		hasCauseAwareCloser || hasCloser || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)
+	needsRunnerRelease := taskRunnerReleaseExpected(t, s.workerCommandRunner) || s.taskRunnerExists(taskID, time.Now())
 	if needsRunnerRelease {
 		if s.workerCommandRunner == nil {
 			releaseErr = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已释放，可重试停止")

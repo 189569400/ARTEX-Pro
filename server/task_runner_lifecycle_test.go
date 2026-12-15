@@ -85,6 +85,68 @@ func TestTaskRunnerPausedRequiresConfirmedLiveSandbox(t *testing.T) {
 	}
 }
 
+func TestStoppedTaskStatusKeepsUnreleasedSandboxRetryable(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		status          string
+		requiresSandbox bool
+		released        bool
+		runnerExists    bool
+		want            string
+	}{
+		{name: "legacy isolated sandbox has no release confirmation", status: "stopped", requiresSandbox: true, want: "stopping"},
+		{name: "isolated sandbox release is confirmed", status: "stopped", requiresSandbox: true, released: true, want: "stopped"},
+		{name: "live Runner overrides stale release marker", status: "stopped", released: true, runnerExists: true, want: "stopping"},
+		{name: "task without sandbox remains stopped", status: "stopped", want: "stopped"},
+		{name: "non-stopped lifecycle is unchanged", status: "stopping", requiresSandbox: true, want: "stopping"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stoppedTaskStatus(tt.status, tt.requiresSandbox, tt.released, tt.runnerExists); got != tt.want {
+				t.Fatalf("stoppedTaskStatus() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyTaskRunnerLifecycleExposesStoppedSandboxReleaseRetry(t *testing.T) {
+	s := &Server{workerCommandRunner: dedicatedRunnerWithoutCloser{}}
+	task := &Task{ID: "29", AntiHoneypotEnabled: true}
+	now := time.Now()
+
+	dto := TaskDTO{Status: "stopped"}
+	s.applyTaskRunnerLifecycle(&dto, task, now)
+	if dto.Status != "stopping" || dto.RunnerExists {
+		t.Fatalf("unconfirmed stopped sandbox DTO=%+v, want stopping with explicit retry", dto)
+	}
+
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	dto = TaskDTO{Status: "stopped", RunnerReleased: true}
+	s.applyTaskRunnerLifecycle(&dto, task, now)
+	if dto.Status != "stopping" || !dto.RunnerExists || dto.RunnerReleased {
+		t.Fatalf("live stopped Runner DTO=%+v, want stopping and unreleased Runner", dto)
+	}
+}
+
+func TestTaskRunnerReleaseExpectedRecognizesIsolationAndLifecycleControllers(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		task   *Task
+		runner agent.WorkerCommandRunner
+		want   bool
+	}{
+		{name: "isolated task requires a closer even when missing", task: &Task{AntiHoneypotEnabled: true}, want: true},
+		{name: "legacy task without a lifecycle controller", task: &Task{}, runner: agent.DirectWorkerCommandRunner{}, want: false},
+		{name: "lifecycle controller requires release", task: &Task{}, runner: &taskRunnerLifecycleFake{}, want: true},
+		{name: "dedicated runner requires release", task: &Task{}, runner: dedicatedRunnerWithoutCloser{}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := taskRunnerReleaseExpected(tt.task, tt.runner); got != tt.want {
+				t.Fatalf("taskRunnerReleaseExpected() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestResolvedTaskStatusDoesNotCallUnfrozenRunnerPaused(t *testing.T) {
 	t.Parallel()
 	s := &Server{engine: NewEngine(nil)}
@@ -146,6 +208,12 @@ type dedicatedRunnerWithoutCloser struct {
 	agent.DirectWorkerCommandRunner
 }
 
+type dedicatedTaskRunnerLifecycleFake struct {
+	*taskRunnerLifecycleFake
+}
+
+func (*dedicatedTaskRunnerLifecycleFake) UsesDedicatedWorkerRunner() bool { return true }
+
 func (dedicatedRunnerWithoutCloser) UsesDedicatedWorkerRunner() bool { return true }
 
 func (f *taskRunnerLifecycleFake) PauseTask(_ context.Context, taskID int64) error {
@@ -182,6 +250,15 @@ func TestCloseTaskRunnerRejectsDedicatedRunnerWithoutReleaseSupport(t *testing.T
 	s := &Server{workerCommandRunner: dedicatedRunnerWithoutCloser{}}
 	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
 		t.Fatal("dedicated Runner without release support was accepted")
+	}
+}
+
+func TestCloseTaskRunnerRejectsLiveRunnerWithoutReleaseControl(t *testing.T) {
+	now := time.Now()
+	s := &Server{workerCommandRunner: agent.DirectWorkerCommandRunner{}}
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
+		t.Fatal("live Runner without a release controller was reported as released")
 	}
 }
 
