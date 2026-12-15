@@ -195,6 +195,14 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 			score += weight
 		}
 	}
+	currentScheme := strings.ToLower(strings.TrimSpace(current.Endpoint.Scheme))
+	previousScheme := strings.ToLower(strings.TrimSpace(previous.Endpoint.Scheme))
+	add(currentScheme != "" && currentScheme != "unknown" && currentScheme == previousScheme,
+		"endpoint.transport_match", 1)
+	currentProtocol := strings.ToLower(strings.TrimSpace(current.Endpoint.ApplicationProtocol))
+	previousProtocol := strings.ToLower(strings.TrimSpace(previous.Endpoint.ApplicationProtocol))
+	add(currentProtocol != "" && currentProtocol == previousProtocol,
+		"endpoint.application_protocol_match", 2)
 	if left, right := current.HTTP, previous.HTTP; left != nil && right != nil {
 		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
 		structureMatch := targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256)

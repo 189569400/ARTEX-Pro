@@ -571,8 +571,22 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kinds, score := targetHoneypotReviewedFeatureMatches(protocolSummary, protocolOnlyJSON); score != 0 || len(kinds) != 0 {
-		t.Fatalf("protocol-only example was treated as learned similarity: kinds=%v score=%d", kinds, score)
+	if kinds, score := targetHoneypotReviewedFeatureMatches(protocolSummary, protocolOnlyJSON); score != 3 ||
+		!containsTestString(kinds, "endpoint.transport_match") ||
+		!containsTestString(kinds, "endpoint.application_protocol_match") ||
+		targetHoneypotReviewedFeatureHasAnchor(kinds) {
+		t.Fatalf("protocol context should rank a matching example without acting as a feature anchor: kinds=%v score=%d", kinds, score)
+	}
+
+	protocolOnly.Endpoint.ApplicationProtocol = "mysql"
+	protocolOnlyJSON, err = json.Marshal([]targetHoneypotFeatureVector{protocolOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(protocolSummary, protocolOnlyJSON); score != 1 ||
+		containsTestString(kinds, "endpoint.application_protocol_match") ||
+		targetHoneypotReviewedFeatureHasAnchor(kinds) {
+		t.Fatalf("different application protocols must not share the protocol match: kinds=%v score=%d", kinds, score)
 	}
 }
 
