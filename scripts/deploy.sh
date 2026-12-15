@@ -229,15 +229,24 @@ report_status() {
 }
 
 require_no_active_runners() {
-  local runners
+  local runners runner state
   if ! runners=$(docker ps --filter label=io.artex.sandbox=worker-runner --format '{{.ID}}'); then
     echo '无法确认是否存在活动 Runner，请恢复 Docker 后重试。' >&2
     return 1
   fi
-  if [[ -n "$runners" ]]; then
-    echo '检测到活动 Runner。请等任务结束或由管理员暂停任务后再执行恢复。' >&2
+  [[ -n "$runners" ]] || return 0
+
+  while IFS= read -r runner; do
+    [[ -n "$runner" ]] || continue
+    if ! state=$(docker inspect --format '{{.State.Running}}|{{.State.Paused}}' "$runner"); then
+      echo '无法确认 Runner 状态，请恢复 Docker 后重试。' >&2
+      return 1
+    fi
+    # Paused task runners stay frozen across the service restart and are adopted by the supervisor.
+    [[ "$state" == 'true|true' ]] && continue
+    echo '检测到正在执行或状态无法确认的 Runner。请暂停任务后重试；已暂停的 Runner 会保留。' >&2
     return 1
-  fi
+  done <<< "$runners"
 }
 
 retry_deployment_after_failure() {
