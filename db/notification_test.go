@@ -114,6 +114,61 @@ func TestPauseTaskForLLMPersistsOneEventAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		errorKind string
+		used      int64
+		limit     int64
+		want      string
+	}{
+		{
+			name:      "limit reached",
+			errorKind: "token_limit_reached",
+			used:      20_010_145,
+			limit:     20_000_000,
+			want:      "任务已用 20.01M 个输入与输出 Token，达到设置上限 20M，任务已自动暂停。",
+		},
+		{
+			name:      "next request exceeds remaining budget",
+			errorKind: "token_budget_insufficient",
+			used:      19_987_650,
+			limit:     20_000_000,
+			want:      "任务已用 19.99M 个输入与输出 Token，设置上限为 20M；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := d.CreateTask("Token 上限通知测试", "验证通知以 M 显示用量", nil, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+			if _, changed, err := d.PauseTaskForTokenLimit(ctx, task.ID, tc.used, tc.limit, tc.errorKind); err != nil || !changed {
+				t.Fatalf("暂停结果 changed=%v err=%v", changed, err)
+			}
+			var snapshot []byte
+			var eventID int64
+			if err := d.QueryRowContext(ctx, `SELECT id, snapshot FROM notification_events
+				WHERE kind=$1 AND snapshot->>'task_id'=($2::bigint)::text`, notify.EventTaskLLMError, task.ID).Scan(&eventID, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE id=$1`, eventID) })
+
+			var got notify.Snapshot
+			if err := json.Unmarshal(snapshot, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Summary != tc.want {
+				t.Fatalf("通知摘要不符：期望 %q，得到 %q", tc.want, got.Summary)
+			}
+		})
+	}
+}
+
 func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()

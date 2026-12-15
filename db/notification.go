@@ -270,6 +270,26 @@ func RecordTaskNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string,
 	return true
 }
 
+func formatTokenMillions(tokens int64) string {
+	if tokens <= 0 {
+		return "0M"
+	}
+
+	whole := tokens / 1_000_000
+	hundredths := (tokens%1_000_000 + 5_000) / 10_000
+	if hundredths == 100 {
+		whole++
+		hundredths = 0
+	}
+	if hundredths == 0 {
+		return fmt.Sprintf("%dM", whole)
+	}
+	if hundredths%10 == 0 {
+		return fmt.Sprintf("%d.%dM", whole, hundredths/10)
+	}
+	return fmt.Sprintf("%d.%02dM", whole, hundredths)
+}
+
 // AddNotificationEvent 是 InsertNotificationEventTx 的独立事务版本，供不在
 // 既有事务里的调用点使用（如渠道的「发送测试消息」，它没有真实 finding）。
 func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID int64, snap notify.Snapshot) (int64, error) {
@@ -355,10 +375,10 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	summary := "任务 Token 用量已达到设置上限，任务已自动暂停。"
 	name := fmt.Sprintf("任务 #%d 达到 Token 上限后暂停", taskID)
 	if errorKind == "token_limit_reached" {
-		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，达到设置上限 %d，任务已自动暂停。", used, limit)
+		summary = fmt.Sprintf("任务已用 %s 个输入与输出 Token，达到设置上限 %s，任务已自动暂停。", formatTokenMillions(used), formatTokenMillions(limit))
 	} else if errorKind == "token_budget_insufficient" {
 		name = fmt.Sprintf("任务 #%d 剩余 Token 预算不足以容纳下一次请求", taskID)
-		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，设置上限为 %d；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。", used, limit)
+		summary = fmt.Sprintf("任务已用 %s 个输入与输出 Token，设置上限为 %s；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。", formatTokenMillions(used), formatTokenMillions(limit))
 	} else if errorKind == "token_usage_unavailable" {
 		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
 		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查 ARTEX 用量记录后再继续。"

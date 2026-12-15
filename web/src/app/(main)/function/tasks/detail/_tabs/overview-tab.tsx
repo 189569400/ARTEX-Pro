@@ -46,8 +46,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
-import { tokensFromMillions } from "@/lib/token-limit";
 import { TARGET_HONEYPOT_SIGNAL_LABELS } from "@/lib/target-honeypot-labels";
+import { tokensFromMillions } from "@/lib/token-limit";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -323,6 +323,8 @@ function TaskSecurityEvents({
   onSearch: (search: string) => void;
 }) {
   const groupSwitchId = React.useId();
+  const emptyMessage = search ? "没有匹配的安全审计记录。" : "暂无安全审计记录。";
+  const showEmptyState = events.length === 0 && !loading && !error;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -340,11 +342,8 @@ function TaskSecurityEvents({
       <div className="min-h-5" role="status" aria-live="polite">
         {loading && <p className="text-muted-foreground text-sm">正在加载安全事件，当前列表暂时保留。</p>}
       </div>
-      {events.length === 0 && !loading && !error ? (
-        <p className="text-muted-foreground text-sm">
-          {search ? "没有匹配的安全审计记录。" : "暂无安全审计记录。"}
-        </p>
-      ) : events.length > 0 ? (
+      {showEmptyState && <p className="text-muted-foreground text-sm">{emptyMessage}</p>}
+      {!showEmptyState && events.length > 0 && (
         <div className="flex flex-col gap-2" aria-busy={loading}>
           {events.map((event) => {
             const badge = securityEventBadge(event);
@@ -370,7 +369,7 @@ function TaskSecurityEvents({
             );
           })}
         </div>
-      ) : null}
+      )}
       <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
     </div>
   );
@@ -556,7 +555,8 @@ function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
   ) {
     return "模型疑似";
   }
-  return risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索";
+  if (risk.signal === "service_observation") return TARGET_HONEYPOT_SIGNAL_LABELS.service_observation;
+  return "蜜罐线索";
 }
 
 function targetHoneypotProbeCoverage(
@@ -621,7 +621,7 @@ const HONEYPOT_TOKEN_GROUP_LABELS: Record<TaskTargetHoneypotTokenUsage["group"],
 
 const HONEYPOT_FILTERS = {
   observed: "有记录",
-  candidates: "普通候选",
+  candidates: "待评估",
   pending: "待核验",
   inconclusive: "证据不足",
   suspicious: "疑似蜜罐",

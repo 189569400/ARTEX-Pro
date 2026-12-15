@@ -7,5 +7,5 @@ export const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"],
   malicious_file_delivery: "恶意文件投递",
   inconsistent_service: "服务行为不一致",
   corroborated_behavior: "独立行为证据已收敛",
-  service_observation: "普通服务观察",
+  service_observation: "原始服务观测",
 };
