@@ -67,6 +67,39 @@ func TestStructuredPortScopeCombinesRules(t *testing.T) {
 	}
 }
 
+func TestHoneypotAssessmentExcludedPortsAreTheOnlySkippedPorts(t *testing.T) {
+	scope, err := DecodePortScope(`{"state":"restricted","allow":[],"deny":["2121","3000","3306","5432","5433","5672","5673","5984","6380","6381","7004","8084","8085","8086","8089","8500","8888","8889","9001","11211","15672","15673","2181","27017","27018","22"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := scope.policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !policy.Explicit() {
+		t.Fatal("excluded-port policy is not explicit")
+	}
+
+	denied := map[int]struct{}{
+		2121: {}, 3000: {}, 3306: {}, 5432: {}, 5433: {}, 5672: {}, 5673: {}, 5984: {},
+		6380: {}, 6381: {}, 7004: {}, 8084: {}, 8085: {}, 8086: {}, 8089: {}, 8500: {},
+		8888: {}, 8889: {}, 9001: {}, 11211: {}, 15672: {}, 15673: {}, 2181: {}, 27017: {},
+		27018: {}, 22: {},
+	}
+	if len(denied) != 26 {
+		t.Fatalf("expected 26 excluded ports, got %d", len(denied))
+	}
+	for port := 1; port <= 65535; port++ {
+		_, wantDenied := denied[port]
+		if policy.Allows(port) == wantDenied {
+			t.Fatalf("port %d allowed=%t, want allowed=%t", port, policy.Allows(port), !wantDenied)
+		}
+	}
+	if policy.Allows(0) || policy.Allows(65536) {
+		t.Fatal("out-of-range ports must remain denied")
+	}
+}
+
 func TestPortConstraintSnapshotAndManualEdits(t *testing.T) {
 	d, _, _ := testSetup(t)
 	defer d.Close()
