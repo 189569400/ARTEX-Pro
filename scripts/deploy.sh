@@ -42,7 +42,9 @@ if [[ $use_local == 1 && -z ${ARTEX_VERSION:-} ]]; then
   export ARTEX_VERSION
 fi
 if [[ $use_local == 1 ]]; then
-  ARTEX_SANDBOX_IMAGE="artex-pro-dev:${ARTEX_VERSION:-local}"
+  ARTEX_LOCAL_IMAGE_TAG=${ARTEX_LOCAL_IMAGE_TAG:-local}
+  export ARTEX_LOCAL_IMAGE_TAG
+  ARTEX_SANDBOX_IMAGE="artex-pro-dev:${ARTEX_LOCAL_IMAGE_TAG}"
   export ARTEX_SANDBOX_IMAGE
 fi
 

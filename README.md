@@ -87,14 +87,14 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d artex
 
 ## 本地镜像构建
 
-本地 Docker 镜像统一使用版本标签，避免无标签镜像堆积：
+本地开发覆盖默认固定使用 `artex-pro-dev:local`；重复构建会替换该标签，不再按每次提交生成新镜像标签。容器内的版本信息仍记录实际构建版本。任务 Runner 使用不可变镜像 ID；部署前仍要求没有活动 Runner。
 
 ```bash
 version="$(tr -d '[:space:]' < VERSION)"
 arch="$(go env GOARCH)"
 NEXT_PUBLIC_ARTEX_IMAGE_NAME=artex-pro-dev ARTEX_BUILD_VERSION="$version" ARTEX_OUTPUT="dist/${arch}/artex" ./build.sh --target "linux/${arch}" --no-compress
-ARTEX_VERSION="$version" docker compose -f docker-compose.yml -f docker-compose.local.yml build artex
-ARTEX_VERSION="$version" docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-deps artex
+ARTEX_VERSION="$version" ARTEX_LOCAL_IMAGE_TAG=local docker compose -f docker-compose.yml -f docker-compose.local.yml build artex
+ARTEX_VERSION="$version" ARTEX_LOCAL_IMAGE_TAG=local docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-deps artex
 ```
 
 构建完成后确认健康状态：
