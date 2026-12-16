@@ -732,10 +732,12 @@ func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int6
 			SELECT 1 FROM tasks task
 			JOIN exploration_nodes intent
 			  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-			JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-			JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+			JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
 			WHERE task.id=$1 AND task.deleted_at IS NULL
-			  AND risk.asset_id=asset.id
+			  AND (risk.intent_id=intent.id OR EXISTS (
+				SELECT 1 FROM exploration_anchors anchor
+				WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
+			  ))
 		  )`, taskID, intentID, riskID, attempt, status, errorClass)
 	if err != nil {
 		return err

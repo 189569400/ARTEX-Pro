@@ -1701,6 +1701,15 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesIncludesTaskServicesOnAnchoredHo
 	if err != nil || !found || active.AssetID != serviceAssetID || active.TargetURL != serviceURL {
 		t.Fatalf("active target=%+v found=%t err=%v", active, found, err)
 	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, targets[0].RiskID, attempt, "observed", ""); err != nil {
+		t.Fatalf("finish same-host candidate probe: %v", err)
+	}
+	finished, err := scanTaskTargetHoneypot(d.QueryRow(
+		`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, targets[0].RiskID,
+	))
+	if err != nil || finished.ProbeStatus != "observed" {
+		t.Fatalf("same-host candidate status=%q, err=%v; want observed", finished.ProbeStatus, err)
+	}
 }
 
 func TestEnsureTaskTargetHoneypotProbeCandidatesAppliesTaskAssetGatePerEndpoint(t *testing.T) {
