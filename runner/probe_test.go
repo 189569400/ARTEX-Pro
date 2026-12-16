@@ -136,6 +136,56 @@ func TestRunTCPProbeMarksUnsolicitedBannerAsBeforeApplicationRequest(t *testing.
 	}
 }
 
+func TestRunTCPProbeWithConnectionRecordsTimingOnlyWhenObserved(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		request, ok, err := applicationProbeRequest("redis")
+		if err != nil || !ok {
+			serverDone <- io.ErrUnexpectedEOF
+			return
+		}
+		got := make([]byte, len(request))
+		if _, err := io.ReadFull(server, got); err != nil {
+			serverDone <- err
+			return
+		}
+		_, err = server.Write([]byte("+PONG\r\n"))
+		serverDone <- err
+	}()
+	startedAt := time.Now().Add(-time.Millisecond)
+	tunnelEstablishedAt := time.Now()
+	response := runTCPProbeWithConnection(context.Background(), client, ProbeRequest{
+		Kind: "application", ApplicationProtocol: "redis", TimeoutMS: 1000,
+	}, startedAt, tunnelEstablishedAt)
+	if response.IsError || string(response.Data) != "+PONG\r\n" || response.Timing == nil {
+		t.Fatalf("response=%+v", response)
+	}
+	if response.Timing.EgressTunnelMS < 0 || response.Timing.ProbeTotalMS < response.Timing.EgressTunnelMS ||
+		response.Timing.FirstDataReadAfterTunnelMS == nil || *response.Timing.FirstDataReadAfterTunnelMS < 0 ||
+		response.Timing.FirstDataReadAfterFirstWriteMS == nil || *response.Timing.FirstDataReadAfterFirstWriteMS < 0 {
+		t.Fatalf("invalid observed timing: %+v", response.Timing)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("Redis fixture failed: %v", err)
+	}
+
+	client, server = net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	startedAt = time.Now()
+	tunnelEstablishedAt = startedAt
+	response = runTCPProbeWithConnection(ctx, client, ProbeRequest{Kind: "banner", TimeoutMS: 100}, startedAt, tunnelEstablishedAt)
+	if response.Timing == nil || response.Timing.FirstDataReadAfterTunnelMS != nil ||
+		response.Timing.FirstDataReadAfterFirstWriteMS != nil {
+		t.Fatalf("missing response was reported as timed: %+v", response.Timing)
+	}
+}
+
 func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 	t.Run("peer closed after response", func(t *testing.T) {
 		client, server := net.Pipe()

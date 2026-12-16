@@ -122,6 +122,7 @@ type TargetHoneypotTCPDetection struct {
 	Truncated                bool
 	ResponsePhase            string
 	ResponseTermination      string
+	ProbeTiming              *runner.ProbeTiming
 	ProbeError               string
 	TLS                      *runner.ProbeTLSInfo
 	HTTPProbeAttempted       bool

@@ -19,11 +19,12 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v13"
-	targetHoneypotFeatureSchemaVersion    = 13
+	targetHoneypotFeatureVersion          = "v14"
+	targetHoneypotFeatureSchemaVersion    = 14
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -83,23 +84,24 @@ type targetHoneypotHTTPFeatureSnapshot struct {
 }
 
 type targetHoneypotTCPFeatureSnapshot struct {
-	Available                bool   `json:"available"`
-	ProbeKind                string `json:"probe_kind,omitempty"`
-	ProbeApplicationProtocol string `json:"probe_application_protocol,omitempty"`
-	ApplicationRequestSent   *bool  `json:"application_request_sent,omitempty"`
-	ResponsePhase            string `json:"response_phase,omitempty"`
-	ResponseTermination      string `json:"response_termination,omitempty"`
-	ResponseBytes            int    `json:"response_bytes"`
-	ResponseSHA256           string `json:"response_sha256,omitempty"`
-	ResponseShapeSHA256      string `json:"response_shape_sha256,omitempty"`
-	ResponseContentClass     string `json:"response_content_class,omitempty"`
-	ResponseLengthBucket     string `json:"response_length_bucket,omitempty"`
-	ResponseHashFull         bool   `json:"response_hash_is_complete"`
-	Failed                   bool   `json:"failed"`
-	TLSVersion               string `json:"tls_version,omitempty"`
-	TLSCipherSuite           string `json:"tls_cipher_suite,omitempty"`
-	TLSALPN                  string `json:"tls_alpn,omitempty"`
-	TLSCertSHA256            string `json:"tls_certificate_sha256,omitempty"`
+	Available                bool                `json:"available"`
+	ProbeKind                string              `json:"probe_kind,omitempty"`
+	ProbeApplicationProtocol string              `json:"probe_application_protocol,omitempty"`
+	ApplicationRequestSent   *bool               `json:"application_request_sent,omitempty"`
+	ResponsePhase            string              `json:"response_phase,omitempty"`
+	ResponseTermination      string              `json:"response_termination,omitempty"`
+	ResponseBytes            int                 `json:"response_bytes"`
+	ResponseSHA256           string              `json:"response_sha256,omitempty"`
+	ResponseShapeSHA256      string              `json:"response_shape_sha256,omitempty"`
+	ResponseContentClass     string              `json:"response_content_class,omitempty"`
+	ResponseLengthBucket     string              `json:"response_length_bucket,omitempty"`
+	ResponseHashFull         bool                `json:"response_hash_is_complete"`
+	Failed                   bool                `json:"failed"`
+	TLSVersion               string              `json:"tls_version,omitempty"`
+	TLSCipherSuite           string              `json:"tls_cipher_suite,omitempty"`
+	TLSALPN                  string              `json:"tls_alpn,omitempty"`
+	TLSCertSHA256            string              `json:"tls_certificate_sha256,omitempty"`
+	Timing                   *runner.ProbeTiming `json:"timing,omitempty"`
 }
 
 type targetHoneypotAssetFeatureSnapshot struct {
@@ -161,7 +163,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 		snapshot.HTTP = targetHoneypotHTTPFeatures(evidence)
 		snapshot.TCP = targetHoneypotTCPFeatures(evidence)
 		snapshot.RedirectDestinationsSHA256 = targetHoneypotFeatureStringHashes(evidence.ObservedRedirectDestinations)
-	} else if err == nil && summary.TCPProbeAvailable && validTargetHoneypotTCPResponseTermination(summary.TCPResponseTermination) {
+	} else if err == nil && summary.TCPProbeAvailable && (validTargetHoneypotTCPResponseTermination(summary.TCPResponseTermination) || summary.TCPProbeTiming != nil) {
 		snapshot.TCP = &targetHoneypotTCPFeatureSnapshot{
 			Available: true, ProbeKind: targetHoneypotFeatureSafeToken(summary.TCPProbeKind, 64),
 			ProbeApplicationProtocol: targetHoneypotFeatureProtocolToken(summary.TCPProbeApplicationProtocol, 32),
@@ -170,6 +172,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 			ResponseHashFull:         !summary.TCPResponseTruncated,
 			ResponseTermination:      summary.TCPResponseTermination,
 			Failed:                   summary.TCPProbeError != "",
+			Timing:                   summary.TCPProbeTiming,
 		}
 	}
 	if summary.AssetType != "" || summary.ServiceType != "" || summary.ServiceName != "" || summary.PageTitle != "" ||
@@ -931,7 +934,7 @@ func targetHoneypotFeatureHTMLStructure(body []byte) (string, []string) {
 
 func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotTCPFeatureSnapshot {
 	if !evidence.TCPProbeAvailable && evidence.TCPProbeKind == "" && len(evidence.TCPProbeResponse) == 0 &&
-		evidence.TCPResponsePhase == "" && evidence.TCPResponseTermination == "" && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil {
+		evidence.TCPResponsePhase == "" && evidence.TCPResponseTermination == "" && evidence.TCPProbeError == "" && evidence.TCPProbeTLS == nil && evidence.TCPProbeTiming == nil {
 		return nil
 	}
 	features := &targetHoneypotTCPFeatureSnapshot{
@@ -942,6 +945,7 @@ func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targ
 		ResponseTermination:      targetHoneypotTCPResponseTermination(evidence.TCPResponseTermination),
 		ResponseBytes:            len(evidence.TCPProbeResponse), ResponseHashFull: !evidence.TCPProbeTruncated && len(evidence.TCPProbeResponse) <= targetHoneypotFeatureHashByteLimit,
 		Failed: evidence.TCPProbeError != "",
+		Timing: evidence.TCPProbeTiming,
 	}
 	if len(evidence.TCPProbeResponse) > 0 {
 		features.ResponseSHA256 = targetHoneypotFeatureBytesHash(evidence.TCPProbeResponse)

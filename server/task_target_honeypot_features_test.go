@@ -10,6 +10,7 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestTargetHoneypotFeatureSnapshotKeepsReusableFeaturesWithoutRawEvidence(t *testing.T) {
@@ -925,6 +926,68 @@ func TestTargetHoneypotTCPResponseShapeMatchesAcrossDynamicValues(t *testing.T) 
 	}
 }
 
+func TestTargetHoneypotProbeTimingPersistsWithoutAffectingSimilarity(t *testing.T) {
+	t.Parallel()
+	port := 9200
+	responseSent := true
+	responseAfterTunnel := int64(7)
+	responseAfterWrite := int64(3)
+	timing := &runner.ProbeTiming{
+		EgressTunnelMS: 11, FirstDataReadAfterTunnelMS: &responseAfterTunnel,
+		FirstDataReadAfterFirstWriteMS: &responseAfterWrite, ProbeTotalMS: 21,
+	}
+	risk := &db.TaskTargetHoneypot{ID: 1, TaskID: 2, Port: &port, Scheme: "tcp", Signal: "service_observation", Confidence: "low"}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "application", TCPProbeApplicationProtocol: "redis",
+		TCPApplicationRequestSent: &responseSent, TCPResponsePhase: "application_protocol",
+		TCPResponseTermination: "frame_complete", TCPProbeResponse: []byte("+PONG\r\n"), TCPProbeTiming: timing,
+	})
+	if err != nil {
+		t.Fatalf("create timed TCP assessment summary: %v", err)
+	}
+	if summary.TCPProbeTiming == nil || summary.TCPProbeTiming.FirstDataReadAfterTunnelMS == nil ||
+		summary.TCPProbeTiming.FirstDataReadAfterFirstWriteMS == nil || summary.TCPProbeTiming.EgressTunnelMS != timing.EgressTunnelMS ||
+		*summary.TCPProbeTiming.FirstDataReadAfterTunnelMS != responseAfterTunnel ||
+		*summary.TCPProbeTiming.FirstDataReadAfterFirstWriteMS != responseAfterWrite ||
+		summary.TCPProbeTiming.ProbeTotalMS != timing.ProbeTotalMS {
+		t.Fatalf("TCP timing was not copied into the LLM assessment: %+v", summary.TCPProbeTiming)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		t.Fatalf("hash timed TCP assessment summary: %v", err)
+	}
+	restored, _, _, err := targetHoneypotLLMSummaryFromPayload(payload)
+	if err != nil || restored.TCPProbeTiming == nil || restored.TCPProbeTiming.ProbeTotalMS != timing.ProbeTotalMS {
+		t.Fatalf("timing did not survive saved assessment replay: summary=%+v err=%v", restored.TCPProbeTiming, err)
+	}
+	features := targetHoneypotFeatureSnapshotFromSummary(summary)
+	if features == nil || features.TCP == nil || features.TCP.Timing == nil || features.TCP.Timing.ProbeTotalMS != timing.ProbeTotalMS {
+		t.Fatalf("timing was not retained in the reusable review snapshot: %+v", features)
+	}
+	prior, _, err := targetHoneypotPriorObservationFromAssessment(3, time.Now(), summary)
+	if err != nil || prior.TCPProbeTiming == nil || prior.TCPProbeTiming.ProbeTotalMS != timing.ProbeTotalMS {
+		t.Fatalf("timing did not reach cross-endpoint history: observation=%+v err=%v", prior.TCPProbeTiming, err)
+	}
+	changed := *features
+	changedTCP := *features.TCP
+	changedTiming := *features.TCP.Timing
+	changedTiming.EgressTunnelMS = 31
+	changedTiming.ProbeTotalMS = 41
+	changedTCP.Timing = &changedTiming
+	changed.TCP = &changedTCP
+	baseKinds, baseScore := targetHoneypotFeatureSnapshotSimilarity(*features, *features)
+	changedKinds, changedScore := targetHoneypotFeatureSnapshotSimilarity(*features, changed)
+	if !reflect.DeepEqual(baseKinds, changedKinds) || baseScore != changedScore {
+		t.Fatalf("timing unexpectedly changed feature similarity: base=%v/%d changed=%v/%d", baseKinds, baseScore, changedKinds, changedScore)
+	}
+	invalid := *summary.TCPProbeTiming
+	invalid.ProbeTotalMS = 60_001
+	summary.TCPProbeTiming = &invalid
+	if err := validateTargetHoneypotLLMSummary(summary); err == nil {
+		t.Fatal("out-of-range TCP probe timing was accepted")
+	}
+}
+
 func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T) {
 	t.Parallel()
 	requestSent := true
@@ -1011,7 +1074,7 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
 	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem + "\n" + targetHoneypotLLMFeatureV12System + "\n" + targetHoneypotLLMFeatureV13System
-	for _, expected := range []string{"v1 至 v13", "v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同", "observed_redirect_destinations 是从 HTTP Location 头提取", "本次检测不会因该字段跟随或访问", "v13 起记录这些目的地的哈希", "http.redirect_destination_match", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
+	for _, expected := range []string{"v1 至 v13", "v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同", "observed_redirect_destinations 是从 HTTP Location 头提取", "本次检测不会因该字段跟随或访问", "v13 起记录这些目的地的哈希", "http.redirect_destination_match", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_probe_timing", "first_data_read_after_tunnel_ms", "不能视作目标 RTT", "不能作为历史特征相似度加分", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

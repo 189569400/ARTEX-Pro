@@ -131,6 +131,7 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 		TCPApplicationRequestSent:   previous.TCPApplicationRequestSent,
 		TCPResponsePhase:            previous.TCPResponsePhase,
 		TCPResponseTermination:      previous.TCPResponseTermination,
+		TCPProbeTiming:              previous.TCPProbeTiming,
 		TCPProbeErrorPresent:        strings.TrimSpace(previous.TCPProbeError) != "",
 		ResponseBodyTruncated:       previous.ResponseBodyTruncated,
 		TCPResponseTruncated:        previous.TCPResponseTruncated,
@@ -400,12 +401,13 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 		if observation.TCPProbeKind != "" && observation.TCPProbeKind != "auto" && observation.TCPProbeKind != "banner" && observation.TCPProbeKind != "tls" && observation.TCPProbeKind != "application" {
 			return errTargetHoneypotLLMInvalidOutput
 		}
-		if (observation.TCPResponseTermination != "" && !validTargetHoneypotTCPResponseTermination(observation.TCPResponseTermination)) ||
+		if !validTargetHoneypotTCPProbeTiming(observation.TCPProbeTiming) ||
+			(observation.TCPResponseTermination != "" && !validTargetHoneypotTCPResponseTermination(observation.TCPResponseTermination)) ||
 			(observation.TCPResponsePhase != "" && (observation.TCPResponseTermination == "" ||
 				!targetHoneypotTCPResponsePhaseConsistent(observation.TCPResponsePhase, observation.TCPApplicationRequestSent))) {
 			return errTargetHoneypotLLMInvalidOutput
 		}
-	} else if observation.TCPProbeKind != "" || observation.TCPProbeApplicationProtocol != "" || observation.TCPApplicationRequestSent != nil || observation.TCPResponsePhase != "" || observation.TCPResponseTermination != "" || observation.TCPProbeErrorPresent || observation.TCPResponse != "" ||
+	} else if observation.TCPProbeKind != "" || observation.TCPProbeApplicationProtocol != "" || observation.TCPApplicationRequestSent != nil || observation.TCPResponsePhase != "" || observation.TCPResponseTermination != "" || observation.TCPProbeTiming != nil || observation.TCPProbeErrorPresent || observation.TCPResponse != "" ||
 		observation.TCPResponseBase64 != "" || observation.TCPResponseSHA256 != "" || observation.TCPResponseTruncated || observation.TLS != nil {
 		return errTargetHoneypotLLMInvalidOutput
 	}

@@ -48,8 +48,11 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 			wantHTTPCall: true,
 		},
 		{
-			name:            "TLS web endpoint",
-			probe:           runnerpkg.ProbeResponse{Kind: "tls", TLS: &runnerpkg.ProbeTLSInfo{Version: "TLS 1.3", ALPN: "h2"}},
+			name: "TLS web endpoint",
+			probe: runnerpkg.ProbeResponse{
+				Kind: "tls", TLS: &runnerpkg.ProbeTLSInfo{Version: "TLS 1.3", ALPN: "h2"},
+				Timing: &runnerpkg.ProbeTiming{EgressTunnelMS: 12, ProbeTotalMS: 18},
+			},
 			wantURL:         "https://192.0.2.10:8088/",
 			wantHTTPCall:    true,
 			wantTLSOverride: true,
@@ -106,7 +109,8 @@ func TestWorkerProbesUnknownTCPServiceWithReadOnlyHTTPFallback(t *testing.T) {
 			if reports != 1 {
 				t.Fatalf("TCP evidence reports=%d, want 1", reports)
 			}
-			if reported.ResponsePhase != test.probe.ResponsePhase || result["response_phase"] != test.probe.ResponsePhase ||
+			if reported.ProbeTiming != test.probe.Timing ||
+				reported.ResponsePhase != test.probe.ResponsePhase || result["response_phase"] != test.probe.ResponsePhase ||
 				reported.ResponseTermination != test.probe.ResponseTermination || result["response_termination"] != test.probe.ResponseTermination {
 				t.Fatalf("TCP response phase/termination was not propagated: detection=%q/%q result=%v/%v",
 					reported.ResponsePhase, reported.ResponseTermination, result["response_phase"], result["response_termination"])

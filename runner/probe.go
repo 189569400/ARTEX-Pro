@@ -52,6 +52,7 @@ type ProbeResponse struct {
 	Truncated              bool            `json:"truncated,omitempty"`
 	ResponsePhase          string          `json:"response_phase,omitempty"`
 	ResponseTermination    string          `json:"response_termination,omitempty"`
+	Timing                 *ProbeTiming    `json:"timing,omitempty"`
 	TLS                    *ProbeTLSInfo   `json:"tls,omitempty"`
 	ApplicationRequestSent *bool           `json:"application_request_sent,omitempty"`
 	IsError                bool            `json:"is_error"`
@@ -170,12 +171,17 @@ func (s *Server) tcpProbe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runTCPProbe(ctx context.Context, request ProbeRequest) ProbeResponse {
+	startedAt := time.Now()
 	conn, err := s.dialEgressTunnel(ctx, request)
 	if err != nil {
-		return ProbeResponse{Kind: request.Kind, ApplicationRequestSent: boolPointer(false), IsError: true, Error: "任务出口隧道连接失败"}
+		elapsed := time.Since(startedAt).Milliseconds()
+		return ProbeResponse{
+			Kind: request.Kind, ApplicationRequestSent: boolPointer(false), IsError: true, Error: "任务出口隧道连接失败",
+			Timing: &ProbeTiming{EgressTunnelMS: elapsed, ProbeTotalMS: elapsed},
+		}
 	}
 	defer conn.Close()
-	return runTCPProbeConnection(ctx, conn, request)
+	return runTCPProbeWithConnection(ctx, conn, request, startedAt, time.Now())
 }
 
 func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequest) ProbeResponse {

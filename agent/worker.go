@@ -884,6 +884,7 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 			}
 			if commandRun.TargetHoneypotTCPProbe != nil {
 				detection.TLS = commandRun.TargetHoneypotTCPProbe.TLS
+				detection.ProbeTiming = commandRun.TargetHoneypotTCPProbe.Timing
 			}
 			if _, err := w.targetHoneypotTCPReporter(detection); err != nil {
 				return nil, err
@@ -936,6 +937,7 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 		Response: response.Data, Truncated: response.Truncated,
 		ResponsePhase:       response.ResponsePhase,
 		ResponseTermination: response.ResponseTermination,
+		ProbeTiming:         response.Timing,
 		ProbeError:          response.Error, TLS: response.TLS,
 	}
 	probeFailed := response.IsError || response.Error != "" || response.IntegrityEvent != nil

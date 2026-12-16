@@ -469,6 +469,18 @@ func cloneTargetHoneypotProbeResponse(response *runner.ProbeResponse) *runner.Pr
 	}
 	cloned := *response
 	cloned.Data = append([]byte(nil), response.Data...)
+	if response.Timing != nil {
+		timing := *response.Timing
+		if response.Timing.FirstDataReadAfterTunnelMS != nil {
+			value := *response.Timing.FirstDataReadAfterTunnelMS
+			timing.FirstDataReadAfterTunnelMS = &value
+		}
+		if response.Timing.FirstDataReadAfterFirstWriteMS != nil {
+			value := *response.Timing.FirstDataReadAfterFirstWriteMS
+			timing.FirstDataReadAfterFirstWriteMS = &value
+		}
+		cloned.Timing = &timing
+	}
 	if response.TLS != nil {
 		tlsInfo := *response.TLS
 		tlsInfo.DNSNames = append([]string(nil), response.TLS.DNSNames...)

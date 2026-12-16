@@ -18,6 +18,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/notify"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 type taskTargetHoneypotReq struct {
@@ -111,6 +112,7 @@ type targetHoneypotAssessmentEvidence struct {
 	TCPProbeTruncated            bool
 	TCPResponsePhase             string
 	TCPResponseTermination       string
+	TCPProbeTiming               *runner.ProbeTiming
 	TCPProbeError                string
 	TCPProbeTLS                  *targetHoneypotTLSObservation
 	Asset                        *targetHoneypotAssetContext
@@ -1256,6 +1258,7 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 			evidence.TCPProbeTruncated = detection.TCPProbe.Truncated
 			evidence.TCPResponsePhase = detection.TCPProbe.ResponsePhase
 			evidence.TCPResponseTermination = detection.TCPProbe.ResponseTermination
+			evidence.TCPProbeTiming = detection.TCPProbe.Timing
 			evidence.TCPProbeError = detection.TCPProbe.Error
 			if detection.TCPProbe.TLS != nil {
 				evidence.TCPProbeTLS = &targetHoneypotTLSObservation{
@@ -1328,6 +1331,7 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 			TCPProbeResponse:            append([]byte(nil), detection.Response...),
 			TCPProbeTruncated:           detection.Truncated, TCPResponsePhase: detection.ResponsePhase,
 			TCPResponseTermination: detection.ResponseTermination,
+			TCPProbeTiming:         detection.ProbeTiming,
 			TCPProbeError:          detection.ProbeError,
 			HTTPProbeAttempted:     detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
 			HTTPAllowInvalidTLSCert: detection.HTTPAllowInvalidTLSCert,
