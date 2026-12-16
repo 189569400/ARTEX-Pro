@@ -1710,6 +1710,51 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesIncludesTaskServicesOnAnchoredHo
 	if err != nil || finished.ProbeStatus != "observed" {
 		t.Fatalf("same-host candidate status=%q, err=%v; want observed", finished.ProbeStatus, err)
 	}
+
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_status='running', probe_started_at=NOW()-INTERVAL '6 minutes' WHERE id=$1`, targets[0].RiskID); err != nil {
+		t.Fatalf("mark prior attempt stale: %v", err)
+	}
+	otherIntentID, err := d.Exploration(task.ExplorationID).AddIntent(
+		map[string]any{"summary": "验证不同主机不能复用候选"}, 5, []int64{otherServiceID}, "planner",
+	)
+	if err != nil {
+		t.Fatalf("create other-host intent: %v", err)
+	}
+	otherTargets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, otherIntentID, 16)
+	if err != nil || len(otherTargets) != 0 {
+		t.Fatalf("other-host intent targets=%+v err=%v; want no cross-host candidate", otherTargets, err)
+	}
+	if attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, otherIntentID, targets[0].RiskID); err != nil || attempt != 0 {
+		t.Fatalf("other-host intent claimed attempt=%d err=%v; want no claim", attempt, err)
+	}
+	if _, found, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, otherIntentID, targets[0].RiskID); err != nil || found {
+		t.Fatalf("other-host intent active target found=%t err=%v; want no target", found, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, otherIntentID, targets[0].RiskID, attempt, "observed", ""); err == nil {
+		t.Fatal("other-host intent must not finish a probe for an unanchored host")
+	}
+
+	retryIntentID, err := d.Exploration(task.ExplorationID).AddIntent(
+		map[string]any{"summary": "从新意图重试同一授权主机"}, 5, []int64{ipAssetID}, "planner",
+	)
+	if err != nil {
+		t.Fatalf("create same-host retry intent: %v", err)
+	}
+	retryTargets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, retryIntentID, 16)
+	if err != nil || len(retryTargets) != 1 || retryTargets[0].RiskID != targets[0].RiskID {
+		t.Fatalf("same-host retry targets=%+v err=%v; want prior risk %d", retryTargets, err, targets[0].RiskID)
+	}
+	retryAttempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, retryIntentID, targets[0].RiskID)
+	if err != nil || retryAttempt != 2 {
+		t.Fatalf("same-host retry attempt=%d err=%v; want second attempt", retryAttempt, err)
+	}
+	active, found, err = assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, retryIntentID, targets[0].RiskID)
+	if err != nil || !found || active.AssetID != serviceAssetID || active.TargetURL != serviceURL {
+		t.Fatalf("same-host retry active target=%+v found=%t err=%v", active, found, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, retryIntentID, targets[0].RiskID, retryAttempt, "observed", ""); err != nil {
+		t.Fatalf("finish same-host retry: %v", err)
+	}
 }
 
 func TestEnsureTaskTargetHoneypotProbeCandidatesAppliesTaskAssetGatePerEndpoint(t *testing.T) {

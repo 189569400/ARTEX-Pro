@@ -278,10 +278,6 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
-		  AND (risk.intent_id=intent.id OR EXISTS (
-			SELECT 1 FROM exploration_anchors anchor
-			WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
-		  ))
 		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND $4
 		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID, MaxTaskTargetHoneypotProbeAttempts).
 		Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
@@ -551,10 +547,6 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 		WHERE task.id=$1 AND task.deleted_at IS NULL
 		  AND task.anti_honeypot_enabled AND risk.status='suspected'
-		  AND (risk.intent_id=intent.id OR EXISTS (
-			SELECT 1 FROM exploration_anchors anchor
-			WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
-		  ))
 		  AND risk.target_port BETWEEN 1 AND 65535
 		  AND risk.id > $3
 		  AND ((intent.payload->>'target_honeypot_risk_id' IS NOT NULL
@@ -677,10 +669,6 @@ func (s *AssetStore) claimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 				JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 			WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 			  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
-			  AND (risk.intent_id=intent.id OR EXISTS (
-				SELECT 1 FROM exploration_anchors anchor
-				WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
-			  ))
 			  AND ($4='' OR risk.target_scheme='tcp')
 			  AND risk.probe_attempts < $5
 			  AND (risk.probe_status IN ('pending','failed')
@@ -723,6 +711,13 @@ func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int6
 	} else if errorClass != "" {
 		return fmt.Errorf("service probe error class requires failed status")
 	}
+	anchored, err := s.taskTargetHoneypotRiskAnchoredToIntent(taskID, intentID, riskID)
+	if err != nil {
+		return err
+	}
+	if !anchored {
+		return sql.ErrNoRows
+	}
 	result, err := s.db.Exec(`
 		UPDATE task_target_honeypots risk
 		SET probe_status=$5, probe_completed_at=NOW(), probe_error_class=$6
@@ -733,11 +728,7 @@ func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int6
 			JOIN exploration_nodes intent
 			  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
 			JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
-			WHERE task.id=$1 AND task.deleted_at IS NULL
-			  AND (risk.intent_id=intent.id OR EXISTS (
-				SELECT 1 FROM exploration_anchors anchor
-				WHERE anchor.node_id=intent.id AND anchor.asset_id=asset.id
-			  ))
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  )`, taskID, intentID, riskID, attempt, status, errorClass)
 	if err != nil {
 		return err
@@ -750,6 +741,35 @@ func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int6
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+func (s *AssetStore) taskTargetHoneypotRiskAnchoredToIntent(taskID, intentID, riskID int64) (bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 {
+		return false, fmt.Errorf("task, intent, risk and asset store are required")
+	}
+	var assetID int64
+	var assetURL, domain, ip string
+	err := s.db.QueryRow(`
+		SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM tasks task
+		JOIN exploration_nodes intent
+		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		JOIN task_target_honeypots risk ON risk.id=$3 AND risk.task_id=task.id
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled`, taskID, intentID, riskID).
+		Scan(&assetID, &assetURL, &domain, &ip)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	anchoredHosts, err := taskTargetHoneypotIntentAnchoredHosts(s.db, taskID, intentID)
+	if err != nil {
+		return false, err
+	}
+	_, anchored := anchoredHosts[taskTargetHoneypotHostKeyFromFields(assetID, assetURL, domain, ip)]
+	return anchored, nil
 }
 
 // MatchIntentTargetURL resolves a Runner request only to an asset that is both
