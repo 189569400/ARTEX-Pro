@@ -653,10 +653,10 @@ export const api = {
       ...response,
       constraints: arr(response.constraints),
     })),
-  previewConstraintPorts: (id: string, text: string) =>
+  previewConstraintPorts: (id: string, input: string | { description: string; goal: string }) =>
     post<{ state: "none" | "restricted"; allow: string[]; deny: string[] }>(
       `/tasks/${id}/constraints/preview-ports`,
-      { text },
+      typeof input === "string" ? { text: input } : input,
     ),
   addConstraint: (
     id: string,

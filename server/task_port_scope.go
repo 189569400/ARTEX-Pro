@@ -80,9 +80,22 @@ func (s *Server) previewConstraintPorts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var input struct {
-		Text string `json:"text"`
+		Text        string `json:"text"`
+		Description string `json:"description"`
+		Goal        string `json:"goal"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&input); err != nil || strings.TrimSpace(input.Text) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&input); err != nil {
+		writeErr(w, http.StatusBadRequest, "请输入需要提取的约束文本")
+		return
+	}
+	description, goal := strings.TrimSpace(input.Description), strings.TrimSpace(input.Goal)
+	if description == "" && goal == "" {
+		description = strings.TrimSpace(input.Text)
+	} else if strings.TrimSpace(input.Text) != "" {
+		writeErr(w, http.StatusBadRequest, "请使用 text 或 description/goal 其中一种输入格式")
+		return
+	}
+	if description == "" && goal == "" {
 		writeErr(w, http.StatusBadRequest, "请输入需要提取的约束文本")
 		return
 	}
@@ -91,7 +104,7 @@ func (s *Server) previewConstraintPorts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer s.engine.decInflight(task.ID)
-	scope, err := s.requestPortScope(r.Context(), task, input.Text, "")
+	scope, err := s.requestPortScope(r.Context(), task, description, goal)
 	if err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "未能确认端口范围，请检查模型配置、额度或补充约束内容。未修改任何规则。")
 		return

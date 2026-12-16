@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,6 +83,22 @@ func TestTaskPortExtractionPauseRetryAndPreview(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "4567") {
 		t.Fatalf("preview status=%d", w.Code)
 	}
+	capture := &capturingPortScopeProvider{response: `{"state":"restricted","allow":[],"deny":["22"]}`}
+	s.llmProv = capture
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"description":"唯一授权目标是 192.168.10.205，禁止端口 22","goal":"仅预览端口约束"}`))
+	req.SetPathValue("id", task.ID)
+	w = httptest.NewRecorder()
+	s.previewConstraintPorts(w, req)
+	if w.Code != http.StatusOK || capture.calls != 1 || len(capture.request.Messages) != 1 {
+		t.Fatalf("split preview status=%d calls=%d messages=%d body=%s", w.Code, capture.calls, len(capture.request.Messages), w.Body.String())
+	}
+	var captured map[string]string
+	if err := json.Unmarshal([]byte(capture.request.Messages[0].Text()), &captured); err != nil {
+		t.Fatalf("decode captured extraction input: %v", err)
+	}
+	if captured["description"] != "唯一授权目标是 192.168.10.205，禁止端口 22" || captured["goal"] != "仅预览端口约束" {
+		t.Fatalf("split extraction input = %#v", captured)
+	}
 	policy, err := m.pg.TaskPortPolicy(id)
 	if err != nil || policy.Allows(1234) || !policy.Allows(4567) {
 		t.Fatalf("preview changed active policy: %s %v", policy.Summary(), err)
@@ -93,4 +111,25 @@ func TestTaskPortExtractionPauseRetryAndPreview(t *testing.T) {
 	if w.Code != http.StatusOK || err != nil || policy.Allows(4567) || policy.Allows(1234) {
 		t.Fatalf("saved policy: %d %s %v", w.Code, policy.Summary(), err)
 	}
+}
+
+type capturingPortScopeProvider struct {
+	request  llm.CompletionRequest
+	response string
+	calls    int
+}
+
+func (p *capturingPortScopeProvider) Stream(_ context.Context, request llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		p.calls++
+		p.request = request
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: p.response}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *capturingPortScopeProvider) Complete(ctx context.Context, request llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return accumulateStreamForTest(ctx, p.Stream, request)
 }
