@@ -117,13 +117,15 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
 		return
 	}
+	inTaskScope := false
 	if task.AntiHoneypotEnabled {
-		inScope, _, err := s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
+		var err error
+		inTaskScope, _, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "任务授权范围无法读取")
 			return
 		}
-		if !inScope {
+		if !inTaskScope {
 			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_scope", "", request.Host, request.Port, "")
 			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标不在任务授权范围"})
 			return
@@ -145,6 +147,14 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusServiceUnavailable, "任务目标范围无法读取")
 			return
 		}
+		if !targetHost && !inTaskScope {
+			inTaskScope, _, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "任务授权范围无法读取")
+				return
+			}
+		}
+		targetHost = targetHost || inTaskScope
 		if targetHost && !portPolicy.Allows(request.Port) {
 			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "task_port_scope", "", request.Host, request.Port, "")
 			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标端口不在任务授权范围"})

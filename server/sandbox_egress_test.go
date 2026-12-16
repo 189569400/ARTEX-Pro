@@ -263,7 +263,7 @@ func TestSandboxEgressAllowsManualTaskLinkedIPWithoutCyberspaceSelection(t *test
 	}
 }
 
-func TestSandboxEgressEnforcesTaskPortScopeOnlyForTaskAssets(t *testing.T) {
+func TestSandboxEgressEnforcesTaskPortScopeForAssetsAndAuthorizedScopes(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -296,6 +296,9 @@ func TestSandboxEgressEnforcesTaskPortScopeOnlyForTaskAssets(t *testing.T) {
 			t.Errorf("cleanup asset: %v", err)
 		}
 	})
+	if _, err := m.Assets().AddAgentScope(taskID, "ip", "198.51.100.38", "operator approved test scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
 
 	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
 	check := func(host string, port int, wantAllowed bool) {
@@ -321,10 +324,13 @@ func TestSandboxEgressEnforcesTaskPortScopeOnlyForTaskAssets(t *testing.T) {
 	}
 	check("198.51.100.37", 80, true)
 	check("198.51.100.37", 3306, false)
+	check("198.51.100.38", 80, true)
+	check("198.51.100.38", 3306, false)
 	if _, err := task.Store.AddHumanConstraint("deny", "80", db.ConstraintTargetPort); err != nil {
 		t.Fatal(err)
 	}
 	check("198.51.100.37", 80, false)
+	check("198.51.100.38", 80, false)
 	check("198.51.100.37", 443, true)
 	check("pypi.org", 3306, true)
 }
