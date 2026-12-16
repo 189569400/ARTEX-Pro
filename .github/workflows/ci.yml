@@ -87,6 +87,17 @@ jobs:
           custom_unique_images="$(printf '%s\n' "$custom_images" | sort -u)"
           test "$custom_image_count" = 3
           test "$custom_unique_images" = 'artex-pro-dev:custom'
+
+          full_images="$(POSTGRES_PASSWORD=ci-only-placeholder docker compose \
+            --project-directory . \
+            --env-file .env.example \
+            --env-file .env.sandbox.example \
+            -f docker-compose.yml \
+            -f docker-compose.sandbox.yml \
+            -f docker-compose.local.yml \
+            config --images)"
+          test "$(printf '%s\n' "$full_images" | grep -Fxc 'artex-pro-dev:local')" = 3
+          test "$(printf '%s\n' "$full_images" | grep -Fxc 'postgres:16-alpine')" = 1
       - run: sudo python3 scripts/test_sandbox_tls.py
 
   docker-wafw00f:
