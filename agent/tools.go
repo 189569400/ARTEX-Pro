@@ -59,6 +59,7 @@ type ToolSet struct {
 	targetHoneypotFactReporter               TargetHoneypotFactReporter
 	targetHoneypotServiceProbe               func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
 	targetHoneypotServicePathProbe           func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)
+	targetTCPPortRangeScan                   func(context.Context, string, int, int, []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error)
 	targetHoneypotServiceTargets             func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error)
 	targetHoneypotVerificationRiskID         int64
 	targetHoneypotVerificationAssetID        int64
@@ -168,6 +169,10 @@ func (t *ToolSet) SetTargetHoneypotServiceProbe(fn func(context.Context, db.Task
 	t.targetHoneypotProbed = make(map[int64]struct{})
 	t.targetHoneypotProbeAttempts = make(map[int64]int)
 	t.targetHoneypotProbeResults = make(map[int64]map[string]any)
+}
+
+func (t *ToolSet) SetTargetTCPPortRangeScan(fn func(context.Context, string, int, int, []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error)) {
+	t.targetTCPPortRangeScan = fn
 }
 
 func (t *ToolSet) SetTargetHoneypotVerificationRiskID(riskID int64) {

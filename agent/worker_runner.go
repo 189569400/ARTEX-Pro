@@ -91,6 +91,10 @@ type TaskTCPProbeExecutor interface {
 	ExecuteTCPProbe(context.Context, WorkerCommandRun, runner.ProbeRequest) (runner.ProbeResponse, error)
 }
 
+type TaskTCPPortRangeScanner interface {
+	ScanTCPPortRange(context.Context, WorkerCommandRun, string, int, int, []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error)
+}
+
 // DedicatedWorkerRunnerHealthChecker verifies that a dedicated Runner remains
 // eligible for 蜜罐识别与规避任务 without exposing its control-plane state.
 type DedicatedWorkerRunnerHealthChecker interface {
@@ -183,6 +187,7 @@ func (HardenedHostWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.Cor
 type RemoteWorkerCommandRunner struct {
 	client         *runner.Client
 	artifactMu     sync.Mutex
+	tcpScanMu      sync.Mutex
 	profileApplyMu sync.Mutex
 	profileMu      sync.RWMutex
 	profileFn      func() runner.SandboxProfile

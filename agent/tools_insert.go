@@ -906,6 +906,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 			tools = append(tools, t.probeTargetHoneypotServices())
 		}
 	}
+	if t.targetTCPPortRangeScan != nil {
+		tools = append(tools, t.scanAuthorizedTCPPortRange())
+	}
 	if len(t.approvedServices) > 0 {
 		tools = append(tools, t.approvedServiceRequest(), t.wafw00fProbe())
 	} else if t.taskID > 0 && t.as != nil {

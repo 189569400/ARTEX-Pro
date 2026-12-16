@@ -20,7 +20,13 @@ import (
 	"time"
 )
 
-const maxTCPProbeResponseBytes = 8 << 10
+const (
+	maxTCPProbeResponseBytes = 8 << 10
+	// TCPConnectOnlyHeader selects the no-payload connection path at the Sandbox egress boundary.
+	TCPConnectOnlyHeader = "X-Artex-TCP-Connect-Only"
+	// TCPConnectStatusHeader carries a fixed outcome from the Sandbox egress boundary.
+	TCPConnectStatusHeader = "X-Artex-TCP-Connect-Status"
+)
 
 // ProbeRequest describes one bounded, read-only observation of an authorized
 // TCP service. The capability binds the destination and probe mode.
@@ -48,6 +54,7 @@ type ProbeTLSInfo struct {
 
 type ProbeResponse struct {
 	Kind                   string          `json:"kind"`
+	ConnectStatus          string          `json:"connect_status,omitempty"`
 	Data                   []byte          `json:"data,omitempty"`
 	Truncated              bool            `json:"truncated,omitempty"`
 	ResponsePhase          string          `json:"response_phase,omitempty"`
@@ -58,6 +65,26 @@ type ProbeResponse struct {
 	IsError                bool            `json:"is_error"`
 	Error                  string          `json:"error,omitempty"`
 	IntegrityEvent         *IntegrityEvent `json:"integrity_event,omitempty"`
+}
+
+type sandboxConnectError struct {
+	connectStatus string
+}
+
+func (e *sandboxConnectError) Error() string { return "Sandbox CONNECT rejected" }
+
+func connectFailureStatus(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || isNetworkTimeout(err) {
+		return "timeout"
+	}
+	var connectErr *sandboxConnectError
+	if errors.As(err, &connectErr) {
+		switch connectErr.connectStatus {
+		case "closed", "filtered", "timeout":
+			return connectErr.connectStatus
+		}
+	}
+	return "unknown"
 }
 
 func boolPointer(value bool) *bool { return &value }
@@ -178,9 +205,14 @@ func (s *Server) runTCPProbe(ctx context.Context, request ProbeRequest) ProbeRes
 	conn, err := s.dialEgressTunnel(ctx, request)
 	if err != nil {
 		elapsed := time.Since(startedAt).Milliseconds()
+		connectStatus := ""
+		if request.Kind == "connect" {
+			connectStatus = connectFailureStatus(ctx, err)
+		}
 		return ProbeResponse{
 			Kind: request.Kind, ApplicationRequestSent: boolPointer(false), IsError: true, Error: "任务出口隧道连接失败",
-			Timing: &ProbeTiming{EgressTunnelMS: elapsed, ProbeTotalMS: elapsed},
+			ConnectStatus: connectStatus,
+			Timing:        &ProbeTiming{EgressTunnelMS: elapsed, ProbeTotalMS: elapsed},
 		}
 	}
 	defer conn.Close()
@@ -190,7 +222,7 @@ func (s *Server) runTCPProbe(ctx context.Context, request ProbeRequest) ProbeRes
 func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequest) ProbeResponse {
 	if request.Kind == "connect" {
 		return ProbeResponse{
-			Kind: "connect", ResponsePhase: "connect", ResponseTermination: "connected",
+			Kind: "connect", ConnectStatus: "open", ResponsePhase: "connect", ResponseTermination: "connected",
 			ApplicationRequestSent: boolPointer(false),
 		}
 	}
@@ -480,7 +512,11 @@ func (s *Server) dialEgressTunnel(ctx context.Context, request ProbeRequest) (ne
 	}
 	authority := net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
 	writer := bufio.NewWriter(conn)
-	if _, err := fmt.Fprintf(writer, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", authority, authority, EgressCapabilityHeader, request.EgressCapability); err != nil {
+	connectOnlyHeader := ""
+	if request.Kind == "connect" {
+		connectOnlyHeader = TCPConnectOnlyHeader + ": 1\r\n"
+	}
+	if _, err := fmt.Fprintf(writer, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n%s\r\n", authority, authority, EgressCapabilityHeader, request.EgressCapability, connectOnlyHeader); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -495,11 +531,12 @@ func (s *Server) dialEgressTunnel(ctx context.Context, request ProbeRequest) (ne
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
+		connectStatus := response.Header.Get(TCPConnectStatusHeader)
 		if response.Body != nil {
 			_ = response.Body.Close()
 		}
 		_ = conn.Close()
-		return nil, fmt.Errorf("Sandbox CONNECT rejected: %s", response.Status)
+		return nil, &sandboxConnectError{connectStatus: connectStatus}
 	}
 	return &bufferedProbeConn{Conn: conn, reader: reader}, nil
 }

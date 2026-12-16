@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
@@ -907,6 +908,13 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox egress destination is invalid", http.StatusBadRequest)
 		return
 	}
+	connectOnlyValues := r.Header.Values(runner.TCPConnectOnlyHeader)
+	r.Header.Del(runner.TCPConnectOnlyHeader)
+	connectOnly := len(connectOnlyValues) == 1 && connectOnlyValues[0] == "1"
+	if len(connectOnlyValues) > 0 && (!connectOnly || r.Method != http.MethodConnect) {
+		http.Error(w, "sandbox TCP connect-only request is invalid", http.StatusBadRequest)
+		return
+	}
 	if r.Method != http.MethodConnect && scheme == "https" {
 		http.Error(w, "HTTPS proxy requests must use CONNECT", http.StatusBadRequest)
 		return
@@ -916,15 +924,23 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
 	}
+	if connectOnly && intentID <= 0 {
+		http.Error(w, "sandbox TCP connect-only request requires an intent capability", http.StatusForbidden)
+		return
+	}
 	targetPath := ""
 	targetFingerprint := ""
 	if r.Method != http.MethodConnect {
 		targetPath = egressRequestTargetPath(r)
 		targetFingerprint = egressRequestTargetFingerprint(r)
 	}
-	_, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme, targetPath, targetFingerprint)
+	address, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme, targetPath, targetFingerprint)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	if connectOnly {
+		p.serveTCPConnectOnly(w, r.Context(), address, port, markEstablished)
 		return
 	}
 	if r.Method == http.MethodConnect {
@@ -957,6 +973,36 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.serveHTTP(w, r, token, decision.DetectHoneypot || hostDetection)
+}
+
+func (p *EgressProxy) serveTCPConnectOnly(w http.ResponseWriter, ctx context.Context, address netip.Addr, port int, markEstablished func() bool) {
+	upstream, err := p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
+	if err != nil {
+		connectStatus := "unknown"
+		statusCode := http.StatusBadGateway
+		switch {
+		case errors.Is(err, syscall.ECONNREFUSED):
+			connectStatus = "closed"
+		case errors.Is(err, context.DeadlineExceeded):
+			connectStatus = "timeout"
+			statusCode = http.StatusGatewayTimeout
+		default:
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				connectStatus = "timeout"
+				statusCode = http.StatusGatewayTimeout
+			}
+		}
+		w.Header().Set(runner.TCPConnectStatusHeader, connectStatus)
+		http.Error(w, "sandbox TCP connect-only probe failed", statusCode)
+		return
+	}
+	defer upstream.Close()
+	if !markEstablished() {
+		http.Error(w, "sandbox egress registration was revoked", http.StatusForbidden)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (p *EgressProxy) taskForRemote(remote string) (int64, error) {

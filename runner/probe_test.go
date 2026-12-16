@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -57,7 +58,7 @@ func TestRunTCPConnectProbeDoesNotExchangeApplicationData(t *testing.T) {
 	defer server.Close()
 
 	response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "connect", TimeoutMS: 1000})
-	if response.Kind != "connect" || response.ResponsePhase != "connect" || response.ResponseTermination != "connected" ||
+	if response.Kind != "connect" || response.ConnectStatus != "open" || response.ResponsePhase != "connect" || response.ResponseTermination != "connected" ||
 		response.ApplicationRequestSent == nil || *response.ApplicationRequestSent || len(response.Data) != 0 || response.IsError {
 		t.Fatalf("connect-only probe response=%+v", response)
 	}
@@ -67,6 +68,22 @@ func TestRunTCPConnectProbeDoesNotExchangeApplicationData(t *testing.T) {
 	var request [1]byte
 	if count, err := server.Read(request[:]); count != 0 || !isNetworkTimeout(err) {
 		t.Fatalf("connect-only probe sent application data: read=%d err=%v", count, err)
+	}
+}
+
+func TestConnectFailureStatusUsesOnlyExplicitProxyOutcomes(t *testing.T) {
+	if got := connectFailureStatus(context.Background(), &sandboxConnectError{}); got != "unknown" {
+		t.Fatalf("proxy rejection without a classified outcome=%q want unknown", got)
+	}
+	for _, outcome := range []string{"closed", "filtered", "timeout"} {
+		if got := connectFailureStatus(context.Background(), &sandboxConnectError{connectStatus: outcome}); got != outcome {
+			t.Fatalf("proxy outcome=%q classified as %q", outcome, got)
+		}
+	}
+	timedOut, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if got := connectFailureStatus(timedOut, errors.New("connection failed")); got != "timeout" {
+		t.Fatalf("deadline status=%q want timeout", got)
 	}
 }
 

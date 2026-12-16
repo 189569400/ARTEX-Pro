@@ -555,6 +555,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		httpProbe, canProbeHTTP := runner.(TaskHTTPExecutor)
 		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
 		w.configureTargetHoneypotServiceProbes(tsx, taskID, intent.ID, commandRun, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
+		if scanner, ok := runner.(TaskTCPPortRangeScanner); ok && canProbeTCP && IsDedicatedWorkerCommandRunner(runner) {
+			tsx.SetTargetTCPPortRangeScan(func(scanCtx context.Context, host string, startPort, endPort int, entries []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error) {
+				return scanner.ScanTCPPortRange(scanCtx, commandRun, host, startPort, endPort, entries)
+			})
+		}
 	}
 	if verificationIntent && w.targetHoneypotReporter != nil {
 		tsx.SetTargetHoneypotVerificationRiskID(verificationRiskID)
