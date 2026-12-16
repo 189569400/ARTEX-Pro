@@ -74,6 +74,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash -n install.sh scripts/deploy.sh scripts/generate-sandbox-tls.sh
+      - name: Verify local image replacement tag
+        run: |
+          default_images="$(docker compose --env-file /dev/null -f docker-compose.local.yml config --images)"
+          default_image_count="$(printf '%s\n' "$default_images" | wc -l | tr -d ' ')"
+          default_unique_images="$(printf '%s\n' "$default_images" | sort -u)"
+          test "$default_image_count" = 3
+          test "$default_unique_images" = 'artex-pro-dev:local'
+
+          custom_images="$(ARTEX_VERSION=build-123 ARTEX_LOCAL_IMAGE_TAG=custom docker compose --env-file /dev/null -f docker-compose.local.yml config --images)"
+          custom_image_count="$(printf '%s\n' "$custom_images" | wc -l | tr -d ' ')"
+          custom_unique_images="$(printf '%s\n' "$custom_images" | sort -u)"
+          test "$custom_image_count" = 3
+          test "$custom_unique_images" = 'artex-pro-dev:custom'
       - run: sudo python3 scripts/test_sandbox_tls.py
 
   docker-wafw00f:
