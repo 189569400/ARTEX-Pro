@@ -5,14 +5,15 @@ import (
 	"encoding/binary"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/wpsec/ARTEX-local/db"
 )
 
-// HoneypotSignal is a fixed, non-sensitive classifier result produced inside
-// the Runner. It intentionally contains no target response data.
+// HoneypotSignal is a fixed heuristic clue, not an endpoint verdict. It carries
+// no target response data and cannot by itself authorize endpoint isolation.
 type HoneypotSignal struct {
 	Signal     string `json:"signal"`
 	Confidence string `json:"confidence"`
@@ -26,8 +27,93 @@ type HoneypotRedirectDestination struct {
 // HoneypotBodyScanLimit bounds inspection cost for attacker-controlled responses.
 const HoneypotBodyScanLimit = 64 << 10
 
+const (
+	HoneypotEvidenceHeaderLimit           = 32
+	HoneypotEvidenceHeaderValuesLimit     = 4
+	HoneypotEvidenceHeaderValueBytesLimit = 512
+	HoneypotEvidenceHeaderBytesLimit      = 32 << 10
+	HoneypotEvidenceTargetURLBytesLimit   = 4096
+)
+
 const honeypotBodyScanLimit = HoneypotBodyScanLimit
 const maxHoneypotRedirectDestinations = 8
+
+func BoundedHoneypotEvidence(status int, headers http.Header, body []byte) *HoneypotEvidence {
+	evidence := &HoneypotEvidence{Status: status, Headers: make(map[string][]string)}
+	if len(body) > HoneypotBodyScanLimit {
+		evidence.Body = append([]byte(nil), body[:HoneypotBodyScanLimit]...)
+		evidence.BodyTruncated = true
+	} else {
+		evidence.Body = append([]byte(nil), body...)
+	}
+
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	headerBytes := 0
+	for _, name := range names {
+		canonical := http.CanonicalHeaderKey(name)
+		if !validHoneypotHTTPToken(canonical, 128) || canonical != name || len(evidence.Headers) >= HoneypotEvidenceHeaderLimit {
+			evidence.HeadersTruncated = true
+			continue
+		}
+		values := headers[name]
+		for i, value := range values {
+			if i >= HoneypotEvidenceHeaderValuesLimit || len(value) > HoneypotEvidenceHeaderValueBytesLimit ||
+				headerBytes+len(canonical)+len(value) > HoneypotEvidenceHeaderBytesLimit {
+				evidence.HeadersTruncated = true
+				continue
+			}
+			evidence.Headers[canonical] = append(evidence.Headers[canonical], value)
+			headerBytes += len(canonical) + len(value)
+		}
+		if len(evidence.Headers[canonical]) == 0 {
+			delete(evidence.Headers, canonical)
+		}
+	}
+	return evidence
+}
+
+func ValidHoneypotEvidence(evidence *HoneypotEvidence) bool {
+	if evidence == nil || evidence.Status < 100 || evidence.Status > 599 || len(evidence.Body) > HoneypotBodyScanLimit ||
+		len(evidence.Headers) > HoneypotEvidenceHeaderLimit {
+		return false
+	}
+	headerBytes := 0
+	for name, values := range evidence.Headers {
+		if !validHoneypotHTTPToken(name, 128) || http.CanonicalHeaderKey(name) != name || len(values) == 0 || len(values) > HoneypotEvidenceHeaderValuesLimit {
+			return false
+		}
+		for _, value := range values {
+			if len(value) > HoneypotEvidenceHeaderValueBytesLimit {
+				return false
+			}
+			headerBytes += len(name) + len(value)
+			if headerBytes > HoneypotEvidenceHeaderBytesLimit {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func ValidHoneypotHTTPMethod(method string) bool {
+	return validHoneypotHTTPToken(method, 16)
+}
+
+func validHoneypotHTTPToken(value string, maxBytes int) bool {
+	if value == "" || len(value) > maxBytes {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", char)) {
+			return false
+		}
+	}
+	return true
+}
 
 // detectHTTPHoneypot preserves the single-signal API for existing callers.
 // The plural API also returns at most one signal for each response.

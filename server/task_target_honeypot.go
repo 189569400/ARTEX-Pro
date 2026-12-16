@@ -90,31 +90,33 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 }
 
 type targetHoneypotAssessmentEvidence struct {
-	TargetURL                   string
-	RequestMethod               string
-	RequestHeaders              map[string]string
-	RequestBody                 string
-	ResponseStatus              int
-	ResponseHeaders             map[string][]string
-	ResponseBody                []byte
-	ResponseBodyTruncated       bool
-	HTTPProbeAttempted          bool
-	HTTPProbeFailed             bool
-	HTTPAllowInvalidTLSCert     bool
-	TCPProbeAvailable           bool
-	TCPProbeKind                string
-	TCPProbeApplicationProtocol string
-	TCPApplicationRequestSent   *bool
-	TCPProbeResponse            []byte
-	TCPProbeTruncated           bool
-	TCPResponsePhase            string
-	TCPResponseTermination      string
-	TCPProbeError               string
-	TCPProbeTLS                 *targetHoneypotTLSObservation
-	Asset                       *targetHoneypotAssetContext
-	RelatedServices             []targetHoneypotLLMRelatedService
-	RelatedFacts                []targetHoneypotLLMRelatedFact
-	RelatedActivity             []targetHoneypotLLMRelatedActivity
+	TargetURL                    string
+	ObservedRedirectDestinations []string
+	RequestMethod                string
+	RequestHeaders               map[string]string
+	RequestBody                  string
+	ResponseStatus               int
+	ResponseHeaders              map[string][]string
+	ResponseHeadersTruncated     bool
+	ResponseBody                 []byte
+	ResponseBodyTruncated        bool
+	HTTPProbeAttempted           bool
+	HTTPProbeFailed              bool
+	HTTPAllowInvalidTLSCert      bool
+	TCPProbeAvailable            bool
+	TCPProbeKind                 string
+	TCPProbeApplicationProtocol  string
+	TCPApplicationRequestSent    *bool
+	TCPProbeResponse             []byte
+	TCPProbeTruncated            bool
+	TCPResponsePhase             string
+	TCPResponseTermination       string
+	TCPProbeError                string
+	TCPProbeTLS                  *targetHoneypotTLSObservation
+	Asset                        *targetHoneypotAssetContext
+	RelatedServices              []targetHoneypotLLMRelatedService
+	RelatedFacts                 []targetHoneypotLLMRelatedFact
+	RelatedActivity              []targetHoneypotLLMRelatedActivity
 }
 
 type targetHoneypotFactLock struct {
@@ -646,16 +648,20 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索置信度无效")
 	}
 	confidence := signal.Confidence
-	if !preserveHighConfidence && confidence == "high" {
+	if source != "detector" && !preserveHighConfidence && confidence == "high" {
 		confidence = "medium"
 	}
 	signal.Confidence = confidence
-	input := db.TaskTargetHoneypotInput{
-		TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
-		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
-		Source: source, Signal: signal.Signal, Confidence: confidence,
+	riskSignal := signal
+	if source == "detector" {
+		riskSignal = targetHoneypotDetectorRiskSignal(signal)
 	}
-	if signal.Signal == "service_observation" && confidence == "low" && (source == "worker" || source == "detector") {
+	input := db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: riskSignal.AssetID, IntentID: riskSignal.IntentID,
+		Port: riskSignal.Port, Scheme: riskSignal.Scheme, ApplicationProtocol: riskSignal.ApplicationProtocol,
+		Source: source, Signal: riskSignal.Signal, Confidence: riskSignal.Confidence,
+	}
+	if input.Signal == "service_observation" && input.Confidence == "low" && (source == "worker" || source == "detector") {
 		risk, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(input)
 		if err != nil {
 			return agent.TargetHoneypotReportResult{}, err
@@ -672,18 +678,6 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		}
 		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
 		return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
-	}
-	if preserveHighConfidence && source == "detector" && confidence == "high" {
-		result, err := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "high_confidence_"+signal.Signal)
-		if err != nil {
-			return agent.TargetHoneypotReportResult{}, err
-		}
-		report := targetHoneypotReportResult(result)
-		featureSignal := targetHoneypotFeatureSignalForRisk(signal, result.Risk)
-		if err := s.persistTargetHoneypotFeatureSnapshot(taskID, report.RiskID, source, featureSignal, evidence); err != nil {
-			log.Printf("[target-honeypot-features] task %d risk %d 保存特征快照失败: %v", taskID, report.RiskID, err)
-		}
-		return report, nil
 	}
 	decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 	if recordErr != nil {
@@ -1216,6 +1210,12 @@ func targetHoneypotReportResult(result *db.TaskTargetHoneypotIsolation) agent.Ta
 
 func corroboratesTargetHoneypotSignal(previous *db.TaskTargetHoneypot, current db.TaskTargetHoneypotInput) bool {
 	return db.CorroboratesTaskTargetHoneypotSignal(previous, current)
+}
+
+func targetHoneypotDetectorRiskSignal(signal agent.TargetHoneypotSignal) agent.TargetHoneypotSignal {
+	signal.Signal = "service_observation"
+	signal.Confidence = "low"
+	return signal
 }
 
 // targetHoneypotHTTPDetectionReporter attaches the unmodified HTTP exchange only

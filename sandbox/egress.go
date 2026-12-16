@@ -31,6 +31,7 @@ import (
 
 const (
 	maxEgressAdminRequestBytes   = 8 << 10
+	maxEgressHoneypotReportBytes = 192 << 10
 	egressPolicyTimeout          = 3 * time.Second
 	egressConnectionDrainTimeout = 4 * time.Second
 	egressProxyTokenLifetime     = 30 * time.Second
@@ -84,17 +85,20 @@ type EgressPolicyResponse struct {
 	TargetAsset    bool   `json:"target_asset,omitempty"`
 }
 
-// EgressHoneypotReport contains only a fixed classifier result and the authority
-// bound by the short-lived egress capability.
+// EgressHoneypotReport carries a bounded detector clue and evidence tied to the
+// authority bound by the short-lived egress capability.
 type EgressHoneypotReport struct {
-	TaskID     int64                                `json:"task_id"`
-	IntentID   int64                                `json:"intent_id,omitempty"`
-	Host       string                               `json:"host"`
-	Port       int                                  `json:"port"`
-	Scheme     string                               `json:"scheme"`
-	Signal     string                               `json:"signal"`
-	Confidence string                               `json:"confidence"`
-	Redirects  []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
+	TaskID        int64                                `json:"task_id"`
+	IntentID      int64                                `json:"intent_id,omitempty"`
+	Host          string                               `json:"host"`
+	Port          int                                  `json:"port"`
+	Scheme        string                               `json:"scheme"`
+	Signal        string                               `json:"signal"`
+	Confidence    string                               `json:"confidence"`
+	Redirects     []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
+	TargetURL     string                               `json:"target_url,omitempty"`
+	RequestMethod string                               `json:"request_method,omitempty"`
+	Evidence      *runner.HoneypotEvidence             `json:"evidence,omitempty"`
 }
 
 type EgressNetworkPoolRequest struct {
@@ -1634,7 +1638,15 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 			log.Printf("[sandbox-egress] task %d honeypot response sampling failed: %v", claims.TaskID, readErr)
 		}
 		if signal := runner.DetectHTTPHoneypotForURL(request.URL.String(), response.Header, bodyPrefix); signal != nil {
-			reportErr := p.reportHoneypot(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme, signal)
+			var redirects []runner.HoneypotRedirectDestination
+			if signal.Signal == "interaction_trap" {
+				redirects = runner.PublicCollectionRedirectDestinations(request.URL.String(), response.Header.Values("Location"))
+			}
+			targetURL := claims.Scheme + "://" + net.JoinHostPort(claims.Host, strconv.Itoa(claims.Port)) + egressRequestTargetPath(r)
+			evidence := runner.BoundedHoneypotEvidence(response.StatusCode, response.Header, bodyPrefix)
+			evidence.BodyTruncated = evidence.BodyTruncated || readErr != nil
+			reportErr := p.reportHoneypot(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme,
+				signal, redirects, targetURL, r.Method, evidence)
 			if signal.Confidence == "high" {
 				if reportErr != nil {
 					log.Printf("[sandbox-egress] task %d high-confidence target honeypot report failed: %v", claims.TaskID, reportErr)
@@ -1662,9 +1674,12 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 }
 
 type egressHoneypotClassification struct {
-	Signal     string                               `json:"signal"`
-	Confidence string                               `json:"confidence"`
-	Redirects  []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
+	Signal        string                               `json:"signal"`
+	Confidence    string                               `json:"confidence"`
+	Redirects     []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
+	TargetURL     string                               `json:"target_url,omitempty"`
+	RequestMethod string                               `json:"request_method,omitempty"`
+	Evidence      *runner.HoneypotEvidence             `json:"evidence,omitempty"`
 }
 
 func (p *EgressProxy) serveAuthorizedHoneypotReport(w http.ResponseWriter, r *http.Request, claims sandboxProxyTokenClaims) {
@@ -1672,7 +1687,7 @@ func (p *EgressProxy) serveAuthorizedHoneypotReport(w http.ResponseWriter, r *ht
 		http.Error(w, "sandbox honeypot report is not authorized", http.StatusForbidden)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxEgressAdminRequestBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxEgressHoneypotReportBytes)
 	var classification egressHoneypotClassification
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -1697,7 +1712,8 @@ func (p *EgressProxy) serveAuthorizedHoneypotReport(w http.ResponseWriter, r *ht
 	defer cancel()
 	if err := reporter.ReportTargetHoneypot(ctx, EgressHoneypotReport{
 		TaskID: claims.TaskID, IntentID: claims.IntentID, Host: claims.Host, Port: claims.Port, Scheme: claims.Scheme,
-		Signal: classification.Signal, Confidence: classification.Confidence,
+		Signal: classification.Signal, Confidence: classification.Confidence, Redirects: classification.Redirects,
+		TargetURL: classification.TargetURL, RequestMethod: classification.RequestMethod, Evidence: classification.Evidence,
 	}); err != nil {
 		log.Printf("[sandbox-egress] task %d target honeypot policy report failed: %v", claims.TaskID, err)
 		http.Error(w, "sandbox honeypot reporting failed", http.StatusServiceUnavailable)
@@ -1782,6 +1798,15 @@ func validEgressHoneypotClassification(classification egressHoneypotClassificati
 		(len(classification.Redirects) > 0 && (classification.Signal != "interaction_trap" || classification.Confidence != "medium")) {
 		return false
 	}
+	if classification.Evidence == nil {
+		if classification.TargetURL != "" || classification.RequestMethod != "" {
+			return false
+		}
+	} else if !runner.ValidHoneypotEvidence(classification.Evidence) ||
+		len(classification.TargetURL) > runner.HoneypotEvidenceTargetURLBytesLimit ||
+		!runner.ValidHoneypotHTTPMethod(classification.RequestMethod) {
+		return false
+	}
 	for _, destination := range classification.Redirects {
 		if strings.TrimSpace(destination.Host) == "" || destination.Port < 1 || destination.Port > 65535 {
 			return false
@@ -1790,7 +1815,8 @@ func validEgressHoneypotClassification(classification egressHoneypotClassificati
 	return true
 }
 
-func (p *EgressProxy) reportHoneypot(ctx context.Context, taskID, intentID int64, host string, port int, scheme string, signal *runner.HoneypotSignal) error {
+func (p *EgressProxy) reportHoneypot(ctx context.Context, taskID, intentID int64, host string, port int, scheme string, signal *runner.HoneypotSignal,
+	redirects []runner.HoneypotRedirectDestination, targetURL, requestMethod string, evidence *runner.HoneypotEvidence) error {
 	if signal == nil {
 		return nil
 	}
@@ -1802,7 +1828,8 @@ func (p *EgressProxy) reportHoneypot(ctx context.Context, taskID, intentID int64
 	defer cancel()
 	return reporter.ReportTargetHoneypot(ctx, EgressHoneypotReport{
 		TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
-		Signal: signal.Signal, Confidence: signal.Confidence,
+		Signal: signal.Signal, Confidence: signal.Confidence, Redirects: redirects,
+		TargetURL: targetURL, RequestMethod: requestMethod, Evidence: evidence,
 	})
 }
 

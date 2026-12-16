@@ -14,13 +14,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/honeypotrules"
 	"github.com/wpsec/ARTEX-local/notify"
+	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
-const maxSandboxEgressPolicyRequestBytes = 4 << 10
+const (
+	maxSandboxEgressPolicyRequestBytes  = 4 << 10
+	maxSandboxEgressHoneypotReportBytes = 192 << 10
+)
 
 func sandboxEgressPolicyRoute(path string) bool {
 	switch path {
@@ -244,7 +249,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxEgressPolicyRequestBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxEgressHoneypotReportBytes)
 	var report sandbox.EgressHoneypotReport
 	if err := decode(r, &report); err != nil {
 		writeErr(w, http.StatusBadRequest, "蜜罐检测结果无效")
@@ -256,6 +261,16 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	report.Host = host
+	redirectDestinations, err := targetHoneypotEgressRedirectsForEvidence(report.Redirects)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "蜜罐重定向证据无效")
+		return
+	}
+	responseEvidence, err := targetHoneypotEvidenceFromSandboxEgress(report)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "蜜罐 HTTP 响应证据无效")
+		return
+	}
 	task, ok := s.m.Task(strconv.FormatInt(report.TaskID, 10))
 	if !ok || task == nil || !task.AntiHoneypotEnabled {
 		writeErr(w, http.StatusConflict, "任务未启用蜜罐识别与规避")
@@ -289,34 +304,112 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	input := db.TaskTargetHoneypotInput{
-		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
-		Signal: report.Signal, Confidence: report.Confidence,
+	detection := agent.TargetHoneypotSignal{
+		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID,
+		Port: report.Port, Scheme: report.Scheme, Signal: report.Signal, Confidence: report.Confidence,
 	}
-	if input.Confidence == "high" {
-		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "high_confidence_"+input.Signal); err != nil {
-			writeTaskTargetHoneypotError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	decision, err := s.m.PG().RecordTaskTargetHoneypotWithDecision(input)
+	riskSignal := targetHoneypotDetectorRiskSignal(detection)
+	risk, created, err := s.m.PG().RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
+		TaskID: riskSignal.TaskID, IntentID: riskSignal.IntentID, AssetID: riskSignal.AssetID,
+		Port: riskSignal.Port, Scheme: riskSignal.Scheme, Source: "detector",
+		Signal: riskSignal.Signal, Confidence: riskSignal.Confidence,
+	})
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
-	if decision.Changed {
+	if risk == nil {
+		writeTaskTargetHoneypotError(w, errors.New("服务观察未生成蜜罐探测候选"))
+		return
+	}
+	if created {
 		task.Notify()
 	}
-	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, nil)
+	var evidence *targetHoneypotAssessmentEvidence
+	if responseEvidence == nil {
+		evidence = &targetHoneypotAssessmentEvidence{ObservedRedirectDestinations: redirectDestinations}
+	} else {
+		responseEvidence.ObservedRedirectDestinations = redirectDestinations
+		evidence = responseEvidence
+	}
+	featureSignal := targetHoneypotFeatureSignalForRisk(detection, risk)
+	if err := s.persistTargetHoneypotFeatureSnapshot(report.TaskID, risk.ID, "detector", featureSignal, evidence); err != nil {
+		log.Printf("[target-honeypot-features] task %d risk %d 保存沙箱 egress 特征快照失败: %v", report.TaskID, risk.ID, err)
+	}
+	s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func validSandboxEgressHoneypotReport(report sandbox.EgressHoneypotReport) bool {
 	validSignal := report.Signal == "deception_fingerprint" || report.Signal == "interaction_trap" || report.Signal == "malicious_file_delivery" || report.Signal == "inconsistent_service"
 	validConfidence := report.Confidence == "low" || report.Confidence == "medium" || report.Confidence == "high"
-	return validSignal && validConfidence
+	if !validSignal || !validConfidence || len(report.Redirects) > 8 ||
+		(len(report.Redirects) > 0 && (report.Signal != "interaction_trap" || report.Confidence != "medium")) {
+		return false
+	}
+	if report.Evidence == nil {
+		if report.TargetURL != "" || report.RequestMethod != "" {
+			return false
+		}
+	} else if !runner.ValidHoneypotEvidence(report.Evidence) ||
+		len(report.TargetURL) > runner.HoneypotEvidenceTargetURLBytesLimit ||
+		!runner.ValidHoneypotHTTPMethod(report.RequestMethod) {
+		return false
+	}
+	for _, destination := range report.Redirects {
+		if strings.TrimSpace(destination.Host) == "" || destination.Port < 1 || destination.Port > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+func targetHoneypotEvidenceFromSandboxEgress(report sandbox.EgressHoneypotReport) (*targetHoneypotAssessmentEvidence, error) {
+	if report.Evidence == nil {
+		return nil, nil
+	}
+	target, err := url.Parse(report.TargetURL)
+	if err != nil || target == nil || target.User != nil || target.Fragment != "" || target.RawQuery != "" ||
+		target.Scheme != report.Scheme || target.Hostname() == "" {
+		return nil, errors.New("HTTP 请求定位信息无效")
+	}
+	host, err := normalizeSandboxEgressHost(target.Hostname())
+	expectedHost, expectedHostErr := normalizeSandboxEgressHost(report.Host)
+	port, portErr := strconv.Atoi(target.Port())
+	if err != nil || expectedHostErr != nil || portErr != nil || host != expectedHost || port != report.Port {
+		return nil, errors.New("HTTP 请求 authority 与出口授权不匹配")
+	}
+	return &targetHoneypotAssessmentEvidence{
+		TargetURL:                target.String(),
+		RequestMethod:            report.RequestMethod,
+		ResponseStatus:           report.Evidence.Status,
+		ResponseHeaders:          report.Evidence.Headers,
+		ResponseHeadersTruncated: report.Evidence.HeadersTruncated,
+		ResponseBody:             append([]byte(nil), report.Evidence.Body...),
+		ResponseBodyTruncated:    report.Evidence.BodyTruncated,
+		HTTPProbeAttempted:       true,
+	}, nil
+}
+
+func targetHoneypotEgressRedirectsForEvidence(destinations []runner.HoneypotRedirectDestination) ([]string, error) {
+	if len(destinations) > 8 {
+		return nil, errors.New("重定向证据数量超限")
+	}
+	seen := make(map[string]struct{}, len(destinations))
+	result := make([]string, 0, len(destinations))
+	for _, destination := range destinations {
+		host, err := normalizeSandboxEgressHost(destination.Host)
+		if err != nil || destination.Port < 1 || destination.Port > 65535 {
+			return nil, errors.New("重定向目标无效")
+		}
+		endpoint := net.JoinHostPort(host, strconv.Itoa(destination.Port))
+		if _, duplicate := seen[endpoint]; duplicate {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		result = append(result, endpoint)
+	}
+	return result, nil
 }
 
 func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Request) {

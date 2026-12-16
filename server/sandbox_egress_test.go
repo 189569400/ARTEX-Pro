@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
@@ -108,6 +109,63 @@ func TestValidSandboxEgressHoneypotReportKeepsLowRulesReviewOnly(t *testing.T) {
 	maliciousFile.Confidence = "high"
 	if !validSandboxEgressHoneypotReport(maliciousFile) {
 		t.Fatal("malicious-file delivery signal was rejected")
+	}
+}
+
+func TestSandboxEgressResponseEvidenceIsBoundToAuthorizedAuthority(t *testing.T) {
+	report := sandbox.EgressHoneypotReport{
+		Host: "target.example.test", Port: 8080, Scheme: "http", Signal: "deception_fingerprint", Confidence: "high",
+		TargetURL: "http://target.example.test:8080/api/login", RequestMethod: http.MethodGet,
+		Evidence: &runner.HoneypotEvidence{
+			Status: http.StatusOK, Headers: map[string][]string{"Content-Type": {"text/html"}},
+			HeadersTruncated: true, Body: []byte("<form>"), BodyTruncated: true,
+		},
+	}
+	if !validSandboxEgressHoneypotReport(report) {
+		t.Fatal("valid bounded HTTP evidence was rejected")
+	}
+	evidence, err := targetHoneypotEvidenceFromSandboxEgress(report)
+	if err != nil || evidence == nil || evidence.TargetURL != report.TargetURL || evidence.RequestMethod != http.MethodGet ||
+		evidence.ResponseStatus != http.StatusOK || !evidence.ResponseHeadersTruncated || !evidence.ResponseBodyTruncated {
+		t.Fatalf("HTTP evidence was not mapped into the assessment: evidence=%+v err=%v", evidence, err)
+	}
+	caseVariantHost := report
+	caseVariantHost.Host = "Target.Example.Test."
+	if _, err := targetHoneypotEvidenceFromSandboxEgress(caseVariantHost); err != nil {
+		t.Fatalf("normalized authority spelling was rejected: %v", err)
+	}
+
+	for _, targetURL := range []string{
+		"http://other.example.test:8080/api/login",
+		"http://target.example.test:8081/api/login",
+		"http://target.example.test:8080/api/login?token=secret",
+		"http://user:pass@target.example.test:8080/api/login",
+	} {
+		invalid := report
+		invalid.TargetURL = targetURL
+		if _, err := targetHoneypotEvidenceFromSandboxEgress(invalid); err == nil {
+			t.Errorf("unbound HTTP authority was accepted: %s", targetURL)
+		}
+	}
+}
+
+func TestTargetHoneypotEgressRedirectEvidenceIsNormalizedAndBounded(t *testing.T) {
+	destinations, err := targetHoneypotEgressRedirectsForEvidence([]runner.HoneypotRedirectDestination{
+		{Host: "Collector.Example.Test.", Port: 443},
+		{Host: "collector.example.test", Port: 443},
+	})
+	if err != nil || len(destinations) != 1 || destinations[0] != "collector.example.test:443" {
+		t.Fatalf("redirect evidence=%v, err=%v", destinations, err)
+	}
+	if _, err := targetHoneypotEgressRedirectsForEvidence([]runner.HoneypotRedirectDestination{{Host: "bad/path", Port: 443}}); err == nil {
+		t.Fatal("invalid redirect host was accepted")
+	}
+	tooMany := make([]runner.HoneypotRedirectDestination, 9)
+	for i := range tooMany {
+		tooMany[i] = runner.HoneypotRedirectDestination{Host: "collector.example.test", Port: 443 + i}
+	}
+	if _, err := targetHoneypotEgressRedirectsForEvidence(tooMany); err == nil {
+		t.Fatal("more than eight redirect destinations were accepted")
 	}
 }
 

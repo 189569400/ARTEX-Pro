@@ -13,6 +13,23 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
+func TestTargetHoneypotDetectorRiskSignalUsesReviewOnlyObservation(t *testing.T) {
+	for _, original := range []agent.TargetHoneypotSignal{
+		{TaskID: 3, IntentID: 4, AssetID: 5, Port: 443, Scheme: "https", Signal: "deception_fingerprint", Confidence: "low"},
+		{TaskID: 3, IntentID: 4, AssetID: 5, Port: 8080, Scheme: "http", Signal: "interaction_trap", Confidence: "medium"},
+		{TaskID: 3, IntentID: 4, AssetID: 5, Port: 9443, Scheme: "https", Signal: "malicious_file_delivery", Confidence: "high"},
+	} {
+		got := targetHoneypotDetectorRiskSignal(original)
+		if got.Signal != "service_observation" || got.Confidence != "low" {
+			t.Fatalf("detector risk signal=%+v, want service_observation/low", got)
+		}
+		if got.TaskID != original.TaskID || got.IntentID != original.IntentID || got.AssetID != original.AssetID ||
+			got.Port != original.Port || got.Scheme != original.Scheme {
+			t.Fatalf("detector risk signal lost endpoint context: %+v", got)
+		}
+	}
+}
+
 func TestTaskTargetHoneypotReadErrorIncludesReadStage(t *testing.T) {
 	response := httptest.NewRecorder()
 	writeTaskTargetHoneypotReadError(response, errors.New("database unavailable"), "线索列表")

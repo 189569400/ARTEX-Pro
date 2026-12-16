@@ -396,6 +396,64 @@ func targetHoneypotFeatureHTTPBodyForTest(t *testing.T, contentType, body string
 	return snapshot
 }
 
+func TestTargetHoneypotRedirectEvidenceReachesAssessmentAndReusableFeatures(t *testing.T) {
+	port := 8080
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http",
+		Signal: "service_observation", Confidence: "low",
+	}
+	destinations := []string{"collector.example.test:443", "forms.example.test:8443"}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		ObservedRedirectDestinations: destinations,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(summary.ObservedRedirectDestinations, destinations) {
+		t.Fatalf("LLM redirect destinations=%v, want %v", summary.ObservedRedirectDestinations, destinations)
+	}
+	evidence, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary)
+	if err != nil || !available || !reflect.DeepEqual(evidence.ObservedRedirectDestinations, destinations) {
+		t.Fatalf("reconstructed redirect evidence=%+v, available=%v, err=%v", evidence, available, err)
+	}
+	snapshot := targetHoneypotFeatureSnapshotFromSummary(summary)
+	if snapshot == nil || !reflect.DeepEqual(snapshot.RedirectDestinationsSHA256, targetHoneypotFeatureStringHashes(destinations)) {
+		t.Fatalf("redirect feature snapshot=%+v", snapshot)
+	}
+	previous := *snapshot
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(*snapshot, previous)
+	if score < 2 || !containsTestString(kinds, "http.redirect_destination_match") {
+		t.Fatalf("matching redirect destinations were not reusable features: kinds=%v score=%d", kinds, score)
+	}
+	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.redirect_destination_match"}) {
+		t.Fatal("redirect destination similarity alone qualified as a reviewed-case anchor")
+	}
+
+	invalid := summary
+	invalid.ObservedRedirectDestinations = []string{"collector.example.test/not-a-port"}
+	if err := validateTargetHoneypotLLMSummary(invalid); err == nil {
+		t.Fatal("invalid redirect endpoint was accepted in LLM assessment input")
+	}
+}
+
+func TestTargetHoneypotResponseHeaderTruncationReachesLLMAssessment(t *testing.T) {
+	port := 8080
+	risk := &db.TaskTargetHoneypot{ID: 1, TaskID: 2, Port: &port, Scheme: "http", Signal: "service_observation", Confidence: "low"}
+	evidence := &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://target.example.test:8080/login", RequestMethod: "GET", ResponseStatus: 200,
+		ResponseHeaders: map[string][]string{"Content-Type": {"text/html"}}, ResponseHeadersTruncated: true,
+		ResponseBody: []byte("<form>"), HTTPProbeAttempted: true,
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, evidence)
+	if err != nil || !summary.ResponseHeadersTruncated {
+		t.Fatalf("LLM summary lost response header truncation: summary=%+v err=%v", summary, err)
+	}
+	reconstructed, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary)
+	if err != nil || !available || reconstructed == nil || !reconstructed.ResponseHeadersTruncated {
+		t.Fatalf("reconstructed evidence lost response header truncation: evidence=%+v available=%v err=%v", reconstructed, available, err)
+	}
+}
+
 func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	t.Parallel()
 	port := 10000
@@ -952,8 +1010,8 @@ func TestTargetHoneypotTCPResponseTerminationIsWeakAndContextBound(t *testing.T)
 
 func TestTargetHoneypotPromptDocumentsTCPFeatureLimits(t *testing.T) {
 	t.Parallel()
-	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem + "\n" + targetHoneypotLLMFeatureV12System
-	for _, expected := range []string{"v1 至 v12", "v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
+	prompt := targetHoneypotLLMSystem + "\n" + targetHoneypotLLMRelatedEndpointBehaviorSystem + "\n" + targetHoneypotLLMTCPReadOutcomeSystem + "\n" + targetHoneypotLLMFeatureV12System + "\n" + targetHoneypotLLMFeatureV13System
+	for _, expected := range []string{"v1 至 v13", "v12 起，跨任务 TCP 响应指纹和形态比较还要求双方 tcp_probe_application_protocol 相同", "observed_redirect_destinations 是从 HTTP Location 头提取", "本次检测不会因该字段跟随或访问", "v13 起记录这些目的地的哈希", "http.redirect_destination_match", "http.response_header_value_shape_match", "http.response_text_shape_match", "tcp.response_shape_match", "tcp.response_short_text_shape_match", "tcp.response_termination_match", "tcp_response_phase", "双方阶段均已知且相同", "权重为 1", "弱相似度", "仅用于挑选参考样例"} {
 		if !strings.Contains(prompt, expected) {
 			t.Errorf("honeypot assessment prompt does not describe %q", expected)
 		}

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,65 @@ func TestEgressAcceptsMaliciousFileDeliverySignals(t *testing.T) {
 				t.Fatalf("honeypot report was not forwarded: %+v", policy.honeypots)
 			}
 		})
+	}
+}
+
+func TestEgressHoneypotReportForwardsRedirectDestinations(t *testing.T) {
+	policy := &fakeEgressPolicy{}
+	proxy := newTestEgressProxy(t, policy)
+	request := httptest.NewRequest(http.MethodPost, "/v1/honeypot", strings.NewReader(
+		`{"signal":"interaction_trap","confidence":"medium","redirects":[{"host":"collector.example.test","port":443}],"target_url":"http://192.0.2.10:80/login","request_method":"GET","evidence":{"status":200,"headers":{"Content-Type":["text/html"],"Location":["https://collector.example.test/login"]},"body":"PGZvcm0+","body_truncated":false}}`,
+	))
+	response := httptest.NewRecorder()
+	proxy.serveAuthorizedHoneypotReport(response, request, sandboxProxyTokenClaims{
+		TaskID: 42, IntentID: 9, Host: "192.0.2.10", Port: 80, Scheme: "http", DetectHoneypot: true,
+	})
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("honeypot report status = %d, body=%s", response.Code, response.Body.String())
+	}
+	if len(policy.honeypots) != 1 || len(policy.honeypots[0].Redirects) != 1 ||
+		policy.honeypots[0].Redirects[0] != (runner.HoneypotRedirectDestination{Host: "collector.example.test", Port: 443}) {
+		t.Fatalf("redirect evidence was not forwarded: %+v", policy.honeypots)
+	}
+	report := policy.honeypots[0]
+	if report.TargetURL != "http://192.0.2.10:80/login" || report.RequestMethod != http.MethodGet || report.Evidence == nil ||
+		report.Evidence.Status != http.StatusOK || string(report.Evidence.Body) != "<form>" ||
+		len(report.Evidence.Headers["Content-Type"]) != 1 || report.Evidence.Headers["Content-Type"][0] != "text/html" {
+		t.Fatalf("bounded HTTP response evidence was not forwarded: %+v", report)
+	}
+}
+
+func TestEgressBlocksHighConfidenceResponseAndReportsBoundedOriginalEvidence(t *testing.T) {
+	body := []byte{
+		0x80, 0x04, 0x95, 0x20, 0, 0, 0, 0, 0, 0, 0,
+		0x8c, 0x08, 'b', 'u', 'i', 'l', 't', 'i', 'n', 's', 0x94,
+		0x8c, 0x04, 'e', 'x', 'e', 'c', 0x94, 0x93, 0x94,
+		0x8c, 0x04, 'p', 'a', 's', 's', 0x94, 0x85, 0x94, 'R', 0x94, '.',
+	}
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true, DetectHoneypot: true}}
+	proxy := newTestEgressProxy(t, policy)
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nX-Trace: upstream\r\n\r\n", len(body))
+		_, _ = conn.Write(body)
+	}}
+	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/debug/result.pickle?token=not-forwarded", nil)
+	request.Host = "allowed.example.test"
+	response := httptest.NewRecorder()
+	proxy.serveAuthorizedHTTP(response, request, sandboxProxyTokenClaims{
+		TaskID: 42, IntentID: 9, Host: "allowed.example.test", Port: 80, Scheme: "http", Method: http.MethodGet,
+		HTTPHost: "allowed.example.test", DetectHoneypot: true,
+	}, func() bool { return true })
+	if response.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("high-confidence response status=%d body=%q", response.Code, response.Body.String())
+	}
+	if len(policy.honeypots) != 1 {
+		t.Fatalf("honeypot reports=%+v", policy.honeypots)
+	}
+	report := policy.honeypots[0]
+	if report.TargetURL != "http://allowed.example.test:80/debug/result.pickle" || report.RequestMethod != http.MethodGet ||
+		report.Evidence == nil || report.Evidence.Status != http.StatusOK || !bytes.Equal(report.Evidence.Body, body) ||
+		len(report.Evidence.Headers["X-Trace"]) != 1 || report.Evidence.Headers["X-Trace"][0] != "upstream" {
+		t.Fatalf("original response evidence was not bounded and forwarded: %+v", report)
 	}
 }
 

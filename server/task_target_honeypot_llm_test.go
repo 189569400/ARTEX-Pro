@@ -2316,7 +2316,7 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 13 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 14 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[0].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[0].System[4] != targetHoneypotLLMRelatedActivitySystem ||
@@ -2325,10 +2325,11 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[0].System[7] != targetHoneypotLLMRelatedEndpointBehaviorSystem ||
 		provider.requests[0].System[8] != targetHoneypotLLMTCPReadOutcomeSystem ||
 		provider.requests[0].System[9] != targetHoneypotLLMFeatureV12System ||
-		provider.requests[0].System[10] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[0].System[11] != targetHoneypotLLMIPAssetSystem ||
-		provider.requests[0].System[12] != targetHoneypotLLMToolSystem ||
-		len(provider.requests[1].System) != 13 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[0].System[10] != targetHoneypotLLMFeatureV13System ||
+		provider.requests[0].System[11] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[0].System[12] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[0].System[13] != targetHoneypotLLMToolSystem ||
+		len(provider.requests[1].System) != 14 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[1].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[1].System[4] != targetHoneypotLLMRelatedActivitySystem ||
 		provider.requests[1].System[5] != targetHoneypotLLMActivityEndpointSystem ||
@@ -2336,9 +2337,10 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[1].System[7] != targetHoneypotLLMRelatedEndpointBehaviorSystem ||
 		provider.requests[1].System[8] != targetHoneypotLLMTCPReadOutcomeSystem ||
 		provider.requests[1].System[9] != targetHoneypotLLMFeatureV12System ||
-		provider.requests[1].System[10] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[1].System[11] != targetHoneypotLLMIPAssetSystem ||
-		provider.requests[1].System[12] != targetHoneypotLLMTextFormatRetrySystem ||
+		provider.requests[1].System[10] != targetHoneypotLLMFeatureV13System ||
+		provider.requests[1].System[11] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[1].System[12] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[1].System[13] != targetHoneypotLLMTextFormatRetrySystem ||
 		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 0 ||
 		len(provider.requests[1].Messages) != 2 ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() ||

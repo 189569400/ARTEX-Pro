@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion          = "v12"
-	targetHoneypotFeatureSchemaVersion    = 12
+	targetHoneypotFeatureVersion          = "v13"
+	targetHoneypotFeatureSchemaVersion    = 13
 	targetHoneypotFeatureHashByteLimit    = 64 << 10
 	targetHoneypotTCPResponseShapeLimit   = 8 << 10
 	targetHoneypotFeatureHeaderLimit      = 64
@@ -37,14 +37,15 @@ const (
 )
 
 type targetHoneypotFeatureVector struct {
-	SchemaVersion int                                 `json:"schema_version"`
-	Source        string                              `json:"source"`
-	Signal        string                              `json:"signal"`
-	Confidence    string                              `json:"confidence"`
-	Endpoint      targetHoneypotFeatureEndpoint       `json:"endpoint"`
-	HTTP          *targetHoneypotHTTPFeatureSnapshot  `json:"http,omitempty"`
-	TCP           *targetHoneypotTCPFeatureSnapshot   `json:"tcp,omitempty"`
-	Asset         *targetHoneypotAssetFeatureSnapshot `json:"asset,omitempty"`
+	SchemaVersion              int                                 `json:"schema_version"`
+	Source                     string                              `json:"source"`
+	Signal                     string                              `json:"signal"`
+	Confidence                 string                              `json:"confidence"`
+	Endpoint                   targetHoneypotFeatureEndpoint       `json:"endpoint"`
+	RedirectDestinationsSHA256 []string                            `json:"redirect_destinations_sha256,omitempty"`
+	HTTP                       *targetHoneypotHTTPFeatureSnapshot  `json:"http,omitempty"`
+	TCP                        *targetHoneypotTCPFeatureSnapshot   `json:"tcp,omitempty"`
+	Asset                      *targetHoneypotAssetFeatureSnapshot `json:"asset,omitempty"`
 }
 
 type targetHoneypotFeatureEndpoint struct {
@@ -159,6 +160,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 	if evidence, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary); err == nil && available {
 		snapshot.HTTP = targetHoneypotHTTPFeatures(evidence)
 		snapshot.TCP = targetHoneypotTCPFeatures(evidence)
+		snapshot.RedirectDestinationsSHA256 = targetHoneypotFeatureStringHashes(evidence.ObservedRedirectDestinations)
 	} else if err == nil && summary.TCPProbeAvailable && validTargetHoneypotTCPResponseTermination(summary.TCPResponseTermination) {
 		snapshot.TCP = &targetHoneypotTCPFeatureSnapshot{
 			Available: true, ProbeKind: targetHoneypotFeatureSafeToken(summary.TCPProbeKind, 64),
@@ -180,7 +182,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 			TechnologiesSHA256: targetHoneypotFeatureStringHashes(summary.Technologies),
 		}
 	}
-	if snapshot.HTTP == nil && snapshot.TCP == nil && snapshot.Asset == nil && summary.ApplicationProtocol == "" {
+	if snapshot.HTTP == nil && snapshot.TCP == nil && snapshot.Asset == nil && len(snapshot.RedirectDestinationsSHA256) == 0 && summary.ApplicationProtocol == "" {
 		return nil
 	}
 	return snapshot
@@ -203,6 +205,8 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 	previousProtocol := strings.ToLower(strings.TrimSpace(previous.Endpoint.ApplicationProtocol))
 	add(currentProtocol != "" && currentProtocol == previousProtocol,
 		"endpoint.application_protocol_match", 2)
+	add(targetHoneypotFeatureHashListsOverlap(current.RedirectDestinationsSHA256, previous.RedirectDestinationsSHA256),
+		"http.redirect_destination_match", 2)
 	if left, right := current.HTTP, previous.HTTP; left != nil && right != nil {
 		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
 		structureMatch := targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256)
@@ -520,6 +524,7 @@ func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 func validTargetHoneypotFeatureMatchKind(value string) bool {
 	switch value {
 	case "endpoint.application_protocol_match", "endpoint.transport_match",
+		"http.redirect_destination_match",
 		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_body_structure_similar", "http.response_text_shape_match", "http.response_header_shape_similar", "http.response_header_value_shape_match", "http.set_cookie_shape_match", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
@@ -581,6 +586,7 @@ func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSig
 		},
 	}
 	if evidence != nil {
+		snapshot.RedirectDestinationsSHA256 = targetHoneypotFeatureStringHashes(evidence.ObservedRedirectDestinations)
 		if features := targetHoneypotHTTPFeatures(evidence); features != nil {
 			snapshot.HTTP = features
 		}

@@ -57,10 +57,11 @@ type HTTPResponse struct {
 // HoneypotEvidence carries the original HTTP response bytes to the control
 // plane when a fixed Runner rule finds a honeypot clue.
 type HoneypotEvidence struct {
-	Status        int                 `json:"status"`
-	Headers       map[string][]string `json:"headers"`
-	Body          []byte              `json:"body"`
-	BodyTruncated bool                `json:"body_truncated"`
+	Status           int                 `json:"status"`
+	Headers          map[string][]string `json:"headers"`
+	HeadersTruncated bool                `json:"headers_truncated,omitempty"`
+	Body             []byte              `json:"body"`
+	BodyTruncated    bool                `json:"body_truncated"`
 }
 
 func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {

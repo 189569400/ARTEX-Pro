@@ -3,10 +3,32 @@ package runner
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestBoundedHoneypotEvidenceLimitsResponseSamples(t *testing.T) {
+	headers := make(http.Header)
+	for i := 0; i < HoneypotEvidenceHeaderLimit+2; i++ {
+		headers.Set(fmt.Sprintf("X-Fixture-%02d", i), strings.Repeat("v", HoneypotEvidenceHeaderValueBytesLimit+1))
+	}
+	body := bytes.Repeat([]byte("b"), HoneypotBodyScanLimit+1)
+	evidence := BoundedHoneypotEvidence(http.StatusOK, headers, body)
+	if !ValidHoneypotEvidence(evidence) {
+		t.Fatalf("bounded evidence rejected: %+v", evidence)
+	}
+	if len(evidence.Body) != HoneypotBodyScanLimit || !evidence.BodyTruncated || !evidence.HeadersTruncated ||
+		len(evidence.Headers) > HoneypotEvidenceHeaderLimit {
+		t.Fatalf("response evidence was not bounded with truncation markers: body=%d headers=%d evidence=%+v",
+			len(evidence.Body), len(evidence.Headers), evidence)
+	}
+	if !ValidHoneypotHTTPMethod("GET") || !ValidHoneypotHTTPMethod("custom-method") || ValidHoneypotHTTPMethod("GET /admin") {
+		t.Fatal("HTTP request method validation did not reject an invalid token")
+	}
+}
 
 func TestDetectHTTPHoneypot(t *testing.T) {
 	t.Parallel()
