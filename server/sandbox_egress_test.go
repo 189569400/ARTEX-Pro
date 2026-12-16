@@ -273,8 +273,13 @@ func TestSandboxEgressEnforcesTaskPortScopeForAssetsAndAuthorizedScopes(t *testi
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTaskWithOptions("范围靶场", "授权端口：80,443。", db.TaskCreateOptions{})
+	task, err := m.CreateTaskWithOptions("范围靶场", "授权端口：80,443。", db.TaskCreateOptions{RequirePortExtraction: true})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SavePortScope(t.Context(), db.TaskPortScope{
+		State: "restricted", Allow: []string{"80", "443"}, Deny: []string{},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	taskID, err := parseTaskID(task.ID)

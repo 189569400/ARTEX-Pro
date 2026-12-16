@@ -104,7 +104,8 @@ func (s *ExplorationStore) SavePortScope(ctx context.Context, scope TaskPortScop
 		return err
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE tasks SET port_scope=$2::jsonb
-WHERE exploration_id=$1 AND deleted_at IS NULL AND port_scope->>'state'='pending'`, s.expID, string(raw))
+WHERE exploration_id=$1 AND deleted_at IS NULL
+  AND (port_scope IS NULL OR port_scope->>'state'='pending')`, s.expID, string(raw))
 	if err != nil {
 		return err
 	}
@@ -120,26 +121,32 @@ WHERE exploration_id=$1 AND deleted_at IS NULL AND port_scope->>'state'='pending
 
 func (s *ExplorationStore) PortScopePending() (bool, error) {
 	var pending bool
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL AND port_scope->>'state'='pending')`, s.expID).Scan(&pending)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL
+  AND (port_scope IS NULL OR port_scope->>'state'='pending'))`, s.expID).Scan(&pending)
 	return pending, err
 }
 
-func effectivePortPolicy(raw []byte, description, goal string, rows []Constraint) (TaskPortPolicy, error) {
+func pendingTaskPortPolicy() TaskPortPolicy {
+	return TaskPortPolicy{pending: true, restricted: true, hasAllowed: true}
+}
+
+func effectivePortPolicy(raw []byte, rows []Constraint) (TaskPortPolicy, error) {
 	var p TaskPortPolicy
-	var err error
 	if len(raw) == 0 {
-		p, err = parseTaskPortPolicy(description, goal)
+		return pendingTaskPortPolicy(), nil
 	} else {
 		var scope TaskPortScope
-		if err = json.Unmarshal(raw, &scope); err == nil {
-			if scope.State == "pending" {
-				return TaskPortPolicy{pending: true, restricted: true, hasAllowed: true}, nil
-			}
-			p, err = scope.policy()
+		if err := json.Unmarshal(raw, &scope); err != nil {
+			return TaskPortPolicy{}, err
 		}
-	}
-	if err != nil {
-		return TaskPortPolicy{}, err
+		if scope.State == "pending" {
+			return pendingTaskPortPolicy(), nil
+		}
+		var err error
+		p, err = scope.policy()
+		if err != nil {
+			return TaskPortPolicy{}, err
+		}
 	}
 	for _, c := range rows {
 		if c.Enforcement != ConstraintTargetPort {

@@ -252,6 +252,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		id := opts.LLMProfileIDs[0]
 		active = &id
 	}
+	portScope := `{"state":"none","allow":[],"deny":[]}`
+	if opts.RequirePortExtraction {
+		portScope = `{"state":"pending"}`
+	}
 	t := &Task{
 		WorkspaceKey: workspaceKey,
 		Name:         opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
@@ -265,16 +269,11 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		RunWindow: window,
 	}
 	if err := tx.QueryRow(`
-	INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, token_limit, plan_heartbeat_seconds, coverage_enabled, anti_honeypot_enabled, cyberspace_provider_ids, workspace_key)
-	VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12::text[],$13)
-	RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.TokenLimit, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AntiHoneypotEnabled, opts.CyberspaceProviderIDs, workspaceKey).
+	INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, token_limit, plan_heartbeat_seconds, coverage_enabled, anti_honeypot_enabled, cyberspace_provider_ids, workspace_key, port_scope)
+	VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12::text[],$13,$14::jsonb)
+	RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.TokenLimit, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AntiHoneypotEnabled, opts.CyberspaceProviderIDs, workspaceKey, portScope).
 		Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
-	}
-	if opts.RequirePortExtraction {
-		if _, err := tx.Exec(`UPDATE tasks SET port_scope='{"state":"pending"}'::jsonb WHERE id=$1`, t.ID); err != nil {
-			return nil, err
-		}
 	}
 	if window != nil {
 		data, err := json.Marshal(window)

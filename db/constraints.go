@@ -53,14 +53,15 @@ func (s *ExplorationStore) ConstraintsWithPolicy() ([]Constraint, TaskPortPolicy
 		return nil, TaskPortPolicy{}, err
 	}
 	var scope []byte
-	var description, goal string
-	err = s.db.QueryRow(`SELECT port_scope, CASE WHEN port_scope IS NULL THEN COALESCE(description,'') ELSE '' END,
- CASE WHEN port_scope IS NULL THEN COALESCE(goal,'') ELSE '' END FROM tasks
-WHERE exploration_id=$1 AND deleted_at IS NULL`, s.expID).Scan(&scope, &description, &goal)
+	err = s.db.QueryRow(`SELECT port_scope FROM tasks
+WHERE exploration_id=$1 AND deleted_at IS NULL`, s.expID).Scan(&scope)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return rows, TaskPortPolicy{}, err
 	}
-	policy, err := effectivePortPolicy(scope, description, goal, rows)
+	if errors.Is(err, sql.ErrNoRows) {
+		scope = []byte(`{"state":"none","allow":[],"deny":[]}`)
+	}
+	policy, err := effectivePortPolicy(scope, rows)
 	return rows, policy, err
 }
 

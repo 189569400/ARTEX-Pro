@@ -33,7 +33,7 @@ func TestStructuredPortScopeRejectsAmbiguity(t *testing.T) {
 }
 
 func TestStructuredPortScopeCombinesRules(t *testing.T) {
-	pending, err := effectivePortPolicy([]byte(`{"state":"pending"}`), "", "", nil)
+	pending, err := effectivePortPolicy([]byte(`{"state":"pending"}`), nil)
 	if err != nil || !pending.Pending() || pending.Allows(80) || !pending.Explicit() {
 		t.Fatalf("pending not enforced: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestStructuredPortScopeCombinesRules(t *testing.T) {
 		{Kind: "deny", Text: "8003", Enforcement: ConstraintTargetPort},
 		{Kind: "deny", Text: "8001", Enforcement: ConstraintAI},
 	}
-	p, err := effectivePortPolicy(raw, "允许端口：1。", "排除端口：8002。", rules)
+	p, err := effectivePortPolicy(raw, rules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +96,14 @@ func TestPortConstraintSnapshotAndManualEdits(t *testing.T) {
 		}
 	}
 	check(false, false)
+	if _, err := d.Exec(`UPDATE tasks SET port_scope=NULL WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.PortScopePending()
+	if err != nil || !pending {
+		t.Fatalf("legacy NULL scope pending=%v err=%v", pending, err)
+	}
+	check(false, false)
 	scope := TaskPortScope{State: "restricted", Allow: []string{"80", "443"}, Deny: []string{}}
 	if err := store.SavePortScope(t.Context(), scope); err != nil {
 		t.Fatal(err)
@@ -123,6 +131,28 @@ func TestPortConstraintSnapshotAndManualEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(true, true)
+}
+
+func TestTaskCreationPersistsUnrestrictedPortScope(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("无端口限制", "普通本地任务", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	}()
+	policy, err := d.TaskPortPolicy(task.ID)
+	if err != nil || policy.Pending() || policy.Explicit() || !policy.Allows(80) {
+		t.Fatalf("unrestricted policy=%+v err=%v", policy, err)
+	}
+	pending, err := d.Exploration(task.ExplorationID).PortScopePending()
+	if err != nil || pending {
+		t.Fatalf("unrestricted scope pending=%v err=%v", pending, err)
+	}
 }
 
 func TestTaskAuditGroupingBeforePagination(t *testing.T) {

@@ -12,8 +12,15 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 			t.Errorf("close test database: %v", err)
 		}
 	})
-	task, err := d.CreateTaskWithOptions("显式端口范围", "授权端口：80,443。", TaskCreateOptions{AntiHoneypotEnabled: true})
+	task, err := d.CreateTaskWithOptions("显式端口范围", "授权端口：80,443。", TaskCreateOptions{
+		AntiHoneypotEnabled: true, RequirePortExtraction: true,
+	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Exploration(task.ExplorationID).SavePortScope(t.Context(), TaskPortScope{
+		State: "restricted", Allow: []string{"80", "443"}, Deny: []string{},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ip := "198.18.250.231"
@@ -56,6 +63,9 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 		RETURNING id`, task.ID, assetID, intentID).Scan(&legacyRiskID); err != nil {
 		t.Fatalf("insert legacy out-of-scope candidate: %v", err)
 	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET signal='interaction_trap' WHERE id=$1`, legacyRiskID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`
 		INSERT INTO task_target_honeypots(task_id,asset_id,intent_id,source,signal,confidence,target_port,target_scheme,application_protocol,probe_status)
 		VALUES($1,$2,$3,'worker','service_observation','low',0,'unknown','','pending')`, task.ID, assetID, intentID); err != nil {
@@ -86,7 +96,7 @@ func TestTaskPortScopeFiltersHoneypotProbeCandidatesAndLegacyRisks(t *testing.T)
 			t.Errorf("out-of-scope report risk: %+v", risk)
 		}
 	}
-	page, total, allTotal, err := d.ListTaskTargetHoneypotsFilteredPage(task.ID, nil, 0, 64, "", "22", nil)
+	page, total, allTotal, err := d.ListTaskTargetHoneypotsFilteredPage(task.ID, nil, 0, 64, "", "interaction_trap", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

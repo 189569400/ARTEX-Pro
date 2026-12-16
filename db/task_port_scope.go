@@ -23,6 +23,9 @@ func (p TaskPortPolicy) Allows(port int) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
+	if p.pending {
+		return false
+	}
 	if !p.restricted {
 		return true
 	}
@@ -45,13 +48,10 @@ func (d *DB) TaskPortPolicy(taskID int64) (TaskPortPolicy, error) {
 
 func loadTaskPortPolicy(q taskTargetHoneypotQueryer, taskID int64) (TaskPortPolicy, error) {
 	var scope, rules []byte
-	var description, goal string
 	err := q.QueryRow(`SELECT t.port_scope,
- CASE WHEN t.port_scope IS NULL THEN COALESCE(t.description,'') ELSE '' END,
- CASE WHEN t.port_scope IS NULL THEN COALESCE(t.goal,'') ELSE '' END,
  COALESCE((SELECT json_agg(json_build_object('kind', c.kind, 'text', c.text, 'enforcement', c.enforcement))
    FROM task_constraints c WHERE c.exploration_id=t.exploration_id AND c.enforcement='target_port'), '[]'::json)
- FROM tasks t WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).Scan(&scope, &description, &goal, &rules)
+ FROM tasks t WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).Scan(&scope, &rules)
 	if err != nil {
 		return TaskPortPolicy{}, err
 	}
@@ -59,7 +59,7 @@ func loadTaskPortPolicy(q taskTargetHoneypotQueryer, taskID int64) (TaskPortPoli
 	if err := json.Unmarshal(rules, &rows); err != nil {
 		return TaskPortPolicy{}, err
 	}
-	return effectivePortPolicy(scope, description, goal, rows)
+	return effectivePortPolicy(scope, rows)
 }
 
 func (d *DB) taskTargetPortAllowed(taskID int64, port int) (bool, error) {
