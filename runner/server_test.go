@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -401,6 +402,87 @@ func TestRunnerClientTCPProbeUsesSignedTaskEgressAndCapturesBanner(t *testing.T)
 	case request := <-observed:
 		if request.host != "service.example.test:22" || request.capability == "" {
 			t.Fatalf("CONNECT request host=%q has task capability=%v", request.host, request.capability != "")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Runner did not send a signed CONNECT request through the configured task egress")
+	}
+}
+
+func TestRunnerClientTCPConnectProbeUsesSignedTaskEgressWithoutPayload(t *testing.T) {
+	base := t.TempDir()
+	signer, err := LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type proxyRequest struct {
+		host       string
+		capability string
+		payload    []byte
+		readErr    error
+	}
+	observed := make(chan proxyRequest, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request := proxyRequest{host: r.Host, capability: r.Header.Get(EgressCapabilityHeader)}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("HTTP test proxy does not support CONNECT hijacking")
+			return
+		}
+		conn, buffered, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack CONNECT: %v", err)
+			return
+		}
+		defer conn.Close()
+		if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			t.Errorf("write CONNECT response: %v", err)
+			return
+		}
+		if err := buffered.Flush(); err != nil {
+			t.Errorf("flush CONNECT response: %v", err)
+			return
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+			t.Errorf("set tunnel read deadline: %v", err)
+			return
+		}
+		request.payload = make([]byte, 512)
+		n, readErr := conn.Read(request.payload)
+		request.payload = request.payload[:n]
+		request.readErr = readErr
+		observed <- request
+	}))
+	t.Cleanup(proxy.Close)
+	handler, err := NewServer(ServerConfig{
+		PublicKeyPath: base + "/public/runner.pub", Workspace: base + "/workspace",
+		ProxyAddr: proxy.URL, EnableEgressCapabilityProxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerServer := httptest.NewServer(handler)
+	t.Cleanup(runnerServer.Close)
+	client, err := NewClient(runnerServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.TCPProbe(context.Background(), 39, 74, ProbeRequest{
+		Host: "service.example.test", Port: 7443, Kind: "connect", TimeoutMS: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.IsError || response.Kind != "connect" || response.ResponseTermination != "connected" ||
+		response.ApplicationRequestSent == nil || *response.ApplicationRequestSent || len(response.Data) != 0 {
+		t.Fatalf("signed connect-only probe response=%+v", response)
+	}
+	select {
+	case request := <-observed:
+		if request.host != "service.example.test:7443" || request.capability == "" {
+			t.Fatalf("CONNECT request host=%q has task capability=%v", request.host, request.capability != "")
+		}
+		if len(request.payload) != 0 || !isNetworkTimeout(request.readErr) && !errors.Is(request.readErr, io.EOF) {
+			t.Fatalf("connect-only probe sent application data: payload=%x read_err=%v", request.payload, request.readErr)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Runner did not send a signed CONNECT request through the configured task egress")

@@ -30,6 +30,46 @@ func TestProbeRequestHashBindsApplicationProtocol(t *testing.T) {
 	}
 }
 
+func TestConnectProbeRequestIsBoundAndRejectsApplicationProtocol(t *testing.T) {
+	request := ProbeRequest{Host: "service.example.test", Port: 6379, Kind: "connect", TimeoutMS: 1000}
+	connectHash, err := probeRequestHash(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Kind = "auto"
+	autoHash, err := probeRequestHash(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connectHash == autoHash {
+		t.Fatal("probe capability hash must bind connect-only mode")
+	}
+	request.Kind = "connect"
+	request.ApplicationProtocol = "redis"
+	if _, err := normalizeProbeRequest(request); err == nil {
+		t.Fatal("connect-only probe accepted an application protocol")
+	}
+}
+
+func TestRunTCPConnectProbeDoesNotExchangeApplicationData(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	response := runTCPProbeConnection(context.Background(), client, ProbeRequest{Kind: "connect", TimeoutMS: 1000})
+	if response.Kind != "connect" || response.ResponsePhase != "connect" || response.ResponseTermination != "connected" ||
+		response.ApplicationRequestSent == nil || *response.ApplicationRequestSent || len(response.Data) != 0 || response.IsError {
+		t.Fatalf("connect-only probe response=%+v", response)
+	}
+	if err := server.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var request [1]byte
+	if count, err := server.Read(request[:]); count != 0 || !isNetworkTimeout(err) {
+		t.Fatalf("connect-only probe sent application data: read=%d err=%v", count, err)
+	}
+}
+
 func TestApplicationProbeRequestsHaveValidFraming(t *testing.T) {
 	for _, protocol := range []string{"redis", "memcached", "postgresql", "kafka", "amqp", "mqtt", "ldap", "mssql", "dns", "mongodb", "rdp", "smb"} {
 		request, ok, err := applicationProbeRequest(protocol)

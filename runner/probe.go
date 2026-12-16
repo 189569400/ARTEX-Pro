@@ -75,12 +75,15 @@ func normalizeProbeRequest(request ProbeRequest) (ProbeRequest, error) {
 		request.Kind = "auto"
 	}
 	switch request.Kind {
-	case "auto", "banner", "tls", "application":
+	case "auto", "banner", "tls", "application", "connect":
 	default:
 		return ProbeRequest{}, fmt.Errorf("TCP probe kind is invalid")
 	}
 	if !validProbeApplicationProtocol(request.ApplicationProtocol) {
 		return ProbeRequest{}, fmt.Errorf("TCP probe application protocol is invalid")
+	}
+	if request.Kind == "connect" && request.ApplicationProtocol != "" {
+		return ProbeRequest{}, fmt.Errorf("connect-only TCP probe cannot select an application protocol")
 	}
 	if request.Kind == "application" {
 		if _, ok, err := applicationProbeRequest(request.ApplicationProtocol); err != nil {
@@ -185,6 +188,12 @@ func (s *Server) runTCPProbe(ctx context.Context, request ProbeRequest) ProbeRes
 }
 
 func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequest) ProbeResponse {
+	if request.Kind == "connect" {
+		return ProbeResponse{
+			Kind: "connect", ResponsePhase: "connect", ResponseTermination: "connected",
+			ApplicationRequestSent: boolPointer(false),
+		}
+	}
 	if request.Kind == "tls" {
 		response := probeTLS(ctx, conn, request.Host)
 		response.ApplicationRequestSent = boolPointer(false)
