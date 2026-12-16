@@ -21,7 +21,7 @@ type targetTCPPortScanEntry struct {
 func (t *ToolSet) scanAuthorizedTCPPortRange() actool.CoreTool {
 	return writeTool(
 		"scan_authorized_tcp_port_range",
-		"对当前意图唯一锚定的 IP 资产执行低速 TCP connect-only 端口发现。不能指定主机；端口授权从当前任务已解析的结构化 TaskPortPolicy 逐端口判定，未授权端口记为 policy_skipped 且不会请求 Runner。每次范围最多 "+fmt.Sprint(maxTargetTCPScanPortsPerCall)+" 个端口；按连续小段重复调用以覆盖 1–65535。使用专用 Runner，每秒最多 10 次连接、无应用层载荷。结果证据写入 Runner scratch 并尝试保存为任务产物。connection refused 记为 closed；连接超时作为 filtered 候选，同时单独保留 timeout 计数，不能证明一定是防火墙过滤；策略拒绝及其他不可区分错误记为 unknown。",
+			"对当前意图唯一锚定的 IP 资产执行低速 TCP connect-only 端口发现。不能指定主机；端口授权从当前任务已解析的结构化 TaskPortPolicy 逐端口判定，未授权端口记为 policy_skipped 且不会请求 Runner。每次范围最多 "+fmt.Sprint(maxTargetTCPScanPortsPerCall)+" 个端口；按连续小段重复调用以覆盖 1–65535。使用专用 Runner，每秒最多 10 次连接、无应用层载荷。结果证据写入 Runner scratch 并尝试保存为任务产物。connection refused 记为 closed；连接超时作为 filtered 候选，同时单独保留 timeout 计数，不能证明一定是防火墙过滤；策略拒绝及其他不可区分错误记为 unknown。发现开放端口后，必须通过 insert_assets 将该 IP 的完整开放端口清单登记到 open_ports，未知服务名留空，不要按端口号猜测服务或蜜罐结论。若 omitted_open_ports 大于 0，先用 Runner Read 按偏移读取 evidence_path 的完整 CSV，再分批登记所有开放端口。资产登记会创建中性服务候选并触发只读服务观察；随后检查 probe_target_honeypot_services 返回的行为证据，再由模型判断。",
 		obj(map[string]any{
 			"start_port": intp("本次范围起始端口，1–65535，包含端口"),
 			"end_port":   intp("本次范围结束端口，1–65535，包含端口；与起始端口的范围最多 2048 个"),

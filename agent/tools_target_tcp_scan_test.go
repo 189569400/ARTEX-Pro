@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
@@ -28,6 +29,22 @@ func TestValidateTargetTCPScanRange(t *testing.T) {
 				t.Fatalf("validate range error=%v wantError=%v", err, test.wantError)
 			}
 		})
+	}
+}
+
+func TestTargetTCPScanToolDescribesServiceHandoff(t *testing.T) {
+	description := NewToolSet(nil, "worker").scanAuthorizedTCPPortRange().Description()
+	for _, required := range []string{
+		"insert_assets",
+		"open_ports",
+		"omitted_open_ports",
+		"Runner Read",
+		"probe_target_honeypot_services",
+		"不要按端口号猜测服务或蜜罐结论",
+	} {
+		if !strings.Contains(description, required) {
+			t.Errorf("TCP scan tool description is missing handoff instruction %q", required)
+		}
 	}
 }
 
