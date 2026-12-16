@@ -1,9 +1,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,26 +16,28 @@ import (
 )
 
 const (
-	fileOperationRead  = "read"
-	fileOperationWrite = "write"
-	fileOperationEdit  = "edit"
-	fileOperationList  = "list"
-	maxRunnerFileBytes = 4 << 20
-	maxRunnerLineBytes = 2000
+	fileOperationRead   = "read"
+	fileOperationWrite  = "write"
+	fileOperationAppend = "append"
+	fileOperationEdit   = "edit"
+	fileOperationList   = "list"
+	maxRunnerFileBytes  = 4 << 20
+	maxRunnerLineBytes  = 2000
 )
 
 // FileRequest is a scratch-local file request. Paths are always relative to
 // the task/intent scratch selected by its signed capability.
 type FileRequest struct {
-	Capability string `json:"capability"`
-	Operation  string `json:"operation"`
-	Path       string `json:"path"`
-	Content    string `json:"content,omitempty"`
-	OldString  string `json:"old_string,omitempty"`
-	NewString  string `json:"new_string,omitempty"`
-	ReplaceAll bool   `json:"replace_all,omitempty"`
-	Offset     int    `json:"offset,omitempty"`
-	Limit      int    `json:"limit,omitempty"`
+	Capability   string `json:"capability"`
+	Operation    string `json:"operation"`
+	Path         string `json:"path"`
+	Content      string `json:"content,omitempty"`
+	ExpectedSize int64  `json:"expected_size,omitempty"`
+	OldString    string `json:"old_string,omitempty"`
+	NewString    string `json:"new_string,omitempty"`
+	ReplaceAll   bool   `json:"replace_all,omitempty"`
+	Offset       int    `json:"offset,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
 }
 
 // FileResponse is intentionally text-only so no Runner filesystem details are
@@ -88,6 +93,8 @@ func (s *Server) runFile(_ context.Context, claim Capability, request FileReques
 		return s.readFile(claim, request)
 	case fileOperationWrite:
 		return s.writeFile(claim, request)
+	case fileOperationAppend:
+		return s.appendFile(claim, request)
 	case fileOperationEdit:
 		return s.editFile(claim, request)
 	case fileOperationList:
@@ -95,6 +102,69 @@ func (s *Server) runFile(_ context.Context, claim Capability, request FileReques
 	default:
 		return fileError("Error: unsupported scratch file operation")
 	}
+}
+
+func (s *Server) appendFile(claim Capability, request FileRequest) FileResponse {
+	if request.ExpectedSize < 0 || request.Content == "" || len(request.Content) > maxRunnerFileBytes {
+		return fileError("Error: append request is invalid or exceeds the isolated Runner file limit")
+	}
+	_, path, err := s.resolveFilePath(claim, request.Path, false, true)
+	if err != nil {
+		return fileError(err.Error())
+	}
+	s.fileAppendMu.Lock()
+	defer s.fileAppendMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fileError("Error creating scratch directory")
+	}
+	if err := s.ensureScratchPathNoSymlink(claim, path); err != nil {
+		return fileError(err.Error())
+	}
+
+	info, err := os.Stat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fileError("Error inspecting scratch file")
+	}
+	currentSize := int64(0)
+	if err == nil {
+		if info.IsDir() {
+			return fileError("Error: requested path is an existing directory, not a file")
+		}
+		currentSize = info.Size()
+	}
+	content := []byte(request.Content)
+	if currentSize == request.ExpectedSize {
+		if currentSize > maxRunnerFileBytes-int64(len(content)) {
+			return fileError("Error: isolated Runner file exceeds the 4 MiB limit")
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return fileError("Error writing requested file")
+		}
+		written, writeErr := file.Write(content)
+		if writeErr == nil && written != len(content) {
+			writeErr = io.ErrShortWrite
+		}
+		if writeErr == nil {
+			writeErr = file.Sync()
+		}
+		closeErr := file.Close()
+		if writeErr != nil || closeErr != nil {
+			return fileError("Error writing requested file")
+		}
+		return FileResponse{Output: fmt.Sprintf("Appended %s (%d bytes)", request.Path, len(content))}
+	}
+	if currentSize == request.ExpectedSize+int64(len(content)) {
+		file, openErr := os.Open(path)
+		if openErr == nil {
+			defer file.Close()
+			last := make([]byte, len(content))
+			if _, readErr := file.ReadAt(last, request.ExpectedSize); readErr == nil && bytes.Equal(last, content) {
+				return FileResponse{Output: fmt.Sprintf("Already appended %s (%d bytes)", request.Path, len(content))}
+			}
+		}
+	}
+	return fileError("Error: scratch file size changed before append")
 }
 
 func (s *Server) readFile(claim Capability, request FileRequest) FileResponse {

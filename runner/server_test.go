@@ -948,6 +948,36 @@ func TestRunnerScratchFileOperationsStayInsideIntentBoundary(t *testing.T) {
 	}
 }
 
+func TestRunnerScratchAppendIsOffsetBoundedAndRetrySafe(t *testing.T) {
+	signer, _, httpServer := newRunnerTestServer(t)
+	client, err := NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := client.AppendScratchFile(context.Background(), 12, 34, "evidence/ports.csv", 0, "first\n")
+	if err != nil || first.IsError || !strings.Contains(first.Output, "Appended") {
+		t.Fatalf("first append result=%+v err=%v", first, err)
+	}
+	retry, err := client.AppendScratchFile(context.Background(), 12, 34, "evidence/ports.csv", 0, "first\n")
+	if err != nil || retry.IsError || !strings.Contains(retry.Output, "Already appended") {
+		t.Fatalf("retry result=%+v err=%v", retry, err)
+	}
+	second, err := client.AppendScratchFile(context.Background(), 12, 34, "evidence/ports.csv", int64(len("first\n")), "second\n")
+	if err != nil || second.IsError {
+		t.Fatalf("second append result=%+v err=%v", second, err)
+	}
+	conflict, err := client.AppendScratchFile(context.Background(), 12, 34, "evidence/ports.csv", 1, "corrupt\n")
+	if err != nil || !conflict.IsError {
+		t.Fatalf("conflicting append result=%+v err=%v", conflict, err)
+	}
+
+	read, err := client.File(context.Background(), 12, 34, FileRequest{Operation: fileOperationRead, Path: "evidence/ports.csv"})
+	if err != nil || read.IsError || !strings.Contains(read.Output, "     1\tfirst") || !strings.Contains(read.Output, "     2\tsecond") || strings.Count(read.Output, "first") != 1 {
+		t.Fatalf("read result=%+v err=%v", read, err)
+	}
+}
+
 func TestRunnerReturnsIntegrityEventWhenTaskScratchIsReplaced(t *testing.T) {
 	signer, server, _ := newRunnerTestServer(t)
 	if err := os.RemoveAll(server.workspace + "/tasks"); err != nil {

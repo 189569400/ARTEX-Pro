@@ -126,8 +126,9 @@ type Server struct {
 	requireNonRoot        bool
 	requireReadOnlyRoot   bool
 
-	mu   sync.Mutex
-	used map[string]int64
+	mu           sync.Mutex
+	used         map[string]int64
+	fileAppendMu sync.Mutex
 	// revoked stores the newest revocation cutoff by task. A newly issued
 	// capability naturally re-enables an explicitly resumed task.
 	revoked    map[int64]int64

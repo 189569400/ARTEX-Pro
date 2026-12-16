@@ -219,6 +219,14 @@ func (c *Client) File(ctx context.Context, taskID, intentID int64, request FileR
 	return result, nil
 }
 
+// AppendScratchFile appends one bounded chunk with an expected offset so a
+// retried request cannot duplicate evidence already written to task scratch.
+func (c *Client) AppendScratchFile(ctx context.Context, taskID, intentID int64, path string, expectedSize int64, content string) (FileResponse, error) {
+	return c.File(ctx, taskID, intentID, FileRequest{
+		Operation: fileOperationAppend, Path: path, ExpectedSize: expectedSize, Content: content,
+	})
+}
+
 // ArtifactStream is a bounded binary file stream from one task's Runner scratch.
 type ArtifactStream struct {
 	Body io.ReadCloser

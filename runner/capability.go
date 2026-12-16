@@ -491,23 +491,25 @@ func commandRequestHash(request CommandRequest) (string, error) {
 
 func fileRequestHash(request FileRequest) (string, error) {
 	return requestHash(struct {
-		Operation  string `json:"operation"`
-		Path       string `json:"path"`
-		Content    string `json:"content"`
-		OldString  string `json:"old_string"`
-		NewString  string `json:"new_string"`
-		ReplaceAll bool   `json:"replace_all"`
-		Offset     int    `json:"offset"`
-		Limit      int    `json:"limit"`
+		Operation    string `json:"operation"`
+		Path         string `json:"path"`
+		Content      string `json:"content"`
+		ExpectedSize int64  `json:"expected_size"`
+		OldString    string `json:"old_string"`
+		NewString    string `json:"new_string"`
+		ReplaceAll   bool   `json:"replace_all"`
+		Offset       int    `json:"offset"`
+		Limit        int    `json:"limit"`
 	}{
-		Operation:  request.Operation,
-		Path:       request.Path,
-		Content:    request.Content,
-		OldString:  request.OldString,
-		NewString:  request.NewString,
-		ReplaceAll: request.ReplaceAll,
-		Offset:     request.Offset,
-		Limit:      request.Limit,
+		Operation:    request.Operation,
+		Path:         request.Path,
+		Content:      request.Content,
+		ExpectedSize: request.ExpectedSize,
+		OldString:    request.OldString,
+		NewString:    request.NewString,
+		ReplaceAll:   request.ReplaceAll,
+		Offset:       request.Offset,
+		Limit:        request.Limit,
 	})
 }
 
