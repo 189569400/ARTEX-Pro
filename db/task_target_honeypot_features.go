@@ -65,7 +65,7 @@ func validTaskTargetHoneypotFeatureVersion(value string) bool {
 }
 
 // CreateTaskTargetHoneypotFeatureSnapshot stores a bounded, versioned feature
-// vector only when the risk and observation intent belong to the same task asset.
+// vector only when the observation intent is anchored to the risk asset's task host.
 func (d *DB) CreateTaskTargetHoneypotFeatureSnapshot(input TaskTargetHoneypotFeatureSnapshotInput) (bool, error) {
 	input, snapshotHash, err := normalizeTaskTargetHoneypotFeatureSnapshotInput(input)
 	if err != nil {
@@ -80,21 +80,30 @@ func (d *DB) CreateTaskTargetHoneypotFeatureSnapshot(input TaskTargetHoneypotFea
 	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-feature:' || $1, 0))`, fmt.Sprint(input.RiskID)); err != nil {
 		return false, err
 	}
-	var riskExists bool
-	if err := tx.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1
-			FROM task_target_honeypots risk
-			JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
-			JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
-			JOIN exploration_nodes intent
-			  ON intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-			JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
-			WHERE risk.id=$1 AND risk.task_id=$2
-		)`, input.RiskID, input.TaskID, input.IntentID).Scan(&riskExists); err != nil {
+	var assetID int64
+	err = tx.QueryRow(`
+		SELECT risk.asset_id
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN exploration_nodes intent
+		  ON intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		WHERE risk.id=$1 AND risk.task_id=$2`, input.RiskID, input.TaskID, input.IntentID).Scan(&assetID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: risk does not match task and intent", ErrTaskTargetHoneypotNotFound)
+	}
+	if err != nil {
 		return false, err
 	}
-	if !riskExists {
+	hostKey, err := taskTargetHoneypotAssetHostKey(tx, input.TaskID, assetID)
+	if err != nil {
+		return false, err
+	}
+	anchored, err := taskTargetHoneypotIntentAnchorsHost(tx, input.TaskID, input.IntentID, hostKey)
+	if err != nil {
+		return false, err
+	}
+	if !anchored {
 		return false, fmt.Errorf("%w: risk does not match task and intent", ErrTaskTargetHoneypotNotFound)
 	}
 	var count int

@@ -82,11 +82,26 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	ip := fmt.Sprintf("192.0.2.%d", time.Now().UnixNano()%254+1)
+	ipAssetID, err := assets.UpsertIP(UpsertIPReq{IP: ip, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceAssetID, err := assets.UpsertOtherService(UpsertOtherServiceReq{
+		IP: ip, Port: 9443, ServiceName: "https", TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipIntentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"description": "通过 IP 锚点检查服务"}, 1, []int64{ipAssetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
 			t.Errorf("delete fixture task: %v", err)
 		}
-		if _, err := d.Exec(`DELETE FROM assets WHERE id IN ($1,$2)`, assetID, otherAssetID); err != nil {
+		if _, err := d.Exec(`DELETE FROM assets WHERE id IN ($1,$2,$3,$4)`, assetID, otherAssetID, ipAssetID, serviceAssetID); err != nil {
 			t.Errorf("delete fixture asset: %v", err)
 		}
 	})
@@ -96,6 +111,18 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	sameHostRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: serviceAssetID, IntentID: ipIntentID, Port: 9443, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatalf("record service risk under same-host IP intent: %v", err)
+	}
+	if created, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: task.ID, RiskID: sameHostRisk.ID, IntentID: ipIntentID, FeatureVersion: "v1", Features: []byte(`{"status":204}`),
+	}); err != nil || !created {
+		t.Fatalf("create same-host IP-anchored feature snapshot created=%t err=%v", created, err)
 	}
 	input := TaskTargetHoneypotFeatureSnapshotInput{
 		TaskID: task.ID, RiskID: risk.ID, IntentID: intentID, FeatureVersion: "v1", Features: []byte(`{"status":200}`),
