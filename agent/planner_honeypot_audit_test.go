@@ -250,11 +250,56 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	if candidate.RiskID == 0 {
 		t.Fatal("audit did not expose an unassessed service candidate for direct verification")
 	}
+	if _, err := pg.Exec(`UPDATE task_target_honeypots
+		SET probe_status='failed', probe_attempts=1, probe_error_class=$2
+		WHERE task_id=$1 AND id=$3`, task.ID, db.TaskTargetHoneypotProbeErrorRunnerError, candidate.RiskID); err != nil {
+		t.Fatalf("mark one service probe retryable: %v", err)
+	}
+	deniedPortScope, err := json.Marshal(db.TaskPortScope{
+		State: "restricted", Allow: []string{}, Deny: []string{fmt.Sprintf("%d", candidate.Port)},
+	})
+	if err != nil {
+		t.Fatalf("encode excluded retry port scope: %v", err)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET port_scope=$2::jsonb WHERE id=$1`, task.ID, string(deniedPortScope)); err != nil {
+		t.Fatalf("exclude failed service port: %v", err)
+	}
+	if blockedAuditID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || pending || blockedAuditID != 0 {
+		t.Fatalf("excluded failed service audit=(%d, %v), err=%v; excluded ports must not trigger retries", blockedAuditID, pending, err)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET port_scope=NULL WHERE id=$1`, task.ID); err != nil {
+		t.Fatalf("restore unrestricted fixture port scope: %v", err)
+	}
+	retryAuditID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration)
+	if err != nil || !pending || retryAuditID <= intentID {
+		t.Fatalf("retry audit=(%d, %v), err=%v; want a new audit for the failed service", retryAuditID, pending, err)
+	}
+	if _, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, retryAuditID); err != nil {
+		t.Fatalf("reuse failed service candidate in retry audit: %v", err)
+	}
+	attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, retryAuditID, candidate.RiskID)
+	if err != nil || attempt != 2 {
+		t.Fatalf("claim retry attempt=(%d, %v), want attempt 2", attempt, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, retryAuditID, candidate.RiskID, attempt, "observed", ""); err != nil {
+		t.Fatalf("complete retried service probe: %v", err)
+	}
+	if changed, err := exploration.CompareAndSetIntentState(retryAuditID, "open", "done"); err != nil || !changed {
+		t.Fatalf("complete retry audit: changed=%v err=%v", changed, err)
+	}
+	if _, err := pg.Exec(`UPDATE task_target_honeypots
+		SET probe_status='failed', probe_attempts=$2, probe_error_class=$3
+		WHERE task_id=$1 AND id=$4`, task.ID, db.MaxTaskTargetHoneypotProbeAttempts, db.TaskTargetHoneypotProbeErrorRunnerError, candidate.RiskID); err != nil {
+		t.Fatalf("mark service probe retry budget exhausted: %v", err)
+	}
+	if exhaustedID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || pending || exhaustedID != 0 {
+		t.Fatalf("exhausted probe audit=(%d, %v), err=%v; do not schedule beyond the attempt limit", exhaustedID, pending, err)
+	}
 	newIP := fmt.Sprintf("192.0.2.%d", 212+task.ID%40)
 	if _, err := assets.UpsertIP(db.UpsertIPReq{IP: newIP, OpenPorts: []db.PortService{{Port: 45555, Service: "tcp"}}, TaskID: task.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if nextID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || !pending || nextID <= intentID {
+	if nextID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || !pending || nextID <= retryAuditID {
 		t.Fatalf("newly discovered service audit=(%d, %v), err=%v", nextID, pending, err)
 	}
 

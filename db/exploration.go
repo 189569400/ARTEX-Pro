@@ -326,6 +326,10 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 	if pendingIntentID.Valid {
 		return pendingIntentID.Int64, true, nil
 	}
+	portPolicy, err := loadTaskPortPolicy(tx, taskID)
+	if err != nil {
+		return 0, false, fmt.Errorf("load task port policy for service audit: %w", err)
+	}
 
 	requestedIDs := make([]int64, 0, len(requested))
 	for id := range requested {
@@ -377,7 +381,18 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 		return 0, false, nil
 	}
 
-	coveredRows, err := tx.Query(`
+	// A completed audit can still contain transient Runner failures; keep those
+	// assets eligible until the bounded probe budget is exhausted or they succeed.
+	probeRetryWhere := `probe.task_id=$2 AND probe.asset_id=anchor.asset_id
+		AND probe.status='suspected' AND probe.signal='service_observation'
+		AND probe.probe_attempts < $3
+		AND (probe.probe_status IN ('pending','failed')
+		     OR (probe.probe_status='running' AND probe.probe_started_at < NOW()-INTERVAL '5 minutes'))`
+	probeRetryWhere, probeRetryArgs := appendTaskPortPolicySQL(
+		portPolicy, "probe.target_port", probeRetryWhere,
+		[]any{s.expID, taskID, MaxTaskTargetHoneypotProbeAttempts},
+	)
+	coveredRows, err := tx.Query(fmt.Sprintf(`
 		SELECT DISTINCT anchor.asset_id,
 		       audit.payload->'target_honeypot_service_inventory_hashes'->>(anchor.asset_id::text)
 		FROM exploration_nodes audit
@@ -385,7 +400,10 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 		WHERE audit.exploration_id=$1 AND audit.kind='intent'
 		  AND audit.payload->>'target_honeypot_service_audit'='true'
 		  AND audit.state='done'
-		  AND audit.payload ? 'target_honeypot_service_inventory_hashes'`, s.expID)
+		  AND audit.payload ? 'target_honeypot_service_inventory_hashes'
+		  AND NOT EXISTS (
+			SELECT 1 FROM task_target_honeypots probe WHERE %s
+		  )`, probeRetryWhere), probeRetryArgs...)
 	if err != nil {
 		return 0, false, err
 	}
