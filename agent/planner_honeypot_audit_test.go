@@ -267,7 +267,13 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	if blockedAuditID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || pending || blockedAuditID != 0 {
 		t.Fatalf("excluded failed service audit=(%d, %v), err=%v; excluded ports must not trigger retries", blockedAuditID, pending, err)
 	}
-	if _, err := pg.Exec(`UPDATE tasks SET port_scope=NULL WHERE id=$1`, task.ID); err != nil {
+	unrestrictedPortScope, err := json.Marshal(db.TaskPortScope{
+		State: "none", Allow: []string{}, Deny: []string{},
+	})
+	if err != nil {
+		t.Fatalf("encode unrestricted fixture port scope: %v", err)
+	}
+	if _, err := pg.Exec(`UPDATE tasks SET port_scope=$2::jsonb WHERE id=$1`, task.ID, string(unrestrictedPortScope)); err != nil {
 		t.Fatalf("restore unrestricted fixture port scope: %v", err)
 	}
 	retryAuditID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration)
