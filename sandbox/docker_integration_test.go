@@ -21,6 +21,19 @@ type offlineFreezeResolver struct {
 	receiver string
 }
 
+type failFirstStateRead struct {
+	commandRunner
+	failed atomic.Bool
+}
+
+func (d *failFirstStateRead) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if len(args) == 5 && args[1] == "inspect" && args[3] == `{{.State.Running}}|{{.State.Paused}}` &&
+		d.failed.CompareAndSwap(false, true) {
+		return nil, context.DeadlineExceeded
+	}
+	return d.commandRunner.Run(ctx, name, args...)
+}
+
 func (r offlineFreezeResolver) Lookup(ctx context.Context, taskID int64) (string, bool, error) {
 	if taskID != 42 || ctx.Err() != nil {
 		return "", false, ctx.Err()
@@ -116,6 +129,15 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+	// 首次状态读取超时时仍应重新核对归属并冻结，不能把没有 Runner 确认的暂停报为成功。
+	fault := &failFirstStateRead{commandRunner: docker}
+	supervisor.command = fault
+	response = httptest.NewRecorder()
+	gateway.ServeHTTP(response, lifecycleRequest(t, ctx, signer, true))
+	if !fault.failed.Load() || response.Code != http.StatusBadGateway {
+		t.Fatalf("首次状态读取超时后应明确报告控制失败，状态码 %d", response.Code)
+	}
+	check(true)
 }
 
 func TestDockerSupervisorDiscoversRealOrphan(t *testing.T) {

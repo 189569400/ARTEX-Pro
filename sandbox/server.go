@@ -389,7 +389,10 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 	defer finish()
-	r = r.WithContext(controlCtx)
+	// 控制面请求的截止时间不会随 HTTP 传递，控制操作不能沿用长任务的转发超时。
+	requestCtx, cancelRequest := context.WithTimeout(controlCtx, taskRunnerControlTimeout)
+	defer cancelRequest()
+	r = r.WithContext(requestCtx)
 	// 已授权的冻结不能随控制面断线一起取消。恢复和业务转发仍使用原请求的上下文。
 	freeze := func() bool {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), taskRunnerControlTimeout)
@@ -410,7 +413,11 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 			defer cancel()
 		}
 		state, err := stateResolver.TaskRunnerState(ctx, claim.TaskID)
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
+			// 首次状态读取可能暂时失败。冻结会重新核对容器归属，不能向未核实的地址转发。
+			if pausing && !freeze() {
+				return
+			}
 			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
 			return
 		}
@@ -426,8 +433,8 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	}
 
 	endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
-	if err != nil {
-		if pausing && requiresEndpoint && !freeze() {
+	if err != nil || requestCtx.Err() != nil {
+		if pausing && !freeze() {
 			return
 		}
 		http.Error(w, "task Runner endpoint lookup failed", http.StatusBadGateway)
@@ -448,11 +455,16 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	if pausing {
 		forwarded := httptest.NewRecorder()
 		forwardStatus := s.forward(forwarded, r, endpoint, body)
+		ackErr := requestCtx.Err()
 		if !freeze() {
 			return
 		}
 		if forwardStatus != http.StatusNoContent {
 			writeTaskControlError(w, forwarded)
+			return
+		}
+		if ackErr != nil {
+			http.Error(w, "task Runner pause cancelled", http.StatusRequestTimeout)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -472,7 +484,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	}
 	// Docker 解冻期间容器或地址可能已变化，不能把恢复请求交给另一实例。
 	current, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
-	if err != nil || !found || current != endpoint {
+	if err != nil || !found || current != endpoint || requestCtx.Err() != nil {
 		if freeze() {
 			http.Error(w, "task Runner endpoint could not be confirmed after resume", http.StatusBadGateway)
 		}

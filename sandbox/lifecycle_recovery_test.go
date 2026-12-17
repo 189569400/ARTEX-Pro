@@ -267,3 +267,111 @@ func TestSandboxGatewayFreezesAfterInterruptedControl(t *testing.T) {
 		})
 	}
 }
+
+type stalledLifecycleResolver struct {
+	*recoveryResolver
+	stage         string
+	lookupTimeout bool
+}
+
+func (r *stalledLifecycleResolver) TaskRunnerState(ctx context.Context, taskID int64) (taskRunnerContainerState, error) {
+	if r.stage == "initial" {
+		return taskRunnerContainerState{}, context.DeadlineExceeded
+	}
+	return r.recoveryResolver.TaskRunnerState(ctx, taskID)
+}
+
+func (r *stalledLifecycleResolver) Lookup(ctx context.Context, taskID int64) (string, bool, error) {
+	if r.stage == "lookup" {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > taskRunnerControlTimeout {
+			return "", false, errors.New("地址核验缺少控制时限")
+		}
+		<-ctx.Done()
+		r.lookupTimeout = errors.Is(ctx.Err(), context.DeadlineExceeded)
+		return "", false, ctx.Err()
+	}
+	return r.fakeResolver.Lookup(ctx, taskID)
+}
+
+func TestSandboxGatewayFreezesOnControlTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		pausing     bool
+	}{
+		{"pause_state", "initial", true},
+		{"pause_lookup", "lookup", true},
+		{"pause_ack", "ack", true},
+		{"resume_ack", "ack", false},
+		{"pause_late_ack", "late", true},
+		{"resume_late_ack", "late", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			cache, _, _ := newSharedRunnerCache(t)
+			resolver := &stalledLifecycleResolver{
+				recoveryResolver: &recoveryResolver{lifecycleResolver: &lifecycleResolver{
+					fakeResolver: &fakeResolver{endpoint: cache.endpoints[42]},
+					state:        taskRunnerContainerState{Exists: true, Running: true, Paused: !tc.pausing},
+					events:       &events,
+				}},
+				stage: tc.stage,
+			}
+			signer, gateway := newSandboxServer(t, resolver)
+			forwarded := false
+			gateway.http.Transport = artifactResponseTransport(func(req *http.Request) (*http.Response, error) {
+				forwarded = true
+				if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > taskRunnerControlTimeout {
+					t.Error("等待 Runner 确认未受控制时限约束")
+					return nil, context.DeadlineExceeded
+				}
+				<-req.Context().Done()
+				if tc.stage == "late" {
+					return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+				}
+				return nil, req.Context().Err()
+			})
+			req := lifecycleRequest(t, t.Context(), signer, tc.pausing)
+			response := httptest.NewRecorder()
+			gateway.ServeHTTP(response, req)
+			if tc.stage == "lookup" && !resolver.lookupTimeout {
+				t.Error("地址核验未按控制时限取消")
+			}
+			if response.Code < 400 || !resolver.state.Paused || resolver.freezeAttempts != 1 {
+				t.Errorf("控制失败时应尝试冻结且返回错误，状态码=%d，已冻结=%t，尝试次数=%d",
+					response.Code, resolver.state.Paused, resolver.freezeAttempts)
+			}
+			if forwarded != (tc.stage == "ack" || tc.stage == "late") || len(resolver.ensure) != 0 {
+				t.Error("身份确认失败时不得转发，保护性冻结不得创建容器")
+			}
+		})
+	}
+}
+
+func TestSandboxGatewayFreezesOnlyVerifiedContainer(t *testing.T) {
+	s, gateway, d := newDelayedBindingCache(t)
+	s.knownContainers[42] = s.knownContainers[43]
+	signer, server := newSandboxServer(t, s)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, lifecycleRequest(t, t.Context(), signer, true))
+	if response.Code != http.StatusBadGateway || d.paused || d.first.Load() || len(gateway.registered) > 0 {
+		t.Fatal("容器归属不匹配时不能暂停、转发或登记")
+	}
+}
+
+func TestSandboxGatewayFreezesWhenEgressRevocationFails(t *testing.T) {
+	s, gateway, d := newDelayedBindingCache(t)
+	d.failFirst = true
+	close(d.release)
+	gateway.err = errors.New("模拟出口网关不可用")
+	signer, server := newSandboxServer(t, s)
+	server.http.Transport = artifactResponseTransport(func(_ *http.Request) (*http.Response, error) {
+		t.Error("归属检查失败时仍向缓存地址转发")
+		return nil, errors.New("不应发起请求")
+	})
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, lifecycleRequest(t, t.Context(), signer, true))
+	if response.Code != http.StatusBadGateway || !d.first.Load() || !d.paused {
+		t.Fatal("出口撤销失败时仍须尝试冻结已核实的本地容器，并保留错误状态")
+	}
+}

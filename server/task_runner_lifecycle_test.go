@@ -532,21 +532,24 @@ func (r *sampledTaskRunner) SandboxMetrics(context.Context) (runner.SandboxMetri
 func TestTaskRunnerPauseRequiresFreshConfirmation(t *testing.T) {
 	for _, isolated := range []bool{false, true} {
 		for _, tc := range []struct {
-			name   string
-			metric runner.SandboxTaskMetric
-			offset time.Duration
-			err    error
+			name       string
+			metric     runner.SandboxTaskMetric
+			offset     time.Duration
+			err        error
+			controlErr error
 		}{
 			{name: "running"},
 			{name: "unconfirmed", metric: runner.SandboxTaskMetric{Paused: true, PauseUnconfirmed: true}},
 			{name: "old", metric: runner.SandboxTaskMetric{Paused: true}, offset: -time.Second},
 			{name: "future", metric: runner.SandboxTaskMetric{Paused: true}, offset: time.Minute},
 			{name: "unavailable", err: errors.New("synthetic transport error")},
+			{name: "control_timeout", controlErr: context.DeadlineExceeded},
 		} {
 			t.Run(fmt.Sprintf("isolated=%t/%s", isolated, tc.name), func(t *testing.T) {
 				task := &Task{ID: "29", Status: "running", FirstRunAt: time.Now().Unix(), Paused: true, AntiHoneypotEnabled: isolated}
 				m := &Manager{tasks: map[string]*Task{task.ID: task}}
 				ctrl := &sampledTaskRunner{dedicatedTaskRunnerLifecycleFake: &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}}
+				ctrl.err = tc.controlErr
 				s := &Server{m: m, engine: NewEngine(m), ctx: t.Context(), workerCommandRunner: ctrl, closing: true}
 				frozen := runner.SandboxTaskMetric{TaskID: 29, Paused: true}
 				before := time.Now().Add(-2 * time.Second)
@@ -560,11 +563,17 @@ func TestTaskRunnerPauseRequiresFreshConfirmation(t *testing.T) {
 				if err == nil || out.Paused || out.Status != "sandbox_lifecycle_error" || !s.engine.IsPaused(task.ID) || task.lifecycleSnapshot().SandboxError == "" {
 					t.Fatalf("缺少本次冻结确认时必须保留调度暂停并报告异常，响应=%+v err=%v", out, err)
 				}
+				dto := TaskDTO{Status: s.resolvedTaskStatus(task), SandboxError: task.lifecycleSnapshot().SandboxError}
+				s.applyTaskRunnerLifecycle(&dto, task, time.Now())
+				if dto.Status != "sandbox_lifecycle_error" || dto.RunnerPaused {
+					t.Fatal("暂停失败时不能凭之前的采样显示沙箱已冻结")
+				}
+				ctrl.err = nil
 				ctrl.sample = func() (runner.SandboxMetrics, error) {
 					return runner.SandboxMetrics{CollectedAt: time.Now(), ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{frozen}}, nil
 				}
 				out, err = s.applyTaskControl(task, "pause")
-				dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+				dto = TaskDTO{Status: s.resolvedTaskStatus(task)}
 				s.applyTaskRunnerLifecycle(&dto, task, time.Now())
 				if err != nil || !out.Paused || out.Status != "paused" || !dto.RunnerPaused || task.lifecycleSnapshot().SandboxError != "" {
 					t.Fatalf("重新确认冻结后应清除异常，响应=%+v err=%v", out, err)
