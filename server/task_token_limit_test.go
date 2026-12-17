@@ -113,12 +113,21 @@ func TestTaskTokenBudgetUsesOnlyRecordedUsageAndKeepsRequestUnchanged(t *testing
 }
 
 func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
+	testTaskTokenBudgetPause(t, nil)
+}
+
+func TestTaskTokenBudgetKeepsPauseWhenSandboxFreezeFails(t *testing.T) {
+	testTaskTokenBudgetPause(t, errors.New("模拟沙箱冻结失败"))
+}
+
+func testTaskTokenBudgetPause(t *testing.T, freezeErr error) {
+	t.Helper()
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	runnerLifecycle := &taskRunnerLifecycleFake{}
+	runnerLifecycle := &taskRunnerLifecycleFake{err: freezeErr}
 	s := &Server{
 		m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel,
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{},
@@ -184,16 +193,36 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 	if runnerLifecycle.pausedTaskID != taskID {
 		t.Fatalf("sandbox runner pause task id=%d, want %d", runnerLifecycle.pausedTaskID, taskID)
 	}
+	if freezeErr != nil {
+		if !s.engine.IsPaused(task.ID) || s.resolvedTaskStatus(current) != "sandbox_lifecycle_error" {
+			t.Fatal("冻结失败时必须暂停任务调度并显示沙箱异常")
+		}
+		if _, err := s.applyTaskControl(current, "resume"); err == nil || !strings.Contains(err.Error(), "沙箱状态异常") || runnerLifecycle.resumedTaskID != 0 {
+			t.Fatalf("冻结失败应优先拦截恢复请求: %v", err)
+		}
+		runnerLifecycle.err = nil
+		runnerLifecycle.pausedTaskID = 0
+		if _, err := s.applyTaskControl(current, "pause"); err != nil || runnerLifecycle.pausedTaskID != taskID {
+			t.Fatalf("重试暂停未重新请求冻结: %v", err)
+		}
+		if _, err := s.applyTaskControl(current, "resume"); !errors.Is(err, errTaskTokenLimitReached) || runnerLifecycle.resumedTaskID != 0 {
+			t.Fatalf("重试冻结成功后额度仍已耗尽，不得尝试解冻: %v", err)
+		}
+		if err := s.checkTaskTokenBudget(task.ID, nil); !errors.Is(err, errTaskTokenLimitReached) {
+			t.Fatalf("重试冻结后应继续拦截模型请求: %v", err)
+		}
+	}
 	if got := current.lifecycleSnapshot().SandboxError; got != "" {
 		t.Fatalf("successful sandbox pause retained lifecycle error %q", got)
 	}
 	var eventKind, summary string
-	if err := m.pg.QueryRow(`SELECT kind, snapshot->>'summary' FROM notification_events
-WHERE snapshot->>'task_id'=$1 ORDER BY id DESC LIMIT 1`, task.ID).Scan(&eventKind, &summary); err != nil {
+	var count int
+	if err := m.pg.QueryRow(`SELECT kind, snapshot->>'summary', count(*) OVER () FROM notification_events
+WHERE snapshot->>'task_id'=$1 AND snapshot->>'llm_error_kind'='token_limit_reached'`, task.ID).Scan(&eventKind, &summary, &count); err != nil {
 		t.Fatalf("read token-limit notification: %v", err)
 	}
-	if eventKind != notify.EventTaskLLMError || summary == "" {
-		t.Fatalf("unexpected task notification: kind=%q summary=%q", eventKind, summary)
+	if count != 1 || eventKind != notify.EventTaskLLMError || !strings.Contains(summary, "核对沙箱冻结状态") {
+		t.Fatalf("额度暂停应只生成一次含沙箱提示的通知: kind=%q count=%d", eventKind, count)
 	}
 
 	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"revision":0,"window":{"end":"08:00","time_zone":"UTC"}}`))
@@ -204,7 +233,7 @@ WHERE snapshot->>'task_id'=$1 ORDER BY id DESC LIMIT 1`, task.ID).Scan(&eventKin
 		t.Fatalf("调整定时安排应保存新版本并保留额度暂停，状态码 %d", response.Code)
 	}
 	persisted, err := m.pg.GetTask(taskID)
-	if err != nil || persisted == nil || !persisted.Paused {
+	if err != nil || persisted == nil || !persisted.Paused || persisted.Queued || persisted.TokenPauseKind != "token_limit_reached" {
 		t.Fatalf("更新定时安排后数据库应保留暂停状态: %v", err)
 	}
 }

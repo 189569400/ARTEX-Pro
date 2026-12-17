@@ -150,9 +150,9 @@ jobs:
           cache: true
       - run: npx playwright install --with-deps chromium
         working-directory: web
-      - name: Verify task budget from browser to notification
+      - name: Verify task budget, sandbox freeze and notification from the browser
         timeout-minutes: 6
-        run: go test -tags=budget_e2e ./server -run '^TestTaskTokenLimitBrowser$' -count=1 -timeout 120s -budget-pg-port=5432
+        run: go test -tags=budget_e2e ./server -run '^TestTaskTokenLimitBrowser$' -count=1 -timeout 120s -budget-pg-port=5432 -budget-docker-image=postgres:17-alpine
 
   browser-regression:
     name: Browser regression

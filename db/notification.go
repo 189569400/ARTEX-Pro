@@ -393,11 +393,12 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	defer tx.Rollback() //nolint:errcheck // commit 后为 no-op
 
 	// 普通暂停后的只读调用也会消耗额度，同一轮额度暂停只生成一条通知。
+	var isolated bool
 	err = tx.QueryRowContext(ctx, `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL, token_pause_kind=$2
 		WHERE id=$1 AND deleted_at IS NULL AND (NOT paused OR token_pause_kind='')
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
-		RETURNING COALESCE(queue_mode,'')`, taskID, errorKind).Scan(&queueMode)
+		RETURNING COALESCE(queue_mode,''), COALESCE(anti_honeypot_enabled,false)`, taskID, errorKind).Scan(&queueMode, &isolated)
 	if errors.Is(err, sql.ErrNoRows) {
 		if commitErr := tx.Commit(); commitErr != nil {
 			return "", false, commitErr
@@ -418,6 +419,10 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	} else if errorKind == "token_usage_unavailable" {
 		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
 		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查 ARTEX 用量记录后再继续。"
+	}
+	// 通知随任务暂停一同提交，投递时 Supervisor 可能还没有完成冻结。
+	if isolated {
+		summary += "请在任务详情中核对沙箱冻结状态。若冻结失败，请重试暂停或停止任务。"
 	}
 	snap := notify.Snapshot{
 		Kind:         notify.EventTaskLLMError,

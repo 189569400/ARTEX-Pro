@@ -146,6 +146,7 @@ func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
 	cases := []struct {
 		name      string
 		errorKind string
+		isolated  bool
 		used      int64
 		limit     int64
 		want      string
@@ -158,6 +159,13 @@ func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
 			want:      "任务已用 20.01M 个输入与输出 Token，达到设置上限 20M，任务已自动暂停。",
 		},
 		{
+			name:      "isolated task with missing usage",
+			errorKind: "token_usage_unavailable",
+			isolated:  true,
+			limit:     20_000_000,
+			want:      "无法确认任务 Token 用量，任务已自动暂停。请检查 ARTEX 用量记录后再继续。请在任务详情中核对沙箱冻结状态。若冻结失败，请重试暂停或停止任务。",
+		},
+		{
 			name:      "next request exceeds remaining budget",
 			errorKind: "token_budget_insufficient",
 			used:      19_987_650,
@@ -167,7 +175,9 @@ func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			task, err := d.CreateTask("Token 上限通知测试", "验证通知以 M 显示用量", nil, 0, 0)
+			task, err := d.CreateTaskWithOptions("Token 上限通知测试", "验证通知以 M 显示用量", TaskCreateOptions{
+				TokenLimit: tc.limit, AntiHoneypotEnabled: tc.isolated,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -79,8 +79,19 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 	if err := m.pg.SetActiveProfile(profile); err != nil {
 		t.Fatal(err)
 	}
-	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	var options ServerOptions
+	var sandboxRunner *budgetDockerRunner
+	if *budgetDockerImage != "" {
+		sandboxRunner = newBudgetDockerRunner(t, *budgetDockerImage)
+		options.WorkerCommandRunner = sandboxRunner
+	}
+	s := NewWithOptions(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir(), options)
 	defer s.Close()
+	if sandboxRunner != nil {
+		if err := s.setAntiHoneypotEnabled(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/api/", s.Handler())
 	mux.Handle("/", http.FileServer(http.Dir("../web/out")))
@@ -111,7 +122,8 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 		t.Fatal("浏览器未返回有效的任务编号")
 	}
 	task, err := m.pg.GetTask(taskID)
-	if err != nil || task == nil || !task.Paused || task.TokenLimit != 4000 || calls.Load() != 1 {
+	if err != nil || task == nil || !task.Paused || task.Queued || task.TokenPauseKind != "token_limit_reached" ||
+		task.TokenLimit != 4000 || calls.Load() != 1 {
 		t.Fatalf("任务应在首次调用达到 4000 Token 上限后暂停，调用数 %d，错误 %v", calls.Load(), err)
 	}
 	// 先等投递事务提交，避免 Webhook 收包和服务端持久化之间的竞态。
@@ -137,5 +149,11 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 	message := strings.ReplaceAll(markdownText(t, hook.last(t)), `\#`, "#")
 	if !strings.Contains(message, fmt.Sprintf("任务 #%d ", taskID)) || !strings.Contains(message, "达到设置上限 0.004M") {
 		t.Fatal("暂停通知缺少对应任务或额度")
+	}
+	if strings.Contains(message, "核对沙箱冻结状态") != (sandboxRunner != nil) {
+		t.Fatal("暂停通知中的沙箱提示与任务隔离设置不符")
+	}
+	if sandboxRunner != nil {
+		sandboxRunner.checkFrozen(t, s, taskID)
 	}
 }
