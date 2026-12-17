@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"strconv"
 	"time"
 
@@ -53,11 +54,18 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt ti
 		if current != nil && !metrics.CollectedAt.After(current.overview().CollectedAt) {
 			return false
 		}
-		// 汇总计数可先于明细到达。仅更新设置页，不能用缺项证明容器已消失或延长旧证据的有效期。
+		// 缺项不能证明容器消失或延长旧证据的有效期，明确冲突的明细仍须撤销旧冻结标记。
 		if metrics.ActiveRunners > len(active) {
 			next = &taskRunnerSnapshot{partial: &metrics}
 			if current != nil {
-				next.metrics, next.active = current.metrics, current.active
+				next.metrics, next.active = current.metrics, maps.Clone(current.active)
+				for id, observed := range active {
+					if taskRunnerFrozen(current.runner(id)) && !taskRunnerFrozen(observed) {
+						uncertain := *observed
+						uncertain.Paused, uncertain.PauseUnconfirmed = false, true
+						next.active[id] = &uncertain
+					}
+				}
 			}
 		}
 		if s.taskRunners.CompareAndSwap(current, next) {

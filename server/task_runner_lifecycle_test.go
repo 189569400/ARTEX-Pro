@@ -121,6 +121,38 @@ func TestTaskRunnerPartialOverviewCannotConfirmRelease(t *testing.T) {
 	}
 }
 
+func TestTaskRunnerPartialContradictionRevokesFreeze(t *testing.T) {
+	for _, unconfirmed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unconfirmed=%t", unconfirmed), func(t *testing.T) {
+			s := &Server{engine: NewEngine(nil)}
+			task := &Task{ID: "29", Status: "running", Paused: true, AntiHoneypotEnabled: true}
+			now := time.Now()
+			frozen := runner.SandboxMetrics{CollectedAt: now.Add(-3 * time.Second), ActiveRunners: 1,
+				Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}
+			s.observeTaskRunners(frozen, now)
+			previous := s.taskRunnerSnapshotAt(now)
+			s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now.Add(-2 * time.Second), ActiveRunners: 2,
+				Tasks: []runner.SandboxTaskMetric{{TaskID: 29, PauseUnconfirmed: unconfirmed}}}, now)
+			for range 2 {
+				dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+				s.applyTaskRunnerLifecycle(&dto, task, now)
+				if dto.Status != "sandbox_lifecycle_error" || dto.RunnerPaused || dto.RunnerReleased || !dto.RunnerExists {
+					t.Fatalf("新明细与旧冻结状态冲突，不能继续显示已冻结，status=%s frozen=%t", dto.Status, dto.RunnerPaused)
+				}
+				s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now.Add(-time.Second), ActiveRunners: 1}, now)
+			}
+			if !taskRunnerFrozen(previous.runner(29)) {
+				t.Fatal("不得修改其他读取者已持有的旧快照")
+			}
+			frozen.CollectedAt = now
+			s.observeTaskRunners(frozen, now)
+			if s.resolvedTaskStatus(task) != "paused" || !taskRunnerFrozen(s.taskRunnerSnapshotAt(now).runner(29)) {
+				t.Fatal("新的完整证据应能重新确认冻结")
+			}
+		})
+	}
+}
+
 func TestTaskRunnerUnconfirmedPauseIsNeitherActiveNorFrozen(t *testing.T) {
 	t.Parallel()
 	s := &Server{engine: NewEngine(nil)}
