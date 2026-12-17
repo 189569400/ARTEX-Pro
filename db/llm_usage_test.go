@@ -66,6 +66,49 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 	}
 }
 
+func TestTaskTokenBudgetCommitsReviewWithUsage(t *testing.T) {
+	d := notifyTestDB(t)
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	// 只让当前连接的合成账本拒绝一笔写入，验证任务标记也随之回滚。
+	d.SetMaxOpenConns(1)
+	if _, err := d.Exec(`CREATE TEMP TABLE llm_usage
+		(LIKE public.llm_usage INCLUDING DEFAULTS, CHECK (input_tokens <> 7))`); err != nil {
+		t.Fatal(err)
+	}
+	create := func(limit int64) string {
+		task, err := d.CreateTaskWithOptions("合成核量任务", "核对中断的用量", TaskCreateOptions{TokenLimit: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := d.DeleteTask(task.ID); err != nil {
+				t.Errorf("清理核量任务失败: %v", err)
+			}
+		})
+		return strconv.FormatInt(task.ID, 10)
+	}
+	limited, unlimited := create(10), create(0)
+	check := func(wantLimited, wantUnlimited TaskTokenBudget) {
+		t.Helper()
+		got, err := d.TaskTokenBudgetsContext(t.Context(), []string{limited, unlimited})
+		if err != nil || len(got) != 2 || got[limited] != wantLimited || got[unlimited] != wantUnlimited {
+			t.Fatalf("额度快照不符: got=%v err=%v", got, err)
+		}
+	}
+	if err := d.InsertLLMUsage(&LLMUsage{TaskID: limited, InputTokens: 7, ReviewPending: true}); err == nil {
+		t.Fatal("未触发预期的账本写入失败")
+	}
+	check(TaskTokenBudget{}, TaskTokenBudget{})
+	for _, id := range []string{limited, unlimited} {
+		if err := d.InsertLLMUsage(&LLMUsage{TaskID: id, InputTokens: 3, ReviewPending: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(TaskTokenBudget{Used: 3, ReviewPending: true}, TaskTokenBudget{Used: 3})
+}
+
 func TestTaskLLMTokenTotalIgnoresLegacyReservations(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

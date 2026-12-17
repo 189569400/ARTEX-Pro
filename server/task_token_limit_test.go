@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/wpsec/ARTEX-local/notify"
 )
 
@@ -288,6 +289,96 @@ func newTokenPauseFixture(t *testing.T) (*Server, *Task) {
 	})
 	t.Cleanup(s.Close)
 	return s, task
+}
+
+func TestTaskTokenUsageIncompleteSurvivesObserverInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		input  int
+		paused bool
+	}{
+		{"已生成回复但只返回输入量", 2, false},
+		{"普通暂停期间成功但无用量", 0, true},
+		{"已知用量也达到上限", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, task := newTokenPauseFixture(t)
+			if tc.paused {
+				if err := s.m.SetTaskPaused(task.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider := &scriptedLLMProvider{events: []llm.StreamEvent{
+				{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: tc.input}},
+				{Type: llm.SETextDelta, Text: "合成回复"},
+				{Type: llm.SEMessageStop},
+			}}
+			// 模拟账本已经提交，进程在执行自动暂停回调前退出。
+			var observed error
+			rec := llmrec.WrapWithUsageObserverAndAdmission(provider, s.m.pg, "fixture", "", "", "",
+				func() bool { return false }, func(_ string, err error) { observed = err }, s.admitTaskTokenCall)
+			ctx := llmrec.WithTaskID(t.Context(), task.ID)
+			if tc.input == 0 {
+				if _, _, _, err := rec.Complete(ctx, llm.CompletionRequest{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for _, err := range rec.Stream(ctx, llm.CompletionRequest{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			total, err := s.m.pg.TaskLLMTokenTotal(task.ID)
+			if err != nil || total != int64(tc.input) || observed == nil || provider.calls != 1 {
+				t.Fatalf("实际用量或回调不符: total=%d calls=%d observed=%v err=%v", total, provider.calls, observed, err)
+			}
+			m, err := NewManager(t.TempDir(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			restarted := newAdmissionTestServer(t, m, func(*Task) bool { return false })
+			defer restarted.Close()
+			m.LoadExisting()
+			loaded, ok := m.Task(task.ID)
+			if !ok {
+				t.Fatal("重启后未找到测试任务")
+			}
+			restarted.restoreTaskTokenBudgets([]*Task{loaded})
+			state := loaded.lifecycleSnapshot()
+			if !state.Paused || state.Queued || !state.needsTokenUsageReview() {
+				t.Fatalf("重启后应等待核量: paused=%t queued=%t reason=%q", state.Paused, state.Queued, state.TokenPauseKind)
+			}
+			if release, err := restarted.admitTaskTokenCall(ctx, task.ID, nil); !errors.Is(err, errTaskTokenUsageUnavailable) {
+				if release != nil {
+					release()
+				}
+				t.Fatalf("核量前模型调用未被拦截: %v", err)
+			}
+			restarted.restoreTaskTokenBudgets([]*Task{loaded})
+			var events int
+			if err := m.pg.QueryRow(`SELECT count(*) FROM notification_events WHERE snapshot->>'task_id'=$1
+				AND snapshot->>'llm_error_kind'='token_usage_unavailable'`, task.ID).Scan(&events); err != nil || events != 1 {
+				t.Fatalf("核量通知应仅有一条: count=%d err=%v", events, err)
+			}
+			if tc.input == 5 {
+				if _, err := restarted.applyTaskControl(loaded, "resume"); !errors.Is(err, errTaskTokenLimitReached) {
+					t.Fatalf("已知用量触顶后仍须先调额: %v", err)
+				}
+				if code, msg := restarted.savePausedTaskTokenLimit(t.Context(), task.ID, mustTaskID(t, task.ID), 5, 10); code != http.StatusOK {
+					t.Fatal(msg)
+				}
+			}
+			defer restoreConcurrencySetting(t, m)()
+			if err := m.SetConcurrency(true, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := restarted.applyTaskControl(loaded, "resume"); err != nil {
+				t.Fatalf("核对并明确继续后不应再被旧标记拦截: %v", err)
+			}
+		})
+	}
 }
 
 func TestTaskTokenUsageUnavailableBlocksWaitersUntilExplicitResume(t *testing.T) {

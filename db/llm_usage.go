@@ -28,6 +28,7 @@ type LLMUsage struct {
 	CacheRead     int    `json:"cache_read"`
 	CacheWrite    int    `json:"cache_write"`
 	Status        string `json:"status"` // ok | error
+	ReviewPending bool   `json:"-"`
 }
 
 const llmUsageSchema = `
@@ -88,11 +89,24 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
-	_, err := d.Exec(`
+	const insertUsage = `
 INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
-		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`
+	args := []any{u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status}
+	if u.ReviewPending {
+		id := mustPositiveTaskID(u.TaskID)
+		if id == 0 || strconv.FormatInt(id, 10) != u.TaskID {
+			return errors.New("待核对用量缺少有效任务编号")
+		}
+		// 只在缺失用量时锁定任务行。账本不能先于待核对标记提交。
+		_, err := d.Exec(`WITH pending AS (
+			UPDATE tasks SET token_usage_review_pending=true
+			WHERE id=$12 AND deleted_at IS NULL AND token_limit>0
+		) `+insertUsage, append(args, id)...)
+		return err
+	}
+	_, err := d.Exec(insertUsage, args...)
 	return err
 }
 
@@ -232,7 +246,7 @@ func (d *DB) TaskLLMTokenTotalContext(ctx context.Context, taskID string) (int64
 	return total, err
 }
 
-// TaskLLMTokenTotalsContext 供启动时批量核账。没有用量记录的任务按零计算。
+// TaskLLMTokenTotalsContext 只统计已记账的用量。
 func (d *DB) TaskLLMTokenTotalsContext(ctx context.Context, taskIDs []string) (map[string]int64, error) {
 	totals := make(map[string]int64, len(taskIDs))
 	if len(taskIDs) == 0 {
@@ -256,6 +270,41 @@ func (d *DB) TaskLLMTokenTotalsContext(ctx context.Context, taskIDs []string) (m
 		return nil, err
 	}
 	return totals, nil
+}
+
+// TaskTokenBudget 在同一数据库快照中读取已知用量和未处理的核量要求。
+type TaskTokenBudget struct {
+	Used          int64
+	ReviewPending bool
+}
+
+func (d *DB) TaskTokenBudgetsContext(ctx context.Context, taskIDs []string) (map[string]TaskTokenBudget, error) {
+	ids := make([]int64, 0, len(taskIDs))
+	for _, id := range taskIDs {
+		ids = append(ids, mustPositiveTaskID(id))
+	}
+	rows, err := d.QueryContext(ctx, `SELECT t.id, t.token_usage_review_pending,
+		COALESCE(SUM(u.input_tokens::bigint + u.output_tokens::bigint),0)
+		FROM tasks t LEFT JOIN llm_usage u ON u.task_id=t.id::text AND u.task_id=ANY($2::text[])
+		WHERE t.id=ANY($1::bigint[]) AND t.deleted_at IS NULL
+		GROUP BY t.id`, ids, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	budgets := make(map[string]TaskTokenBudget, len(ids))
+	for rows.Next() {
+		var id int64
+		var budget TaskTokenBudget
+		if err := rows.Scan(&id, &budget.ReviewPending, &budget.Used); err != nil {
+			return nil, err
+		}
+		budgets[strconv.FormatInt(id, 10)] = budget
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return budgets, nil
 }
 
 // TaskLLMTokenUsage returns the per-task token breakdown from the same ledger as

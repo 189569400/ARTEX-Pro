@@ -340,6 +340,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if legacy {
 		delete(archivedTasks[0], "token_limit")
 		delete(archivedTasks[0], "token_pause_kind")
+		delete(archivedTasks[0], "token_usage_review_pending")
 		wantLimit = 0
 		wantKind = ""
 		snapshot.Tables["tasks"], err = json.Marshal(archivedTasks)

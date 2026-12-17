@@ -85,6 +85,44 @@ func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
 	}
 }
 
+func TestTaskTokenBudgetRestoresPendingReviewFromArchive(t *testing.T) {
+	s, task := newTokenPauseFixture(t)
+	id := mustTaskID(t, task.ID)
+	if err := s.m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.InsertLLMUsage(&pgdb.LLMUsage{
+		TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 2, ReviewPending: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.m.pg.QueueTaskArchive(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// 避免残留任务行的旧值掩盖归档包没有保存核量状态的问题。
+	if _, err := s.m.pg.Exec(`UPDATE tasks SET token_usage_review_pending=false WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := s.m.Task(task.ID)
+	if !ok || !loaded.lifecycleSnapshot().needsTokenUsageReview() || !s.engine.IsPaused(task.ID) {
+		t.Fatal("还原归档后应立即等待核对用量")
+	}
+	budgets, err := s.m.pg.TaskTokenBudgetsContext(t.Context(), []string{task.ID})
+	if err != nil || budgets[task.ID].Used != 2 || budgets[task.ID].ReviewPending {
+		t.Fatalf("暂停后应保留已知用量并完成核量标记交接: %v err=%v", budgets, err)
+	}
+}
+
 func TestArchiveMissingTrafficBodyNeedsConfirmationAndRestoresMetadata(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

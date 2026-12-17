@@ -369,6 +369,7 @@ func (d *DB) BackfillNotifiedTokenPause(ctx context.Context, taskID string, limi
 	result, err := d.ExecContext(ctx, `UPDATE tasks
 		SET token_pause_kind='token_limit_reached', queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused AND token_pause_kind='' AND token_limit=$2
+		  AND NOT token_usage_review_pending
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
 		  AND EXISTS (
 			SELECT 1 FROM notification_events
@@ -395,8 +396,10 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	// 普通暂停后的只读调用也会消耗额度，同一轮额度暂停只生成一条通知。
 	var isolated bool
 	err = tx.QueryRowContext(ctx, `UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL, token_pause_kind=$2
+		SET paused=true, queued=false, queued_at=NULL, token_pause_kind=$2,
+		    token_usage_review_pending=false
 		WHERE id=$1 AND deleted_at IS NULL AND (NOT paused OR token_pause_kind='')
+		  AND (NOT token_usage_review_pending OR $2='token_usage_unavailable')
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
 		RETURNING COALESCE(queue_mode,''), COALESCE(anti_honeypot_enabled,false)`, taskID, errorKind).Scan(&queueMode, &isolated)
 	if errors.Is(err, sql.ErrNoRows) {

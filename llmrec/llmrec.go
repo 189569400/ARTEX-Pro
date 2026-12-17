@@ -226,7 +226,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
+			r.recordUsage(callCtx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(request, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -318,7 +318,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 			break
 		}
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
+	r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status, hasOutput, reservationID)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -335,12 +335,18 @@ func thinkingText(msg llm.Message) string {
 	return b.String()
 }
 
-// recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
-// zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, hasOutput bool, reservationID int64) {
-	var err error
+func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, hasOutput bool, reservationID int64) {
+	var err, missing error
 	zeroUsage := usage.InputTokens == 0 && usage.OutputTokens == 0
 	usageComplete := !zeroUsage && !(hasOutput && usage.OutputTokens == 0)
+	switch {
+	case hasOutput && usage.OutputTokens == 0:
+		missing = errors.New("模型已生成内容但未提供输出 Token 用量")
+	case status == "ok" && zeroUsage:
+		missing = errors.New("模型成功响应但未提供 Token 用量")
+	}
+	// 旧会话名可能只包含探索编号，不能用它给同号任务写入核量标记。
+	pending := missing != nil && r.taskAdmission != nil && TaskIDFrom(ctx) != ""
 	switch {
 	case r.pg == nil:
 		err = errors.New("LLM usage database unavailable")
@@ -360,8 +366,9 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 			CacheWrite:    usage.CacheWriteTokens,
 			Status:        status,
 		}, usageComplete)
-	case r.model != "" || !zeroUsage || usage.CacheReadTokens != 0 || usage.CacheWriteTokens != 0:
+	case pending || r.model != "" || !zeroUsage || usage.CacheReadTokens != 0 || usage.CacheWriteTokens != 0:
 		err = r.pg.InsertLLMUsage(&db.LLMUsage{
+			ReviewPending: pending,
 			TaskID:        taskID,
 			ExplorationID: expID,
 			Worker:        worker,
@@ -379,14 +386,8 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		}
 	}
 	if r.usageObserver != nil && taskID != "" {
-		// 断流可能发生在正文之后、用量事件之前。保留已知用量，不能把未报的输出当作零消耗。
 		if err == nil {
-			switch {
-			case hasOutput && usage.OutputTokens == 0:
-				err = errors.New("模型已生成内容但未提供输出 Token 用量")
-			case status == "ok" && zeroUsage:
-				err = errors.New("模型成功响应但未提供 Token 用量")
-			}
+			err = missing
 		}
 		r.usageObserver(taskID, err)
 	}

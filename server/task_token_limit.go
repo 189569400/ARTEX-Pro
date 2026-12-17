@@ -174,11 +174,11 @@ func (s *Server) restoreTaskTokenBudgets(tasks []*Task) {
 	if len(ids) == 0 {
 		return
 	}
-	var totals map[string]int64
+	var budgets map[string]db.TaskTokenBudget
 	if s.m.pg != nil {
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		var err error
-		totals, err = s.m.pg.TaskLLMTokenTotalsContext(ctx, ids)
+		budgets, err = s.m.pg.TaskTokenBudgetsContext(ctx, ids)
 		cancel()
 		if err != nil {
 			log.Printf("[task-token] 批量核账失败，改为逐任务核对: %v", err)
@@ -186,12 +186,13 @@ func (s *Server) restoreTaskTokenBudgets(tasks []*Task) {
 	}
 	for _, t := range limited {
 		limit := t.currentTokenLimit()
-		used := totals[t.ID]
+		budget, found := budgets[t.ID]
+		used := budget.Used
 		var err error
-		if totals == nil {
+		if !found {
 			used, err = s.readTaskTokenUsage(t, limit)
 		} else {
-			err = taskTokenUsageError(used, limit)
+			err = taskTokenUsageError(budget, limit)
 		}
 		if err != nil {
 			s.restoreTaskTokenPause(t, taskTokenPauseKind(err), used, limit)
@@ -242,18 +243,19 @@ func (s *Server) readTaskTokenUsage(t *Task, limit int64) (int64, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	used, err := s.m.pg.TaskLLMTokenTotalContext(ctx, t.ID)
-	if err != nil {
+	budgets, err := s.m.pg.TaskTokenBudgetsContext(ctx, []string{t.ID})
+	budget, found := budgets[t.ID]
+	if err != nil || !found {
 		return 0, errTaskTokenUsageUnavailable
 	}
-	return used, taskTokenUsageError(used, limit)
+	return budget.Used, taskTokenUsageError(budget, limit)
 }
 
-func taskTokenUsageError(used, limit int64) error {
-	if used < 0 {
+func taskTokenUsageError(budget db.TaskTokenBudget, limit int64) error {
+	if budget.ReviewPending || budget.Used < 0 {
 		return errTaskTokenUsageUnavailable
 	}
-	if used >= limit {
+	if budget.Used >= limit {
 		return errTaskTokenLimitReached
 	}
 	return nil

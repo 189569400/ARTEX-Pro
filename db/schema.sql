@@ -567,6 +567,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS port_scope JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_limit BIGINT NOT NULL DEFAULT 0 CHECK (token_limit >= 0);
 -- 普通暂停仍允许只读问答，计量异常需要单独保留到用户确认继续。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_pause_kind TEXT NOT NULL DEFAULT '';
+-- 用量记录和暂停通知分两次提交，重启时仍要识别前一次未完成的核量。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_usage_review_pending BOOLEAN NOT NULL DEFAULT false;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、

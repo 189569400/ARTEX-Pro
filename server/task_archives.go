@@ -430,6 +430,7 @@ func (s *Server) loadRestoredTask(taskID int64) {
 	if restored == nil {
 		return
 	}
+	s.restoreTaskTokenBudgets([]*Task{restored})
 	lifecycle := restored.lifecycleSnapshot()
 	if lifecycle.Paused {
 		s.engine.Pause(id, agent.AbortPausedOnReload)
