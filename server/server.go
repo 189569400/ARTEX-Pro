@@ -510,7 +510,10 @@ func (s *Server) restoreTaskRuntimes() {
 	m := s.m
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
-	for _, t := range m.LoadExisting() {
+	loaded := m.LoadExisting()
+	// 恢复其他暂停原因时可能触发队列调度，必须先核对所有任务已入账的用量。
+	s.restoreTaskTokenBudgets(loaded)
+	for _, t := range loaded {
 		lifecycle := t.lifecycleSnapshot()
 		if lifecycle.Status == "stopping" {
 			s.goBackground(func() {

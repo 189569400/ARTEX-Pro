@@ -53,6 +53,10 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 	if total != 27 {
 		t.Fatalf("unexpected token total: got %d, want 27", total)
 	}
+	totals, err := d.TaskLLMTokenTotalsContext(t.Context(), []string{taskID, "unmetered"})
+	if err != nil || len(totals) != 1 || totals[taskID] != total || totals["unmetered"] != 0 {
+		t.Fatalf("批量核账与单任务用量不一致: %v, %v", totals, err)
+	}
 	usage, err := d.TaskLLMTokenUsage(taskID)
 	if err != nil {
 		t.Fatal(err)

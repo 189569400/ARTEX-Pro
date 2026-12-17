@@ -136,15 +136,70 @@ func (s *Server) taskTokenBudgetRemaining(taskID string) (int64, bool, error) {
 		return 0, false, nil
 	}
 	used, err := s.readTaskTokenUsage(t, limit)
-	if errors.Is(err, errTaskTokenLimitReached) {
-		s.pauseTaskForTokenLimit(t, "token_limit_reached", used)
-		return 0, true, err
-	}
 	if err != nil {
-		s.pauseTaskForTokenLimit(t, "token_usage_unavailable", 0)
+		s.pauseTaskForTokenLimit(t, taskTokenPauseKind(err), used)
 		return 0, true, err
 	}
 	return limit - used, true, nil
+}
+
+func taskTokenPauseKind(err error) string {
+	if errors.Is(err, errTaskTokenLimitReached) {
+		return "token_limit_reached"
+	}
+	return "token_usage_unavailable"
+}
+
+func (s *Server) restoreTaskTokenBudgets(tasks []*Task) {
+	var ids []string
+	var limited []*Task
+	for _, t := range tasks {
+		state := t.lifecycleSnapshot()
+		if state.TokenLimit <= 0 || state.Paused || isTerminalStatus(state.Status) || db.IsTaskStopState(state.Status) {
+			continue
+		}
+		ids = append(ids, t.ID)
+		limited = append(limited, t)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var totals map[string]int64
+	if s.m.pg != nil {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		var err error
+		totals, err = s.m.pg.TaskLLMTokenTotalsContext(ctx, ids)
+		cancel()
+		if err != nil {
+			log.Printf("[task-token] 批量核账失败，改为逐任务核对: %v", err)
+		}
+	}
+	for _, t := range limited {
+		limit := t.currentTokenLimit()
+		used := totals[t.ID]
+		var err error
+		if totals == nil {
+			used, err = s.readTaskTokenUsage(t, limit)
+		} else {
+			err = taskTokenUsageError(used, limit)
+		}
+		if err != nil {
+			s.restoreTaskTokenPause(t, taskTokenPauseKind(err), used, limit)
+		}
+	}
+}
+
+func (s *Server) restoreTaskTokenPause(t *Task, kind string, used, limit int64) {
+	// 记账与暂停分两次提交。恢复阶段只补齐暂停和通知，统一由启动流程冻结沙箱。
+	changed, saveErr := s.persistTaskTokenPause(t, kind, used, limit)
+	if saveErr != nil {
+		log.Printf("[task-token] task %s 重启时保存暂停失败，保持本地暂停: %v", t.ID, saveErr)
+	} else if !changed {
+		log.Printf("[task-token] task %s 重启时任务状态已变更，保持本地暂停", t.ID)
+	} else {
+		return
+	}
+	t.updateLifecycle(markTaskTokenPaused)
 }
 
 func (s *Server) checkTaskResumeBudget(t *Task) error {
@@ -167,13 +222,29 @@ func (s *Server) readTaskTokenUsage(t *Task, limit int64) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	used, err := s.m.pg.TaskLLMTokenTotalContext(ctx, t.ID)
-	if err != nil || used < 0 {
+	if err != nil {
 		return 0, errTaskTokenUsageUnavailable
 	}
-	if used >= limit {
-		return used, errTaskTokenLimitReached
+	return used, taskTokenUsageError(used, limit)
+}
+
+func taskTokenUsageError(used, limit int64) error {
+	if used < 0 {
+		return errTaskTokenUsageUnavailable
 	}
-	return used, nil
+	if used >= limit {
+		return errTaskTokenLimitReached
+	}
+	return nil
+}
+
+func (s *Server) persistTaskTokenPause(t *Task, errorKind string, used, limit int64) (bool, error) {
+	if s.m.pg == nil {
+		return false, errTaskTokenUsageUnavailable
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	return s.m.ApplyTaskTokenLimitPause(ctx, t.ID, used, limit, errorKind)
 }
 
 func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) bool {
@@ -190,14 +261,7 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) || (errorKind == "token_limit_reached" && used < lifecycle.TokenLimit) {
 		return false
 	}
-	if s.m.pg == nil {
-		log.Printf("[task-token] task %s 用量存储不可用，暂停状态无法持久化", t.ID)
-		s.pauseTaskInMemory(t)
-		return false
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-	defer cancel()
-	changed, err := s.m.ApplyTaskTokenLimitPause(ctx, t.ID, used, lifecycle.TokenLimit, errorKind)
+	changed, err := s.persistTaskTokenPause(t, errorKind, used, lifecycle.TokenLimit)
 	if err != nil {
 		log.Printf("[task-token] task %s 自动暂停持久化失败: %v", t.ID, err)
 		s.pauseTaskInMemory(t)
@@ -226,12 +290,14 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	return true
 }
 
+func markTaskTokenPaused(state *taskLifecycleState) {
+	state.Paused = true
+	state.Queued = false
+	state.QueuedAt = 0
+}
+
 func (s *Server) pauseTaskInMemory(t *Task) {
-	t.updateLifecycle(func(state *taskLifecycleState) {
-		state.Paused = true
-		state.Queued = false
-		state.QueuedAt = 0
-	})
+	t.updateLifecycle(markTaskTokenPaused)
 	if s.engine != nil {
 		s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	}

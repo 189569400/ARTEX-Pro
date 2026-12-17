@@ -232,6 +232,32 @@ func (d *DB) TaskLLMTokenTotalContext(ctx context.Context, taskID string) (int64
 	return total, err
 }
 
+// TaskLLMTokenTotalsContext 供启动时批量核账。没有用量记录的任务按零计算。
+func (d *DB) TaskLLMTokenTotalsContext(ctx context.Context, taskIDs []string) (map[string]int64, error) {
+	totals := make(map[string]int64, len(taskIDs))
+	if len(taskIDs) == 0 {
+		return totals, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT task_id, SUM(input_tokens::bigint + output_tokens::bigint)
+		FROM llm_usage WHERE task_id = ANY($1::text[]) GROUP BY task_id`, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var used int64
+		if err := rows.Scan(&id, &used); err != nil {
+			return nil, err
+		}
+		totals[id] = used
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return totals, nil
+}
+
 // TaskLLMTokenUsage returns the per-task token breakdown from the same ledger as
 // TaskLLMTokenTotal. Cache tokens are subsets of input tokens and are not billable
 // additions to the total.
