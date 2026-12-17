@@ -350,7 +350,7 @@ func TestSandboxGatewayFreezesAfterRunnerDrainAndUnfreezesBeforeRunnerResume(t *
 		switch r.URL.Path {
 		case "/v1/tasks/pause":
 			events = append(events, "runner-pause")
-		case "/v1/tasks/resume":
+		case runner.ResumeFrozenTaskPath:
 			events = append(events, "runner-resume")
 		default:
 			http.NotFound(w, r)
@@ -395,7 +395,7 @@ func TestSandboxGatewayFreezesAfterRunnerDrainAndUnfreezesBeforeRunnerResume(t *
 func TestSandboxGatewayKeepsContainerPausedWhenRunnerLifecycleControlFails(t *testing.T) {
 	var events []string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/tasks/pause" && r.URL.Path != "/v1/tasks/resume" {
+		if r.URL.Path != "/v1/tasks/pause" && r.URL.Path != runner.ResumeFrozenTaskPath {
 			http.NotFound(w, r)
 			return
 		}
@@ -428,7 +428,7 @@ func TestSandboxGatewayKeepsContainerPausedWhenRunnerLifecycleControlFails(t *te
 	if !resolver.state.Paused {
 		t.Fatal("Supervisor did not refreeze the container after Runner resume failed")
 	}
-	if want := []string{"/v1/tasks/pause", "docker-pause", "docker-resume", "/v1/tasks/resume", "docker-pause"}; !reflect.DeepEqual(events, want) {
+	if want := []string{"/v1/tasks/pause", "docker-pause", "docker-resume", runner.ResumeFrozenTaskPath, "docker-pause"}; !reflect.DeepEqual(events, want) {
 		t.Fatalf("lifecycle order = %#v, want %#v", events, want)
 	}
 }

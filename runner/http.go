@@ -109,7 +109,7 @@ func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) trackHTTP(claim Capability, request *activeHTTPRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cutoff := s.revoked[claim.TaskID]; cutoff >= claim.IssuedAt {
+	if cutoff := s.revoked[claim.TaskID]; s.paused[claim.TaskID] || cutoff >= claim.IssuedAt {
 		return false
 	}
 	if s.activeHTTP[claim.TaskID] == nil {

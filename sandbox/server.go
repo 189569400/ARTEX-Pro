@@ -405,6 +405,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return true
 	}
 	requiresEndpoint := false
+	wasFrozen := false
 	if stateResolver, ok := s.resolver.(taskRunnerStateResolver); ok {
 		ctx := r.Context()
 		if pausing {
@@ -430,6 +431,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 			return
 		}
 		requiresEndpoint = true
+		wasFrozen = state.Paused
 	}
 
 	endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
@@ -491,7 +493,13 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 	forwarded := httptest.NewRecorder()
-	status := s.forward(forwarded, r, endpoint, body)
+	resumeRequest := r
+	if wasFrozen {
+		// 暂停请求未必送达 Runner。只有 Supervisor 确认过冻结时才要求额外清理。
+		resumeRequest = r.Clone(r.Context())
+		resumeRequest.URL.Path = runner.ResumeFrozenTaskPath
+	}
+	status := s.forward(forwarded, resumeRequest, endpoint, body)
 	if status != http.StatusNoContent || r.Context().Err() != nil {
 		if !freeze() {
 			return

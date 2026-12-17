@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -373,5 +374,67 @@ func TestSandboxGatewayFreezesWhenEgressRevocationFails(t *testing.T) {
 	server.ServeHTTP(response, lifecycleRequest(t, t.Context(), signer, true))
 	if response.Code != http.StatusBadGateway || !d.first.Load() || !d.paused {
 		t.Fatal("出口撤销失败时仍须尝试冻结已核实的本地容器，并保留错误状态")
+	}
+}
+
+func TestSandboxGatewayResumeAfterExternalFreeze(t *testing.T) {
+	base := t.TempDir()
+	key := filepath.Join(base, "public", "runner.pub")
+	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := runner.NewServer(runner.ServerConfig{PublicKeyPath: key, Workspace: filepath.Join(base, "workspace")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	cache, _, _ := newSharedRunnerCache(t)
+	controller := &lifecycleResolver{
+		fakeResolver: &fakeResolver{endpoint: cache.endpoints[42]},
+		state:        taskRunnerContainerState{Exists: true, Running: true, Paused: true},
+		events:       &events,
+	}
+	gateway, err := NewServer(key, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forwarded []string
+	legacy := true
+	gateway.http.Transport = artifactResponseTransport(func(r *http.Request) (*http.Response, error) {
+		forwarded = append(forwarded, r.URL.Path)
+		response := httptest.NewRecorder()
+		if legacy && r.URL.Path == runner.ResumeFrozenTaskPath {
+			http.NotFound(response, r)
+		} else {
+			worker.ServeHTTP(response, r)
+		}
+		return response.Result(), nil
+	})
+	call := func(req *http.Request) int {
+		response := httptest.NewRecorder()
+		gateway.ServeHTTP(response, req)
+		return response.Code
+	}
+	// 不能由外部调用者自行指定容器状态。
+	direct := lifecycleRequest(t, t.Context(), signer, false)
+	direct.URL.Path = runner.ResumeFrozenTaskPath
+	if code := call(direct); code != http.StatusUnauthorized || len(forwarded) != 0 || len(events) != 0 {
+		t.Fatalf("Supervisor 不应接受外部指定的解冻路径，状态码 %d", code)
+	}
+	if code := call(lifecycleRequest(t, t.Context(), signer, false)); code < 400 || !controller.state.Paused || len(forwarded) != 1 {
+		t.Fatal("旧版 Runner 未确认清理时应重新冻结且不降级重试")
+	}
+	legacy = false
+	stale := lifecycleRequest(t, t.Context(), signer, false)
+	if code := call(lifecycleRequest(t, t.Context(), signer, false)); code != http.StatusNoContent || controller.state.Paused {
+		t.Fatalf("真实 Runner 没有确认解冻后的清理，状态码 %d", code)
+	}
+	if code := call(lifecycleRequest(t, t.Context(), signer, false)); code != http.StatusNoContent || len(forwarded) != 3 ||
+		forwarded[1] != runner.ResumeFrozenTaskPath || forwarded[2] != "/v1/tasks/resume" {
+		t.Fatal("已解冻的任务重复恢复时不能再次清理")
+	}
+	if code := call(stale); code != http.StatusConflict || !controller.state.Paused {
+		t.Fatal("解冻清理前签发的旧请求必须被拒绝")
 	}
 }

@@ -131,11 +131,13 @@ type Server struct {
 	fileAppendMu sync.Mutex
 	// revoked stores the newest revocation cutoff by task. A newly issued
 	// capability naturally re-enables an explicitly resumed task.
-	revoked    map[int64]int64
-	paused     map[int64]bool
-	active     map[int64]map[*exec.Cmd]struct{}
-	activeHTTP map[int64]map[*activeHTTPRequest]struct{}
-	scratchTTL time.Duration
+	revoked map[int64]int64
+	paused  map[int64]bool
+	// 仅在清理旧工作时保留，后到的暂停、撤销或关闭会使这次恢复失效。
+	resumeInterrupted map[int64]bool
+	active            map[int64]map[*exec.Cmd]struct{}
+	activeHTTP        map[int64]map[*activeHTTPRequest]struct{}
+	scratchTTL        time.Duration
 }
 
 // NewServer constructs a Runner HTTP handler. Production callers must require
@@ -214,6 +216,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		used: make(map[string]int64), revoked: make(map[int64]int64), paused: make(map[int64]bool), active: make(map[int64]map[*exec.Cmd]struct{}), activeHTTP: make(map[int64]map[*activeHTTPRequest]struct{}), scratchTTL: defaultScratchTTL}, nil
 }
 
+// ResumeFrozenTaskPath 仅由 Supervisor 在确认容器从冻结状态解冻后使用。
+// 独立路径让不支持清理旧工作的旧版 Runner 明确拒绝该请求。
+const ResumeFrozenTaskPath = "/v1/tasks/resume-frozen"
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/health" {
 		s.health(w)
@@ -240,7 +246,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.revoke(w, r)
 	case "/v1/tasks/pause":
 		s.pauseTask(w, r)
-	case "/v1/tasks/resume":
+	case "/v1/tasks/resume", ResumeFrozenTaskPath:
 		s.resumeTask(w, r)
 	case "/v1/tasks/close":
 		s.closeTask(w, r)
@@ -351,24 +357,45 @@ func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid resume capability", http.StatusUnauthorized)
 		return
 	}
-	if !s.consume(claim, time.Now()) {
+	drain, accepted := s.beginResume(claim, r.URL.Path == ResumeFrozenTaskPath)
+	if !accepted {
 		http.Error(w, "runner capability already used or revoked", http.StatusConflict)
 		return
 	}
-	if s.taskPaused(claim.TaskID) {
-		// A sandbox can be frozen after the first drain attempt times out. Once
-		// Docker unfreezes it, finish terminating any residual work before opening
-		// the Runner gate for the newly admitted task run.
+	if drain {
 		s.revokeTask(claim.TaskID, time.Now().UnixNano())
-		if err := s.waitForTaskIdle(r.Context(), claim.TaskID, taskWorkDrainTimeout); err != nil {
-			http.Error(w, "runner task work did not stop", http.StatusConflict)
+		err := s.waitForTaskIdle(r.Context(), claim.TaskID, taskWorkDrainTimeout)
+		s.mu.Lock()
+		interrupted := s.resumeInterrupted[claim.TaskID] || err != nil || r.Context().Err() != nil || s.taskHasActiveWorkLocked(claim.TaskID)
+		delete(s.resumeInterrupted, claim.TaskID)
+		if !interrupted {
+			s.paused[claim.TaskID] = false
+		}
+		s.mu.Unlock()
+		if interrupted {
+			http.Error(w, "runner task resume interrupted or work did not stop", http.StatusConflict)
 			return
 		}
 	}
-	s.mu.Lock()
-	s.paused[claim.TaskID] = false
-	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) beginResume(claim Capability, thawed bool) (drain, accepted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.resumeInterrupted[claim.TaskID]; busy || !s.consumeLocked(claim, time.Now()) {
+		return false, false
+	}
+	// 没有发生冻结时重复恢复无需中断正常工作。Docker 单独冻结时不能依赖本地暂停标志。
+	if !thawed && !s.paused[claim.TaskID] {
+		return false, true
+	}
+	if s.resumeInterrupted == nil {
+		s.resumeInterrupted = make(map[int64]bool)
+	}
+	s.resumeInterrupted[claim.TaskID] = false
+	s.paused[claim.TaskID] = true
+	return true, true
 }
 
 func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
@@ -396,6 +423,10 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) consume(claim Capability, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.consumeLocked(claim, now)
+}
+
+func (s *Server) consumeLocked(claim Capability, now time.Time) bool {
 	for id, expiresAt := range s.used {
 		if expiresAt <= now.UnixNano() {
 			delete(s.used, id)
@@ -414,6 +445,11 @@ func (s *Server) consume(claim Capability, now time.Time) bool {
 	switch claim.Operation {
 	case operationPauseTask:
 		s.paused[claim.TaskID] = true
+		fallthrough
+	case operationRevokeTask, operationCloseTask:
+		if _, busy := s.resumeInterrupted[claim.TaskID]; busy {
+			s.resumeInterrupted[claim.TaskID] = true
+		}
 	}
 	s.used[claim.ID] = claim.ExpiresAt
 	return true
@@ -448,17 +484,24 @@ func (s *Server) taskHasActiveWorkLocked(taskID int64) bool {
 	return len(s.active[taskID]) > 0 || len(s.activeHTTP[taskID]) > 0
 }
 
-func (s *Server) trackCommand(claim Capability, cmd *exec.Cmd) bool {
+// 暂停可能发生在签名验证和启动进程之间。必须先检查，且撤销不能漏掉刚启动的进程。
+func (s *Server) startTaskCommand(ctx context.Context, claim Capability, cmd *exec.Cmd) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cutoff := s.revoked[claim.TaskID]; cutoff >= claim.IssuedAt {
-		return false
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cutoff := s.revoked[claim.TaskID]; s.paused[claim.TaskID] || cutoff >= claim.IssuedAt {
+		return fmt.Errorf("runner task has been paused or revoked")
+	}
+	if err := cmd.Start(); err != nil {
+		return err
 	}
 	if s.active[claim.TaskID] == nil {
 		s.active[claim.TaskID] = make(map[*exec.Cmd]struct{})
 	}
 	s.active[claim.TaskID][cmd] = struct{}{}
-	return true
+	return nil
 }
 
 func (s *Server) untrackCommand(taskID int64, cmd *exec.Cmd) {
@@ -641,13 +684,8 @@ func (s *Server) runCommand(ctx context.Context, claim Capability, request Comma
 	prepareCommandGroup(cmd)
 	var output commandOutputBuffer
 	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Start(); err != nil {
+	if err := s.startTaskCommand(commandCtx, claim, cmd); err != nil {
 		return CommandResponse{}, err
-	}
-	if !s.trackCommand(claim, cmd) {
-		stopCommandGroup(cmd)
-		_ = cmd.Wait()
-		return CommandResponse{}, fmt.Errorf("runner task has been revoked")
 	}
 	defer s.untrackCommand(claim.TaskID, cmd)
 	wait := make(chan error, 1)
