@@ -352,6 +352,7 @@ type egressRegistration struct {
 	taskID     int64
 	supervisor string
 	generation uint64
+	holdID     string
 }
 
 type egressRequest struct {
@@ -710,11 +711,13 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Method {
-	case http.MethodPut:
+	case http.MethodPut, http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, maxEgressAdminRequestBytes)
 		var request struct {
 			RunnerIP   string `json:"runner_ip"`
 			Supervisor string `json:"supervisor"`
+			Action     string `json:"action"`
+			HoldID     string `json:"hold_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			http.Error(w, "registration is invalid", http.StatusBadRequest)
@@ -727,6 +730,16 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimSpace(request.Supervisor) == "" {
 			http.Error(w, "supervisor is required", http.StatusBadRequest)
+			return
+		}
+		// 独立使用 POST，避免旧网关忽略冻结字段后按普通登记放行。
+		if r.Method == http.MethodPost {
+			if (request.Action != "suspend" && request.Action != "resume") || strings.TrimSpace(request.HoldID) == "" || len(request.HoldID) > 128 {
+				http.Error(w, "invalid registration transition", http.StatusBadRequest)
+				return
+			}
+		} else if request.Action != "" || request.HoldID != "" {
+			http.Error(w, "invalid registration", http.StatusBadRequest)
 			return
 		}
 		ip = ip.Unmap()
@@ -743,17 +756,37 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 				registration = existing
 			}
 		}
-		if !conflict {
-			if registration.generation == 0 {
-				p.nextGeneration++
-				registration.generation = p.nextGeneration
-			}
-			p.registrations[ip] = registration
-		}
-		p.mu.Unlock()
-		if conflict {
+		if conflict || (request.Action == "" && registration.holdID != "") ||
+			(request.Action == "resume" && registration.holdID != request.HoldID) {
+			p.mu.Unlock()
 			http.Error(w, "sandbox registration conflicts with an existing runner", http.StatusConflict)
 			return
+		}
+		var pending []<-chan struct{}
+		if request.Action == "suspend" {
+			registration.holdID = request.HoldID
+			pending = p.cancelTaskConnectionsLocked(taskID, registration.supervisor)
+		} else if request.Action == "resume" {
+			if len(p.cancelTaskConnectionsLocked(taskID, registration.supervisor)) != 0 {
+				p.mu.Unlock()
+				http.Error(w, "task egress connections have not closed", http.StatusConflict)
+				return
+			}
+			registration.holdID = ""
+		}
+		if registration.generation == 0 || request.Action != "" {
+			p.nextGeneration++
+			registration.generation = p.nextGeneration
+		}
+		p.registrations[ip] = registration
+		p.mu.Unlock()
+		if len(pending) != 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), egressConnectionDrainTimeout)
+			defer cancel()
+			if err := waitTaskConnections(ctx, pending); err != nil {
+				http.Error(w, "task egress connections did not close", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodDelete:
@@ -846,6 +879,13 @@ func (p *EgressProxy) unregisterAndCloseTask(ctx context.Context, taskID int64, 
 		return errors.New("sandbox egress task identity is invalid")
 	}
 	p.mu.Lock()
+	pending := p.cancelTaskConnectionsLocked(taskID, supervisor)
+	p.removeTaskRegistrationLocked(taskID, supervisor)
+	p.mu.Unlock()
+	return waitTaskConnections(ctx, pending)
+}
+
+func (p *EgressProxy) cancelTaskConnectionsLocked(taskID int64, supervisor string) []<-chan struct{} {
 	var pending []<-chan struct{}
 	for _, connection := range p.socksConnections {
 		if connection.registration.taskID == taskID && connection.registration.supervisor == supervisor {
@@ -859,9 +899,10 @@ func (p *EgressProxy) unregisterAndCloseTask(ctx context.Context, taskID int64, 
 			pending = append(pending, request.done)
 		}
 	}
-	p.removeTaskRegistrationLocked(taskID, supervisor)
-	p.mu.Unlock()
+	return pending
+}
 
+func waitTaskConnections(ctx context.Context, pending []<-chan struct{}) error {
 	for _, done := range pending {
 		select {
 		case <-done:
@@ -1022,7 +1063,7 @@ func (p *EgressProxy) registrationForRemote(remote string) (netip.Addr, egressRe
 	p.mu.RLock()
 	registration, ok := p.registrations[ip.Unmap()]
 	p.mu.RUnlock()
-	if !ok || registration.taskID <= 0 {
+	if !ok || registration.taskID <= 0 || registration.holdID != "" {
 		return netip.Addr{}, egressRegistration{}, errors.New("unregistered sandbox source")
 	}
 	return ip.Unmap(), registration, nil
@@ -1032,7 +1073,7 @@ func (p *EgressProxy) trackRegisteredRequest(parent context.Context, ip netip.Ad
 	ctx, cancel := context.WithCancel(parent)
 	p.mu.Lock()
 	registration, registered := p.registrations[ip.Unmap()]
-	if !registered || registration.taskID != taskID || registration.generation != generation {
+	if !registered || registration.holdID != "" || registration.taskID != taskID || registration.generation != generation {
 		p.mu.Unlock()
 		cancel()
 		return nil, nil, nil, false

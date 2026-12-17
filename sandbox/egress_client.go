@@ -85,6 +85,19 @@ func (c *EgressAdminClient) Register(ctx context.Context, taskID int64, runnerIP
 	}, http.StatusNoContent)
 }
 
+func (c *EgressAdminClient) SetRegistrationPaused(ctx context.Context, taskID int64, runnerIP, holdID string, paused bool) error {
+	if taskID <= 0 || strings.TrimSpace(runnerIP) == "" || strings.TrimSpace(holdID) == "" {
+		return errors.New("invalid sandbox egress transition")
+	}
+	action := "suspend"
+	if !paused {
+		action = "resume"
+	}
+	return c.request(ctx, http.MethodPost, "/v1/registrations/"+strconv.FormatInt(taskID, 10), map[string]string{
+		"runner_ip": runnerIP, "supervisor": c.supervisor, "action": action, "hold_id": holdID,
+	}, http.StatusNoContent)
+}
+
 func (c *EgressAdminClient) Unregister(ctx context.Context, taskID int64) error {
 	if taskID <= 0 {
 		return errors.New("sandbox egress task id is invalid")

@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -98,6 +99,7 @@ type DockerSupervisor struct {
 	lookupChecks    chan struct{}
 	bindingChecks   chan struct{}
 	bindingVersions map[int64]uint64
+	egressHolds     map[int64]string
 	endpoints       map[int64]string
 	knownContainers map[int64]string
 	profiles        map[int64]runner.SandboxProfile
@@ -121,6 +123,7 @@ type egressAdmin interface {
 	VerifyNetwork(context.Context, string) error
 	AuthorizeNetworkPool(context.Context, int64, string) error
 	Register(context.Context, int64, string) error
+	SetRegistrationPaused(context.Context, int64, string, string, bool) error
 	UnregisterAndClose(context.Context, int64) error
 	ClearSupervisor(context.Context) error
 }
@@ -168,6 +171,7 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 		lookupChecks:    make(chan struct{}, 1),
 		bindingChecks:   make(chan struct{}, 1),
 		bindingVersions: make(map[int64]uint64),
+		egressHolds:     make(map[int64]string),
 		endpoints:       make(map[int64]string),
 		knownContainers: make(map[int64]string),
 		profiles:        make(map[int64]runner.SandboxProfile),
@@ -404,6 +408,7 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 		return err
 	}
 	s.markDestroyedLocked(taskID, cause)
+	delete(s.egressHolds, taskID)
 	delete(s.pendingCleanup, taskID)
 	delete(s.expectedOrphans, taskID)
 	delete(s.knownContainers, taskID)
@@ -451,7 +456,7 @@ func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (t
 	return s.inspectTaskRunnerState(ctx, id)
 }
 
-func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool, initial *taskRunnerContainerState) error {
+func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool, initial *taskRunnerContainerState) (result error) {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
 	}
@@ -483,6 +488,12 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	if id == "" {
 		return nil
 	}
+	if paused {
+		// 先尝试冻结进程。即使 Docker 未确认，也要限制已核实任务的网关连接。
+		defer func() {
+			result = errors.Join(result, s.suspendEgressLocked(opCtx, taskID))
+		}()
+	}
 	state, err := s.inspectTaskRunnerState(opCtx, id)
 	if err != nil {
 		return err
@@ -494,11 +505,18 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 		return fmt.Errorf("task sandbox is not running")
 	}
 	if state.Paused == paused {
+		if !paused && s.egressHolds[taskID] != "" {
+			return errors.New("task egress is suspended without a confirmed container freeze")
+		}
 		s.recordTaskRunnerPausedLocked(taskID, id, state.Paused)
 		return nil
 	}
 	action := "pause"
 	if !paused {
+		// Docker 可能由其他组件单独冻结。旧的在途请求必须在解冻之前关闭。
+		if err := s.suspendEgressLocked(opCtx, taskID); err != nil {
+			return err
+		}
 		if err := s.verifyFrozenProcessesLocked(opCtx, taskID, name, id); err != nil {
 			return err
 		}
@@ -670,6 +688,7 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 				failures = append(failures, fmt.Errorf("task %d: %w", taskID, err))
 			} else {
 				s.markDestroyedLocked(taskID, cause)
+				delete(s.egressHolds, taskID)
 				s.pruneDestroyedMetricsLocked()
 				delete(s.pendingCleanup, taskID)
 				delete(s.expectedOrphans, taskID)
@@ -771,6 +790,9 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 			if err == nil && cause == "" && id != "" {
 				state, stateErr := s.inspectTaskRunnerState(ctx, id)
 				if stateErr == nil && state.Exists && state.Running && state.Paused {
+					if err := s.egress.UnregisterAndClose(ctx, taskID); err != nil {
+						failures = append(failures, fmt.Errorf("close frozen task %d egress: %w", taskID, err))
+					}
 					continue
 				}
 			}
@@ -798,11 +820,12 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 }
 
 type taskRunnerBinding struct {
-	taskID      int64
-	containerID string
-	endpoint    string
-	network     *taskNetwork
-	version     uint64
+	taskID         int64
+	containerID    string
+	endpoint       string
+	network        *taskNetwork
+	version        uint64
+	observedPaused bool
 }
 
 func pausedTaskIDs(runners []taskRunnerBinding) map[int64]struct{} {
@@ -818,11 +841,13 @@ func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners [
 	if err := s.verifyPausedRunners(ctx, runners); err != nil {
 		return err
 	}
+	holds := make(map[int64]string, len(runners))
 	for i, taskRunner := range runners {
 		if err := ctx.Err(); err != nil {
 			return s.rollbackPausedRegistrations(ctx, runners[:i], err)
 		}
-		if err := s.registerEgressLocked(ctx, taskRunner.taskID, taskRunner.endpoint); err != nil {
+		holds[taskRunner.taskID] = rand.Text()
+		if err := s.setEgressPaused(ctx, taskRunner.taskID, taskRunner.endpoint, holds[taskRunner.taskID], true); err != nil {
 			// 网关可能已完成登记，只是应答在途中丢失。
 			return s.rollbackPausedRegistrations(ctx, runners[:i+1], err)
 		}
@@ -832,6 +857,7 @@ func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners [
 	}
 	now := time.Now()
 	for _, taskRunner := range runners {
+		s.egressHolds[taskRunner.taskID] = holds[taskRunner.taskID]
 		s.endpoints[taskRunner.taskID] = taskRunner.endpoint
 		s.knownContainers[taskRunner.taskID] = taskRunner.containerID
 		if taskRunner.network != nil {
@@ -1036,6 +1062,9 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 	}
 	if _, pending := s.pendingCleanup[taskID]; pending {
 		return "", fmt.Errorf("task sandbox cleanup is pending")
+	}
+	if s.egressHolds[taskID] != "" {
+		return "", errors.New("task sandbox egress is suspended")
 	}
 	if profile != nil {
 		if current, exists := s.desiredProfiles[taskID]; exists {
@@ -1546,15 +1575,77 @@ func (s *DockerSupervisor) disconnectSandboxNetwork(ctx context.Context, name st
 	return nil
 }
 
+func egressRunnerIP(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) == nil {
+		return "", errors.New("inspect task sandbox: Runner has no private IP")
+	}
+	return u.Hostname(), nil
+}
+
+func (s *DockerSupervisor) setEgressPaused(ctx context.Context, taskID int64, endpoint, holdID string, paused bool) error {
+	ip, err := egressRunnerIP(endpoint)
+	if err != nil {
+		return err
+	}
+	return s.egress.SetRegistrationPaused(ctx, taskID, ip, holdID, paused)
+}
+
+func (s *DockerSupervisor) suspendEgressLocked(ctx context.Context, taskID int64) error {
+	endpoint := s.endpoints[taskID]
+	if endpoint == "" {
+		return s.egress.UnregisterAndClose(ctx, taskID)
+	}
+	// 即使网关应答丢失，周期核对也只能恢复冻结登记，不能重新开放出口。
+	holdID := rand.Text()
+	s.egressHolds[taskID] = holdID
+	if err := s.setEgressPaused(ctx, taskID, endpoint, holdID, true); err != nil {
+		// 旧网关不支持冻结登记，仍尝试关闭连接。本次操作保留失败状态。
+		return errors.Join(err, s.egress.UnregisterAndClose(ctx, taskID))
+	}
+	return nil
+}
+
+func (s *DockerSupervisor) confirmRunnerResume(ctx context.Context, taskID int64, initial taskRunnerContainerState, endpoint string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closing || s.pendingCleanup[taskID] != "" || s.knownContainers[taskID] != initial.containerID || s.endpoints[taskID] != endpoint {
+		return errors.New("task sandbox changed before egress resume")
+	}
+	holdID := s.egressHolds[taskID]
+	if !initial.Paused && holdID == "" {
+		return nil
+	}
+	if !initial.Paused || holdID == "" {
+		return errors.New("task sandbox freeze changed before egress resume")
+	}
+	state, err := s.inspectTaskRunnerState(ctx, initial.containerID)
+	if err != nil || !state.Exists || !state.Running || state.Paused {
+		return errors.New("cannot confirm running task before egress resume")
+	}
+	if err := s.setEgressPaused(ctx, taskID, endpoint, holdID, false); err != nil {
+		return err
+	}
+	delete(s.egressHolds, taskID)
+	s.bindingVersions[taskID]++
+	return nil
+}
+
 func (s *DockerSupervisor) registerEgressLocked(ctx context.Context, taskID int64, endpoint string) error {
+	if s.egressHolds[taskID] != "" {
+		return errors.New("task sandbox egress is suspended")
+	}
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) == nil {
-		return fmt.Errorf("inspect task sandbox: Runner has no private IP")
+	ip, err := egressRunnerIP(endpoint)
+	if err != nil {
+		return err
 	}
-	if err := s.egress.Register(ctx, taskID, u.Hostname()); err != nil {
+	if err := s.egress.Register(ctx, taskID, ip); err != nil {
 		return fmt.Errorf("register task sandbox egress: %w", err)
 	}
 	return nil
@@ -1590,7 +1681,8 @@ func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) err
 				failures = append(failures, fmt.Errorf("verify task %d before egress registration: %w", binding.taskID, err))
 				continue
 			}
-			verified = append(verified, binding)
+			// 批量检查可能只解析了部分状态，逐项核实后丢弃该批的冻结观测值。
+			verified = append(verified, s.cachedRunnerBindingLocked(binding.taskID))
 		}
 		bindings = verified
 	}
@@ -1600,6 +1692,18 @@ func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) err
 		}
 		if err := s.checkBindingCurrentLocked(binding); err != nil {
 			failures = append(failures, err)
+			continue
+		}
+		if binding.observedPaused && s.egressHolds[binding.taskID] == "" {
+			if err := s.suspendEgressLocked(ctx, binding.taskID); err != nil {
+				failures = append(failures, fmt.Errorf("suspend frozen task %d egress: %w", binding.taskID, err))
+			}
+			continue
+		}
+		if holdID := s.egressHolds[binding.taskID]; holdID != "" {
+			if err := s.setEgressPaused(ctx, binding.taskID, binding.endpoint, holdID, true); err != nil {
+				failures = append(failures, fmt.Errorf("restore frozen task %d egress reservation: %w", binding.taskID, err))
+			}
 			continue
 		}
 		if err := s.registerEgressLocked(ctx, binding.taskID, binding.endpoint); err != nil {

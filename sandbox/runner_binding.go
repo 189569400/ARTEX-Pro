@@ -17,8 +17,9 @@ func (s *DockerSupervisor) verifyRunnerBindings(ctx context.Context, runners []t
 		return ctx.Err()
 	}
 	args := []string{"container", "inspect", "--format", runnerBindingFormat}
-	expected := make(map[string]taskRunnerBinding, len(runners))
-	for _, task := range runners {
+	expected := make(map[string]*taskRunnerBinding, len(runners))
+	for i := range runners {
+		task := &runners[i]
 		if _, duplicate := expected[task.containerID]; duplicate || !validDockerID(task.containerID) {
 			return errors.New("invalid or duplicate task sandbox identity")
 		}
@@ -49,6 +50,7 @@ func (s *DockerSupervisor) verifyRunnerBindings(ctx context.Context, runners []t
 		if fields[5] != "true" && (requirePaused || fields[5] != "false") {
 			return fmt.Errorf("task %d sandbox pause state is not confirmed", task.taskID)
 		}
+		task.observedPaused = fields[5] == "true"
 		name := s.cfg.Network
 		if task.network != nil {
 			name = task.network.Name
@@ -119,7 +121,8 @@ func (s *DockerSupervisor) verifyCachedRunnerLocked(ctx context.Context, binding
 	if err := s.checkBindingCurrentLocked(binding); err != nil {
 		return err
 	}
-	err := s.inspectCachedBindingsLocked(ctx, []taskRunnerBinding{binding}, slot)
+	check := []taskRunnerBinding{binding}
+	err := s.inspectCachedBindingsLocked(ctx, check, slot)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -127,6 +130,10 @@ func (s *DockerSupervisor) verifyCachedRunnerLocked(ctx context.Context, binding
 		return changed
 	}
 	if err == nil {
+		// Docker 可能先于控制请求冻结容器，后续检查不能按活动任务重新授权。
+		if check[0].observedPaused && s.egressHolds[binding.taskID] == "" {
+			return s.suspendEgressLocked(ctx, binding.taskID)
+		}
 		return nil
 	}
 	// 按任务撤销网关权限。身份不明时不能用缓存地址操作容器或断开其网络。

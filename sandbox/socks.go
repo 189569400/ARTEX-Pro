@@ -195,7 +195,7 @@ func (p *EgressProxy) trackSOCKS(conn net.Conn, expected egressRegistration, can
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	registration, ok := p.registrations[ip.Unmap()]
-	if !ok || registration != expected {
+	if !ok || registration.holdID != "" || registration != expected {
 		return false
 	}
 	p.socksConnections[conn] = socksConnection{registration: registration, cancel: cancel, done: make(chan struct{})}
@@ -215,7 +215,7 @@ func (p *EgressProxy) markSOCKSEstablished(conn net.Conn, expected egressRegistr
 	defer p.mu.Unlock()
 	connection, active := p.socksConnections[conn]
 	registration, registered := p.registrations[ip.Unmap()]
-	if !active || !registered || connection.registration != expected || registration != expected {
+	if !active || !registered || registration.holdID != "" || connection.registration != expected || registration != expected {
 		return false
 	}
 	connection.established = true

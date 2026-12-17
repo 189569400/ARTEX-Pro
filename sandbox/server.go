@@ -57,6 +57,7 @@ type taskRunnerStateResolver interface {
 
 type taskRunnerConditionalResumer interface {
 	resumeFromState(context.Context, int64, taskRunnerContainerState) error
+	confirmRunnerResume(context.Context, int64, taskRunnerContainerState, string) error
 }
 
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
@@ -411,6 +412,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return true
 	}
 	var initial taskRunnerContainerState
+	guarded, guardedResume := controller.(taskRunnerConditionalResumer)
 	if stateResolver, ok := s.resolver.(taskRunnerStateResolver); ok {
 		ctx := r.Context()
 		if pausing {
@@ -428,6 +430,10 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 			return
 		}
 		if !state.Exists || (pausing && (!state.Running || state.Paused)) {
+			// 已冻结容器不能接收暂停请求，仍须确认网关已关闭旧连接。
+			if guardedResume && pausing && state.Exists && state.Paused && !freeze() {
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -482,7 +488,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 	// 恢复路径取决于先前的冻结状态，不能用同一请求解冻后来才暂停的容器。
-	if guarded, ok := controller.(taskRunnerConditionalResumer); ok && initial.Exists {
+	if guardedResume && initial.Exists {
 		err = guarded.resumeFromState(r.Context(), claim.TaskID, initial)
 	} else {
 		err = controller.Resume(r.Context(), claim.TaskID)
@@ -525,6 +531,14 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		}
 		writeTaskControlError(w, forwarded)
 		return
+	}
+	if guardedResume && initial.Exists {
+		if err := guarded.confirmRunnerResume(r.Context(), claim.TaskID, initial, endpoint); err != nil || requestCtx.Err() != nil {
+			if freeze() {
+				http.Error(w, "task Runner egress resume failed", http.StatusBadGateway)
+			}
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -38,8 +38,8 @@ type recoveryGateway struct {
 	timeoutTask   int64
 }
 
-func (g *recoveryGateway) Register(ctx context.Context, taskID int64, ip string) error {
-	if err := g.recordingEgressAdmin.Register(ctx, taskID, ip); err != nil {
+func (g *recoveryGateway) SetRegistrationPaused(ctx context.Context, taskID int64, ip, holdID string, paused bool) error {
+	if err := g.recordingEgressAdmin.SetRegistrationPaused(ctx, taskID, ip, holdID, paused); err != nil {
 		return err
 	}
 	return g.afterRegister(taskID)
@@ -99,13 +99,13 @@ func TestDockerSupervisorAdoptionChecksBatchBeforeRegistration(t *testing.T) {
 			}
 			err = s.adoptPausedTaskRunners(t.Context(), runners)
 			if name == "valid_reordered" {
-				if err != nil || len(s.endpoints) != len(runners) || len(gateway.registered) != len(runners) {
+				if err != nil || len(s.endpoints) != len(runners) || len(gateway.suspended) != len(runners) || len(gateway.registered) != 0 {
 					t.Fatalf("完整批次应按容器身份恢复，错误 %v", err)
 				}
 				return
 			}
-			if err == nil || len(gateway.registered) != 0 || len(s.endpoints) != 0 {
-				t.Fatalf("无效批次不应登记出口或发布任务，已登记 %d 个", len(gateway.registered))
+			if err == nil || len(gateway.registered)+len(gateway.suspended) != 0 || len(s.endpoints) != 0 {
+				t.Fatal("无效批次不应登记出口或发布任务")
 			}
 		})
 	}
@@ -134,7 +134,7 @@ func TestDockerSupervisorAdoptionRollsBackAttemptedRegistrations(t *testing.T) {
 	if !errors.Is(err, lostReply) || !errors.Is(err, revokeErr) {
 		t.Errorf("应同时保留登记和撤销失败原因，实际 %v", err)
 	}
-	if len(gateway.registered) != 2 || len(gateway.closed) != 2 || gateway.closed[0] != 42 || gateway.closed[1] != 43 || gateway.clearCount != 0 {
+	if len(gateway.registered) != 0 || len(gateway.suspended) != 2 || len(gateway.closed) != 2 || gateway.closed[0] != 42 || gateway.closed[1] != 43 || gateway.clearCount != 0 {
 		t.Errorf("只能撤销本轮已尝试的两个任务，包括应答丢失的任务，实际 %v", gateway.closed)
 	}
 	if len(s.metrics)+len(s.endpoints)+len(s.knownContainers) != 0 {

@@ -259,8 +259,8 @@ func TestTaskNetworkSupervisorPreservesPausedRunnerAcrossRestart(t *testing.T) {
 	if _, ok := f.network.info.Containers[f.network.supervisor]; !ok {
 		t.Fatal("new Supervisor was not attached to the retained task network")
 	}
-	if len(egress.registered) != 2 || egress.registered[1].taskID != 42 || egress.registered[1].ip != f.runnerIP {
-		t.Fatalf("egress identity was not restored: %#v", egress.registered)
+	if len(egress.registered) != 1 || len(egress.suspended) != 1 || egress.suspended[0].taskID != 42 || egress.suspended[0].ip != f.runnerIP {
+		t.Fatalf("frozen egress identity was not reserved: %#v", egress.suspended)
 	}
 }
 

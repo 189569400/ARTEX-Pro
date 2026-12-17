@@ -46,6 +46,10 @@ func (f *contextCheckingCommandRunner) Run(ctx context.Context, name string, arg
 
 type fakeEgressAdmin struct{}
 
+func (fakeEgressAdmin) SetRegistrationPaused(context.Context, int64, string, string, bool) error {
+	return nil
+}
+
 func (fakeEgressAdmin) Ready(context.Context) error                               { return nil }
 func (fakeEgressAdmin) VerifyNetwork(context.Context, string) error               { return nil }
 func (fakeEgressAdmin) AuthorizeNetworkPool(context.Context, int64, string) error { return nil }
@@ -53,14 +57,26 @@ func (fakeEgressAdmin) Register(context.Context, int64, string) error           
 func (fakeEgressAdmin) UnregisterAndClose(context.Context, int64) error           { return nil }
 func (fakeEgressAdmin) ClearSupervisor(context.Context) error                     { return nil }
 
+type testEgressIdentity = struct {
+	taskID int64
+	ip     string
+}
+
 type recordingEgressAdmin struct {
-	registered []struct {
-		taskID int64
-		ip     string
-	}
+	suspended  []testEgressIdentity
+	registered []testEgressIdentity
 	closed     []int64
 	clearCount int
 	err        error
+}
+
+func (f *recordingEgressAdmin) SetRegistrationPaused(_ context.Context, taskID int64, ip, _ string, paused bool) error {
+	if paused {
+		f.suspended = append(f.suspended, testEgressIdentity{taskID, ip})
+	} else {
+		f.registered = append(f.registered, testEgressIdentity{taskID, ip})
+	}
+	return f.err
 }
 
 func (f *recordingEgressAdmin) VerifyNetwork(context.Context, string) error { return f.err }
@@ -85,10 +101,7 @@ func (f *recordingEgressAdmin) Register(_ context.Context, taskID int64, ip stri
 	if f.err != nil {
 		return f.err
 	}
-	f.registered = append(f.registered, struct {
-		taskID int64
-		ip     string
-	}{taskID, ip})
+	f.registered = append(f.registered, testEgressIdentity{taskID, ip})
 	return nil
 }
 func (f *recordingEgressAdmin) UnregisterAndClose(_ context.Context, taskID int64) error {
@@ -516,8 +529,8 @@ func TestDockerSupervisorReconcilesPausedSharedNetworkRunner(t *testing.T) {
 	if err != nil || !found || endpoint != "http://192.0.2.42:8790" {
 		t.Fatalf("recovered endpoint=%q found=%t err=%v", endpoint, found, err)
 	}
-	if len(egress.registered) != 1 || egress.registered[0].taskID != 42 || egress.registered[0].ip != "192.0.2.42" {
-		t.Fatalf("paused Runner egress identity = %#v", egress.registered)
+	if len(egress.registered) != 0 || len(egress.suspended) != 1 || egress.suspended[0].taskID != 42 || egress.suspended[0].ip != "192.0.2.42" {
+		t.Fatalf("paused Runner egress reservation = %#v", egress.suspended)
 	}
 	if len(restarted.metrics) != 1 || !restarted.metrics[42].metric.Paused {
 		t.Fatalf("paused Runner metrics = %#v", restarted.metrics)
