@@ -55,9 +55,14 @@ type taskRunnerStateResolver interface {
 	TaskRunnerState(context.Context, int64) (taskRunnerContainerState, error)
 }
 
+type taskRunnerResume struct {
+	initial taskRunnerContainerState
+	holdID  string
+}
+
 type taskRunnerConditionalResumer interface {
-	resumeFromState(context.Context, int64, taskRunnerContainerState) error
-	confirmRunnerResume(context.Context, int64, taskRunnerContainerState, string) error
+	resumeFromState(context.Context, int64, taskRunnerContainerState) (taskRunnerResume, error)
+	confirmRunnerResume(context.Context, int64, taskRunnerResume, string) error
 }
 
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
@@ -488,8 +493,9 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 	// 恢复路径取决于先前的冻结状态，不能用同一请求解冻后来才暂停的容器。
+	var attempt taskRunnerResume
 	if guardedResume && initial.Exists {
-		err = guarded.resumeFromState(r.Context(), claim.TaskID, initial)
+		attempt, err = guarded.resumeFromState(r.Context(), claim.TaskID, initial)
 	} else {
 		err = controller.Resume(r.Context(), claim.TaskID)
 	}
@@ -533,7 +539,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 	if guardedResume && initial.Exists {
-		if err := guarded.confirmRunnerResume(r.Context(), claim.TaskID, initial, endpoint); err != nil || requestCtx.Err() != nil {
+		if err := guarded.confirmRunnerResume(r.Context(), claim.TaskID, attempt, endpoint); err != nil || requestCtx.Err() != nil {
 			if freeze() {
 				http.Error(w, "task Runner egress resume failed", http.StatusBadGateway)
 			}
@@ -594,6 +600,9 @@ func (s *Server) forward(w http.ResponseWriter, original *http.Request, endpoint
 		w.Header().Set("Content-Type", contentType)
 	}
 	w.WriteHeader(resp.StatusCode)
+	if len(responseBody) == 0 {
+		return resp.StatusCode
+	}
 	if _, err := w.Write(responseBody); err != nil {
 		log.Printf("[sandbox] Runner response forwarding failed for %s: %v", original.URL.Path, err)
 	}

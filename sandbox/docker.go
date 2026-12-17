@@ -426,8 +426,10 @@ func (s *DockerSupervisor) Resume(ctx context.Context, taskID int64) error {
 	return s.setTaskPaused(ctx, taskID, false, nil)
 }
 
-func (s *DockerSupervisor) resumeFromState(ctx context.Context, taskID int64, initial taskRunnerContainerState) error {
-	return s.setTaskPaused(ctx, taskID, false, &initial)
+func (s *DockerSupervisor) resumeFromState(ctx context.Context, taskID int64, initial taskRunnerContainerState) (taskRunnerResume, error) {
+	attempt := taskRunnerResume{initial: initial}
+	err := s.setTaskPaused(ctx, taskID, false, &attempt)
+	return attempt, err
 }
 
 func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (taskRunnerContainerState, error) {
@@ -456,7 +458,7 @@ func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (t
 	return s.inspectTaskRunnerState(ctx, id)
 }
 
-func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool, initial *taskRunnerContainerState) (result error) {
+func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool, attempt *taskRunnerResume) (result error) {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
 	}
@@ -482,7 +484,7 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	if err := s.verifyTrackedContainerID(taskID, id); err != nil {
 		return err
 	}
-	if initial != nil && (id == "" || id != initial.containerID) {
+	if attempt != nil && (id == "" || id != attempt.initial.containerID) {
 		return errors.New("task sandbox changed before resume")
 	}
 	if id == "" {
@@ -498,7 +500,7 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	if err != nil {
 		return err
 	}
-	if initial != nil && state != *initial {
+	if attempt != nil && state != attempt.initial {
 		return errors.New("task sandbox state changed before resume")
 	}
 	if !state.Running {
@@ -516,6 +518,10 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 		// Docker 可能由其他组件单独冻结。旧的在途请求必须在解冻之前关闭。
 		if err := s.suspendEgressLocked(opCtx, taskID); err != nil {
 			return err
+		}
+		// 两次解冻可能使用同一容器和地址。每个确认只能解除自己这次的出口限制。
+		if attempt != nil {
+			attempt.holdID = s.egressHolds[taskID]
 		}
 		if err := s.verifyFrozenProcessesLocked(opCtx, taskID, name, id); err != nil {
 			return err
@@ -1606,27 +1612,37 @@ func (s *DockerSupervisor) suspendEgressLocked(ctx context.Context, taskID int64
 	return nil
 }
 
-func (s *DockerSupervisor) confirmRunnerResume(ctx context.Context, taskID int64, initial taskRunnerContainerState, endpoint string) error {
+func (s *DockerSupervisor) confirmRunnerResume(ctx context.Context, taskID int64, attempt taskRunnerResume, endpoint string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.closing || s.pendingCleanup[taskID] != "" || s.knownContainers[taskID] != initial.containerID || s.endpoints[taskID] != endpoint {
+	binding := s.cachedRunnerBindingLocked(taskID)
+	if s.closing || s.pendingCleanup[taskID] != "" || binding.containerID != attempt.initial.containerID || binding.endpoint != endpoint {
 		return errors.New("task sandbox changed before egress resume")
 	}
-	holdID := s.egressHolds[taskID]
-	if !initial.Paused && holdID == "" {
+	if !attempt.initial.Paused && s.egressHolds[taskID] == "" {
 		return nil
 	}
-	if !initial.Paused || holdID == "" {
+	if !attempt.initial.Paused || attempt.holdID == "" || s.egressHolds[taskID] != attempt.holdID {
 		return errors.New("task sandbox freeze changed before egress resume")
 	}
-	state, err := s.inspectTaskRunnerState(ctx, initial.containerID)
-	if err != nil || !state.Exists || !state.Running || state.Paused {
+	// Runner 清理可能耗时，发送请求前验证的网络地址此时可能已经失效。
+	check := []taskRunnerBinding{binding}
+	if err := s.inspectCachedBindingsLocked(ctx, check, s.lookupChecks); err != nil {
+		return err
+	}
+	if err := s.checkBindingCurrentLocked(binding); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if check[0].observedPaused || s.egressHolds[taskID] != attempt.holdID {
 		return errors.New("cannot confirm running task before egress resume")
 	}
-	if err := s.setEgressPaused(ctx, taskID, endpoint, holdID, false); err != nil {
+	if err := s.setEgressPaused(ctx, taskID, endpoint, attempt.holdID, false); err != nil {
 		return err
 	}
 	delete(s.egressHolds, taskID)

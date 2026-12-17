@@ -184,6 +184,48 @@ func TestDockerSupervisorResumeRejectsChangedFreezeState(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorFrozenEgressConfirmationYieldsToControl(t *testing.T) {
+	for _, action := range []string{"pause", "stop", "cancel", "other_task"} {
+		t.Run(action, func(t *testing.T) {
+			s, gateway, d := newDelayedBindingCache(t)
+			d.paused = true
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			initial, err := s.TaskRunnerState(ctx, 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := s.resumeFromState(ctx, 42, initial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := s.endpoints[42]
+			err = d.duringCheck(t, func() error {
+				return s.confirmRunnerResume(ctx, 42, attempt, endpoint)
+			}, func() error {
+				switch action {
+				case "pause":
+					return s.Pause(ctx, 42)
+				case "stop":
+					return s.Stop(ctx, 42, runner.TaskDestructionCauseStoppedByUser)
+				case "other_task":
+					return s.Stop(ctx, 43, runner.TaskDestructionCauseStoppedByUser)
+				default:
+					cancel()
+					return nil
+				}
+			})
+			if action == "other_task" {
+				if err != nil || len(gateway.registered) != 1 || gateway.registered[0].taskID != 42 {
+					t.Fatalf("其他任务停止后应仍能确认本任务的恢复: %v", err)
+				}
+			} else if err == nil || len(gateway.registered) != 0 {
+				t.Fatal("恢复确认失效后不能重新授权出口")
+			}
+		})
+	}
+}
+
 func TestDockerSupervisorBindingDiscardsSupersededResults(t *testing.T) {
 	for _, change := range []string{"pause_resume", "revoked", "replaced", "profile", "closing"} {
 		t.Run(change, func(t *testing.T) {

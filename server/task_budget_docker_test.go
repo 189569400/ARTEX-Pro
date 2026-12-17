@@ -28,10 +28,11 @@ var budgetDockerImage = flag.String("budget-docker-image", "", "指定本地已�
 // 只接入生命周期操作，不给合成任务提供宿主机命令或文件工具。
 type budgetDockerRunner struct {
 	agent.WorkerCommandRunner
-	supervisor *sandbox.DockerSupervisor
-	instance   string
-	image      string
-	taskID     atomic.Int64
+	supervisor     *sandbox.DockerSupervisor
+	instance       string
+	image          string
+	taskID         atomic.Int64
+	closeRequested atomic.Bool
 }
 
 func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
@@ -41,14 +42,33 @@ func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
 		t.Fatalf("找不到本机验收镜像: %v", err)
 	}
 	r := &budgetDockerRunner{image: strings.TrimSpace(string(out)), instance: "budget-" + uuid.NewString()}
-	// 容器无网络，也不启动代理。控制面地址只指向本机拒绝请求的临时服务。
+	// 预置容器没有出口地址，冻结时仍需由实际的管理接口确认关闭。数据面不监听。
 	local := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(local.Close)
+	adminToken := uuid.NewString()
+	proxy, err := sandbox.NewEgressProxy(sandbox.EgressProxyConfig{
+		ListenAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0", UpstreamAddr: "127.0.0.1:0",
+		PolicyEndpoint: local.URL, PolicyToken: uuid.NewString(), AdminToken: adminToken,
+		TrafficProxyURL: local.URL, ProtectedCIDRs: []string{"127.0.0.0/8"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := proxy.AdminHandler()
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if id := r.taskID.Load(); id > 0 && req.Method == http.MethodDelete &&
+			req.URL.Path == "/v1/registrations/"+strconv.FormatInt(id, 10) &&
+			req.URL.Query().Get("supervisor") == r.instance && req.URL.Query().Get("close_active") == "true" {
+			r.closeRequested.Store(true)
+		}
+		handler.ServeHTTP(w, req)
+	}))
+	t.Cleanup(admin.Close)
 	dir := t.TempDir()
 	r.supervisor, err = sandbox.NewDockerSupervisor(sandbox.Config{
 		Instance: r.instance, Image: r.image, Network: "none",
 		PublicKeyPath: filepath.Join(dir, "unused.pub"), EgressProxyCAPath: filepath.Join(dir, "unused.crt"),
-		EgressProxyURL: local.URL, EgressAdminURL: local.URL, EgressAdminToken: uuid.NewString(),
+		EgressProxyURL: local.URL, EgressAdminURL: admin.URL, EgressAdminToken: adminToken,
 		CPU: "0.5", Memory: "64m", PIDs: 16,
 	})
 	if err != nil {
@@ -133,6 +153,9 @@ func (r *budgetDockerRunner) checkFrozen(t *testing.T, s *Server, id int64) {
 	}
 	if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, errTaskTokenLimitReached) {
 		t.Fatalf("额度耗尽时应拦截恢复请求: %v", err)
+	}
+	if !r.closeRequested.Load() {
+		t.Fatal("额度耗尽后出口网关未收到该任务的连接关闭请求")
 	}
 	state, err := r.supervisor.TaskRunnerState(t.Context(), id)
 	if err != nil || !state.Exists || !state.Running || !state.Paused {

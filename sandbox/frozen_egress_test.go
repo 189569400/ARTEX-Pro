@@ -118,6 +118,74 @@ func TestDockerSupervisorFrozenEgressUntilRunnerAck(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorFrozenEgressChecksRunnerAck(t *testing.T) {
+	for _, change := range []string{"address", "network", "frozen", "unavailable", "later_resume"} {
+		t.Run(change, func(t *testing.T) {
+			s, _, d := newDelayedBindingCache(t)
+			d.first.Store(true)
+			ctx := t.Context()
+			proxy := localEgressAdmin(t, s)
+			if err := s.ReconcileEgressRegistrations(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Pause(ctx, 42); err != nil {
+				t.Fatal(err)
+			}
+			name, err := s.sandboxName(42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := d.rows[name]
+			remote := strings.TrimPrefix(s.endpoints[42], "http://")
+			signer, gateway := newSandboxServer(t, s)
+			attempts := 0
+			gateway.http.Transport = artifactResponseTransport(func(*http.Request) (*http.Response, error) {
+				attempts++
+				// 最后一次地址查询已经结束，模拟 Runner 清理旧任务期间发生的变化。
+				if attempts == 1 {
+					switch change {
+					case "address":
+						d.rows[name] = strings.Replace(original, netip.MustParseAddrPort(remote).Addr().String(), "192.0.2.50", 1)
+					case "network":
+						d.rows[name] = strings.Replace(original, "|"+s.cfg.Network+"|", "|other|", 1)
+					case "frozen":
+						d.rows[name] = strings.Replace(original, "|true|false|", "|true|true|", 1)
+					case "unavailable":
+						d.failLater = true
+					case "later_resume":
+						if err := s.Pause(ctx, 42); err != nil {
+							t.Fatal(err)
+						}
+						if err := s.Resume(ctx, 42); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			})
+			resume := func() int {
+				response := httptest.NewRecorder()
+				gateway.ServeHTTP(response, lifecycleRequest(t, ctx, signer, false))
+				return response.Code
+			}
+			code := resume()
+			if _, _, err := proxy.registrationForRemote(remote); err == nil {
+				t.Error("过期确认重新开放了原任务地址的出口")
+			}
+			if attempts != 1 || code != http.StatusBadGateway || !d.paused {
+				t.Fatalf("过期确认应触发重新冻结，确认次数 %d，状态码 %d，冻结 %t", attempts, code, d.paused)
+			}
+			d.rows[name], d.failLater = original, false
+			if code := resume(); code != http.StatusNoContent || attempts != 2 || d.paused {
+				t.Fatalf("重新核对后应能恢复任务，状态码 %d", code)
+			}
+			if _, reg, err := proxy.registrationForRemote(remote); err != nil || reg.taskID != 42 {
+				t.Fatal("新确认未恢复对应任务的出口")
+			}
+		})
+	}
+}
+
 func TestDockerSupervisorAdoptsFrozenEgressWithoutAccess(t *testing.T) {
 	runners, rows := pausedRecoveryBatch(t)
 	s, err := newTestDockerSupervisor(t, testConfig(), &fakeCommandRunner{output: []byte(strings.Join(rows, "\n"))})
