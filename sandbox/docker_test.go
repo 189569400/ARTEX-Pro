@@ -478,6 +478,8 @@ func TestDockerSupervisorReconcilesPausedSharedNetworkRunner(t *testing.T) {
 			return []byte(runnerID + "|paused|42\n"), nil
 		case "container":
 			switch args[3] {
+			case pausedRunnerFormat:
+				return renderPausedRunnerInspection(42, runnerID, true, testConfig().Network, strings.Repeat("b", 64), "192.0.2.42")
 			case taskContainerOwnershipFormat:
 				return []byte(runnerID + "|worker-runner|artex-supervisor|42"), nil
 			case `{{.State.Running}}|{{.State.Paused}}`:

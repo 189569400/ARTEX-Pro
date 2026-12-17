@@ -42,9 +42,8 @@ func (s *DockerSupervisor) initializeTaskNetworks(ctx context.Context) error {
 	return nil
 }
 
-func (s *DockerSupervisor) verifyTaskNetworkRunner(ctx context.Context, taskID int64, runnerID, endpoint string) error {
-	network, ok := s.ownedNetworks[taskID]
-	if !ok || !validDockerID(network.ID) || !validDockerID(runnerID) {
+func (s *DockerSupervisor) verifyTaskNetworkRunner(ctx context.Context, taskID int64, network taskNetwork, runnerID, endpoint string) error {
+	if network.TaskID != taskID || !validDockerID(network.ID) || !validDockerID(runnerID) {
 		return errors.New("task network or runner ID is not tracked")
 	}
 	if err := s.taskNetworks.attachTrustedMembers(ctx, network, runnerID); err != nil {
@@ -113,23 +112,19 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if id == "" {
-			continue
-		}
 		if id != parts[0] {
 			return errors.New("orphan task runner ID changed")
 		}
 		if parts[1] == "paused" {
 			network, ok := byTask[taskID]
 			if ok {
-				s.ownedNetworks[taskID] = network
 				state, stateErr := s.inspectTaskRunnerState(ctx, id)
 				if stateErr == nil && state.Exists && state.Running && state.Paused {
 					endpoint, endpointErr := s.inspectEndpointOnNetwork(ctx, id, network.Name)
 					if endpointErr != nil {
 						return endpointErr
 					}
-					if err := s.verifyTaskNetworkRunner(ctx, taskID, id, endpoint); err != nil {
+					if err := s.verifyTaskNetworkRunner(ctx, taskID, network, id, endpoint); err != nil {
 						return fmt.Errorf("recover paused task %d sandbox: %w", taskID, err)
 					}
 					paused = append(paused, pausedTaskRunner{taskID: taskID, containerID: id, endpoint: endpoint, network: &network})

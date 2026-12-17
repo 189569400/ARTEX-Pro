@@ -708,10 +708,21 @@ func pausedTaskIDs(runners []pausedTaskRunner) map[int64]struct{} {
 }
 
 func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners []pausedTaskRunner) error {
-	for _, taskRunner := range runners {
-		if err := s.registerEgressLocked(ctx, taskRunner.taskID, taskRunner.endpoint); err != nil {
-			return err
+	// 清理遗留资源和网关登记都可能耗时，登记前和发布路由前分别核对。
+	if err := s.verifyPausedRunners(ctx, runners); err != nil {
+		return err
+	}
+	for i, taskRunner := range runners {
+		if err := ctx.Err(); err != nil {
+			return s.rollbackPausedRegistrations(ctx, runners[:i], err)
 		}
+		if err := s.registerEgressLocked(ctx, taskRunner.taskID, taskRunner.endpoint); err != nil {
+			// 网关可能已完成登记，只是应答在途中丢失。
+			return s.rollbackPausedRegistrations(ctx, runners[:i+1], err)
+		}
+	}
+	if err := s.verifyPausedRunners(ctx, runners); err != nil {
+		return s.rollbackPausedRegistrations(ctx, runners, err)
 	}
 	now := time.Now()
 	for _, taskRunner := range runners {
@@ -988,7 +999,7 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 	endpoint, inspectErr := s.inspectEndpointOnNetwork(ctx, id, networkName)
 	if inspectErr == nil {
 		if s.taskNetworks != nil {
-			inspectErr = s.verifyTaskNetworkRunner(ctx, taskID, id, endpoint)
+			inspectErr = s.verifyTaskNetworkRunner(ctx, taskID, s.ownedNetworks[taskID], id, endpoint)
 		}
 	}
 	if inspectErr == nil {

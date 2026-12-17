@@ -63,6 +63,14 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 		}
 	}
 	check(true)
+	// 无网络容器能提供真实冻结状态，但不能作为带网络的旧任务恢复。
+	inspection, err := docker.Run(ctx, "docker", "container", "inspect", "--format", pausedRunnerFormat, name)
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(inspection)), id+"|worker-runner|"+cfg.Instance+"|42|true|true|none|") {
+		t.Fatalf("重启复查无法确认测试容器的身份和冻结状态: %v", err)
+	}
+	if err := supervisor.verifyPausedRunners(ctx, []pausedTaskRunner{{taskID: 42, containerID: id}}); err == nil {
+		t.Fatal("不应接受缺少任务网络的旧容器")
+	}
 	// 本机接收端只负责在 Docker 已解冻后取消请求，容器始终无网络且只运行 sleep。
 	requestCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
