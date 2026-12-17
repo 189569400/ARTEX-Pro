@@ -358,6 +358,150 @@ type dedicatedTaskRunnerLifecycleFake struct {
 
 func (*dedicatedTaskRunnerLifecycleFake) UsesDedicatedWorkerRunner() bool { return true }
 
+type sampledTaskRunner struct {
+	*dedicatedTaskRunnerLifecycleFake
+	sample func() (runner.SandboxMetrics, error)
+}
+
+func (r *sampledTaskRunner) SandboxMetrics(context.Context) (runner.SandboxMetrics, error) {
+	return r.sample()
+}
+
+func TestTaskRunnerPauseRequiresFreshConfirmation(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			metric runner.SandboxTaskMetric
+			offset time.Duration
+			err    error
+		}{
+			{name: "running"},
+			{name: "unconfirmed", metric: runner.SandboxTaskMetric{Paused: true, PauseUnconfirmed: true}},
+			{name: "old", metric: runner.SandboxTaskMetric{Paused: true}, offset: -time.Second},
+			{name: "future", metric: runner.SandboxTaskMetric{Paused: true}, offset: time.Minute},
+			{name: "unavailable", err: errors.New("synthetic transport error")},
+		} {
+			t.Run(fmt.Sprintf("isolated=%t/%s", isolated, tc.name), func(t *testing.T) {
+				task := &Task{ID: "29", Status: "running", FirstRunAt: time.Now().Unix(), Paused: true, AntiHoneypotEnabled: isolated}
+				m := &Manager{tasks: map[string]*Task{task.ID: task}}
+				ctrl := &sampledTaskRunner{dedicatedTaskRunnerLifecycleFake: &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}}
+				s := &Server{m: m, engine: NewEngine(m), ctx: t.Context(), workerCommandRunner: ctrl, closing: true}
+				frozen := runner.SandboxTaskMetric{TaskID: 29, Paused: true}
+				before := time.Now().Add(-2 * time.Second)
+				s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: before, Tasks: []runner.SandboxTaskMetric{frozen}}, before)
+				ctrl.sample = func() (runner.SandboxMetrics, error) {
+					metric := tc.metric
+					metric.TaskID = 29
+					return runner.SandboxMetrics{CollectedAt: time.Now().Add(tc.offset), ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{metric}}, tc.err
+				}
+				out, err := s.applyTaskControl(task, "pause")
+				if err == nil || out.Paused || out.Status != "sandbox_lifecycle_error" || !s.engine.IsPaused(task.ID) || task.lifecycleSnapshot().SandboxError == "" {
+					t.Fatalf("缺少本次冻结确认时必须保留调度暂停并报告异常，响应=%+v err=%v", out, err)
+				}
+				ctrl.sample = func() (runner.SandboxMetrics, error) {
+					return runner.SandboxMetrics{CollectedAt: time.Now(), ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{frozen}}, nil
+				}
+				out, err = s.applyTaskControl(task, "pause")
+				dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+				s.applyTaskRunnerLifecycle(&dto, task, time.Now())
+				if err != nil || !out.Paused || out.Status != "paused" || !dto.RunnerPaused || task.lifecycleSnapshot().SandboxError != "" {
+					t.Fatalf("重新确认冻结后应清除异常，响应=%+v err=%v", out, err)
+				}
+			})
+		}
+	}
+}
+
+func TestTaskRunnerPauseWithoutContainerOrControl(t *testing.T) {
+	task := &Task{ID: "29", Paused: true}
+	s := &Server{engine: NewEngine(nil)}
+	if err := s.pauseTaskSandbox(t.Context(), task); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	if err := s.pauseTaskSandbox(t.Context(), task); err == nil {
+		t.Fatal("已知存在容器时缺少控制器应返回错误")
+	}
+	s.workerCommandRunner = &sampledTaskRunner{
+		dedicatedTaskRunnerLifecycleFake: &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}},
+		sample:                           func() (runner.SandboxMetrics, error) { return runner.SandboxMetrics{CollectedAt: time.Now()}, nil },
+	}
+	if err := s.pauseTaskSandbox(t.Context(), task); err != nil {
+		t.Fatal(err)
+	}
+	dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+	s.applyTaskRunnerLifecycle(&dto, task, time.Now())
+	if dto.Status != "paused" || dto.RunnerPaused || dto.RunnerExists {
+		t.Fatal("无容器的任务允许暂停调度，不能声称已冻结容器")
+	}
+}
+
+func TestTaskRunnerRemovalChecksPostCloseSample(t *testing.T) {
+	row := &db.Task{ID: 29, AntiHoneypotEnabled: true}
+	s := &Server{engine: NewEngine(nil)}
+	if err := s.releaseTaskBeforeRemoval(t.Context(), row); !errors.Is(err, errTaskRunnerRemoval) {
+		t.Fatal("未配置专用控制器时不应确认隔离任务已回收")
+	}
+	ctrl := &sampledTaskRunner{dedicatedTaskRunnerLifecycleFake: &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}}
+	s.workerCommandRunner = ctrl
+	for _, tc := range []struct {
+		name   string
+		sample runner.SandboxMetrics
+		err    error
+	}{
+		{name: "still-live", sample: runner.SandboxMetrics{ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{{TaskID: row.ID, Paused: true}}}},
+		{name: "incomplete", sample: runner.SandboxMetrics{ActiveRunners: 1}},
+		{name: "duplicate", sample: runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 30}, {TaskID: 30}}}},
+		{name: "old", sample: runner.SandboxMetrics{CollectedAt: time.Now().Add(-time.Second)}},
+		{name: "unavailable", err: errors.New("synthetic transport error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl.sample = func() (runner.SandboxMetrics, error) {
+				sample := tc.sample
+				if sample.CollectedAt.IsZero() {
+					sample.CollectedAt = time.Now()
+				}
+				return sample, tc.err
+			}
+			if err := s.releaseTaskBeforeRemoval(t.Context(), row); !errors.Is(err, errTaskRunnerRemoval) {
+				t.Fatal("回收请求已返回，但缺少可信的释放证据")
+			}
+		})
+	}
+	ctrl.sample = func() (runner.SandboxMetrics, error) {
+		now := time.Now()
+		return runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{
+			{TaskID: row.ID, DestroyedAt: &now}, {TaskID: 30},
+		}}, nil
+	}
+	if err := s.releaseTaskBeforeRemoval(t.Context(), row); err != nil || !s.taskRunnerExists(30, time.Now()) {
+		t.Fatalf("已确认释放时应保留其他任务的容器状态，err=%v", err)
+	}
+}
+
+func TestTaskRunnerRemovalNeedsDurableReleaseWhenStoppedOffline(t *testing.T) {
+	s, task, _, _ := newRemovalFixture(t, true)
+	s.workerCommandRunner = nil
+	s.engine.SetRunnerTaskCloserWithCause(nil)
+	id := mustTaskID(t, task.ID)
+	row := &db.Task{ID: id, Status: "stopped", AntiHoneypotEnabled: true}
+	if err := s.releaseTaskBeforeRemoval(t.Context(), row); !errors.Is(err, errTaskRunnerRemoval) {
+		t.Fatal("仅有停止状态不能证明沙箱已经释放")
+	}
+	if err := s.m.pg.SetTaskSandboxRunnerReleased(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.releaseTaskBeforeRemoval(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{{TaskID: id}}}, now)
+	if err := s.releaseTaskBeforeRemoval(t.Context(), row); !errors.Is(err, errTaskRunnerRemoval) {
+		t.Fatal("当前活动容器应优先于历史回收记录")
+	}
+}
+
 func (dedicatedRunnerWithoutCloser) UsesDedicatedWorkerRunner() bool { return true }
 
 func (f *taskRunnerLifecycleFake) PauseTask(_ context.Context, taskID int64) error {

@@ -16,8 +16,150 @@ import (
 	"testing"
 
 	pgdb "github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/traffic"
 )
+
+func newRemovalFixture(t *testing.T, isolated bool) (*Server, *Task, *taskRunnerLifecycleFake, string) {
+	t.Helper()
+	if _, _, err := pgdb.DSN(); err != nil {
+		t.Skip("requires a PostgreSQL fixture")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	s := newAdmissionTestServer(t, m, func(*Task) bool { return false })
+	task, err := m.CreateTaskWithOptions("回收测试", "合成数据", pgdb.TaskCreateOptions{AntiHoneypotEnabledOverride: new(bool)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	t.Cleanup(func() {
+		if _, err := m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(s.Close)
+	// 模拟历史隔离任务，避免修改其他测试共享的系统开关。
+	if isolated {
+		if _, err := m.pg.Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+		task.AntiHoneypotEnabled = true
+	}
+	if err := m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	workspace := taskWorkspaceDir(m.dir, task.ID, task.WorkspaceKey)
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(workspace, "fixture.txt")
+	if err := os.WriteFile(path, []byte("合成数据"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &taskRunnerLifecycleFake{err: errors.New("synthetic transport error")}
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{ctrl}
+	s.engine.SetRunnerTaskCloserWithCause(func(id int64, cause string) error {
+		return s.closeTaskRunner(t.Context(), id, cause)
+	})
+	return s, task, ctrl, path
+}
+
+func assertTaskRetained(t *testing.T, s *Server, task *Task, path string) {
+	t.Helper()
+	persisted, err := s.m.pg.GetTask(mustTaskID(t, task.ID))
+	if err != nil || persisted == nil || !persisted.Paused || s.engine.IsDeleting(task.ID) || !s.engine.IsPaused(task.ID) {
+		t.Fatalf("释放失败后应恢复任务的暂停状态，err=%v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "合成数据" {
+		t.Fatalf("释放失败后应保留原始文件，err=%v", err)
+	}
+}
+
+func TestArchiveRequiresRunnerReleaseBeforeCommit(t *testing.T) {
+	s, task, ctrl, path := newRemovalFixture(t, true)
+	id := mustTaskID(t, task.ID)
+	calls := 0
+	ctrl.onClose = func() { calls++ }
+	job, err := s.m.pg.QueueTaskArchive(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err == nil {
+		t.Fatal("释放失败时错误地完成了归档")
+	}
+	failed, err := s.m.pg.GetTaskArchive(job.ID)
+	if err != nil || failed == nil || failed.State != "archive_failed" || !strings.Contains(failed.Error, "释放") || strings.Contains(failed.Error, ctrl.err.Error()) {
+		t.Fatalf("应记录可重试且不包含底层通信信息的失败原因，err=%v", err)
+	}
+	assertTaskRetained(t, s, task, path)
+	ctrl.err = nil
+	if _, err := s.m.pg.QueueTaskArchive(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.m.pg.GetTaskArchive(job.ID)
+	if err != nil || ready == nil || ready.State != "ready" || calls != 2 || ctrl.closedTaskID != id || ctrl.cause != runner.TaskDestructionCauseDeleted || s.engine.IsDeleting(task.ID) {
+		t.Fatalf("重试成功后应完成归档，每次尝试仅释放一次，calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDeleteRequiresRunnerReleaseBeforeCommit(t *testing.T) {
+	s, task, ctrl, path := newRemovalFixture(t, false)
+	calls := 0
+	ctrl.onClose = func() { calls++ }
+	request := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodDelete, "/tasks", strings.NewReader(`{"delete_files":true}`))
+		req.SetPathValue("id", task.ID)
+		response := httptest.NewRecorder()
+		s.pgDeleteTask(response, req)
+		return response
+	}
+	response := request()
+	if response.Code != http.StatusConflict || strings.Contains(response.Body.String(), ctrl.err.Error()) {
+		t.Fatalf("释放失败应拒绝删除且不回显底层通信错误，HTTP %d", response.Code)
+	}
+	assertTaskRetained(t, s, task, path)
+	ctrl.err = nil
+	if response := request(); response.Code != http.StatusOK || calls != 2 || s.engine.IsDeleting(task.ID) {
+		t.Fatalf("重试删除失败或重复释放，HTTP %d calls=%d", response.Code, calls)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("成功后应删除指定文件，err=%v", err)
+	}
+}
+
+func TestDeleteReportsFileRestoreConflictAfterReleaseFailure(t *testing.T) {
+	s, task, ctrl, path := newRemovalFixture(t, false)
+	ctrl.onClose = func() {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("并发文件"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/tasks", strings.NewReader(`{"delete_files":true}`))
+	req.SetPathValue("id", task.ID)
+	res := httptest.NewRecorder()
+	s.pgDeleteTask(res, req)
+	if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "暂存文件恢复失败") ||
+		strings.Contains(res.Body.String(), s.m.dir) || strings.Contains(res.Body.String(), ctrl.err.Error()) {
+		t.Fatalf("回滚冲突必须单独告警且不能回显工作目录或通信错误，HTTP %d", res.Code)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "并发文件" {
+		t.Fatalf("回滚不得覆盖并发写入，err=%v", err)
+	}
+}
 
 func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")

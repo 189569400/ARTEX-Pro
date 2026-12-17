@@ -166,16 +166,24 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	result, err := s.m.DeleteTask(id, opts)
+	result, err := s.m.deleteTask(id, opts, func(row *db.Task) error {
+		return s.releaseTaskBeforeRemoval(r.Context(), row)
+	})
 	if err != nil {
+		if errors.Is(err, errTaskDeleteRestore) {
+			log.Printf("[task-delete] task %s: %v", id, err)
+			writeErr(w, http.StatusInternalServerError, errTaskDeleteRestore.Error())
+			return
+		}
+		if errors.Is(err, errTaskRunnerRemoval) {
+			writeErr(w, http.StatusConflict, errTaskRunnerRemoval.Error())
+			return
+		}
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {
 			// PostgreSQL is already gone. Complete runtime teardown and return the
 			// auditable counts together with the post-commit cleanup warning.
-			s.engine.StopTask(id)
-			s.taskAgentMu.Lock()
-			delete(s.taskAgents, id)
-			s.taskAgentMu.Unlock()
+			s.finishTaskRemoval(id)
 			deleted = true
 			writeCommittedTaskDelete(w, result, err)
 			return
@@ -183,15 +191,18 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Manager has removed the task from the registry, so no new API operation can
-	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
-	// lifecycle maps before releasing the delete barrier.
-	s.engine.StopTask(id)
+	s.finishTaskRemoval(id)
+	deleted = true
+	writeJSON(w, 200, result)
+}
+
+// 远端回收已在提交前完成，等待本地任务退出后才能撤销删除屏障。
+func (s *Server) finishTaskRemoval(id string) {
+	s.engine.stopTaskRuntime(id, agent.AbortTaskDeleted)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
-	deleted = true
-	writeJSON(w, 200, result)
+	s.engine.AbortDelete(id, false)
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {

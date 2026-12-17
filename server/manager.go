@@ -1608,6 +1608,10 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 // staged while PostgreSQL excludes asset/anchor writers. Both are restored on a
 // database failure and purged only after its commit.
 func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+	return m.deleteTask(id, opts, nil)
+}
+
+func (m *Manager) deleteTask(id string, opts DeleteTaskOptions, beforeDelete func(*pgdb.Task) error) (DeleteTaskResult, error) {
 	result := DeleteTaskResult{Deleted: id}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
@@ -1629,6 +1633,15 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 			return result, err
 		}
 		result.FilesDeleted = fileStage.deleted
+	}
+	// 控制器调用可能超时，须在 PostgreSQL 加锁前完成，并保留恢复暂存文件的机会。
+	if beforeDelete != nil {
+		if err := beforeDelete(registered); err != nil {
+			if restoreErr := fileStage.rollback(); restoreErr != nil {
+				return result, errors.Join(err, errTaskDeleteRestore, restoreErr)
+			}
+			return result, err
+		}
 	}
 
 	var trafficStage *traffic.HostDeleteStage
@@ -1679,6 +1692,8 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	}
 	return result, nil
 }
+
+var errTaskDeleteRestore = errors.New("删除已取消，暂存文件恢复失败，请先检查任务工作目录")
 
 // taskDeleteCommittedError means PostgreSQL deletion succeeded but purging one
 // of the recoverable staging directories failed. The task must stay deleted.

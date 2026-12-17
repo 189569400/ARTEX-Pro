@@ -29,8 +29,15 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt ti
 	for i := range metrics.Tasks {
 		metric := &metrics.Tasks[i]
 		if metric.DestroyedAt == nil {
+			if metric.TaskID <= 0 || active[metric.TaskID] != nil {
+				return false
+			}
 			active[metric.TaskID] = metric
 		}
+	}
+	// 不完整的列表不能用来证明某个任务已无容器。
+	if metrics.ActiveRunners > len(active) || metrics.ActiveRunners < 0 {
+		return false
 	}
 	// 定时轮询和手动暂停后的刷新可能乱序返回，迟到的响应不能覆盖更新的证据。
 	next := &taskRunnerSnapshot{metrics: metrics, active: active}
@@ -183,14 +190,50 @@ func (s *Server) closeTaskRunnerForTask(ctx context.Context, task *Task, taskID 
 	return s.closeTaskRunner(ctx, taskID, cause)
 }
 
+var errTaskRunnerRemoval = errors.New("无法确认沙箱释放，已取消操作，请检查执行环境后重试")
+
+// 删除屏障仍有效时确认回收。归档记录和 API 只暴露可重试原因，避免写入控制器的通信细节。
+func (s *Server) releaseTaskBeforeRemoval(ctx context.Context, row *db.Task) error {
+	task := &Task{AntiHoneypotEnabled: row.AntiHoneypotEnabled}
+	live := s.taskRunnerExists(row.ID, time.Now())
+	if !taskRunnerReleaseExpected(task, s.workerCommandRunner) && !live {
+		if s.engine.runnerTaskClose != nil {
+			if err := s.engine.runnerTaskClose(row.ID, runner.TaskDestructionCauseDeleted); err != nil {
+				return errTaskRunnerRemoval
+			}
+		}
+		return nil
+	}
+	if !live && row.Status == "stopped" && !agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
+		released, err := s.m.pg.TaskSandboxRunnerReleased(row.ID)
+		if err != nil {
+			return errTaskRunnerRemoval
+		}
+		if released {
+			return nil
+		}
+	}
+	if err := s.closeTaskRunnerForTask(ctx, task, row.ID, runner.TaskDestructionCauseDeleted); err != nil {
+		return errTaskRunnerRemoval
+	}
+	snapshot, err := s.refreshTaskRunnerSnapshot(ctx)
+	if err != nil || snapshot.runner(row.ID) != nil {
+		return errTaskRunnerRemoval
+	}
+	return nil
+}
+
 func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
-	if s == nil || taskID <= 0 || s.workerCommandRunner == nil {
+	if s == nil || taskID <= 0 {
 		return nil
 	}
 	pauser, ok := s.workerCommandRunner.(agent.TaskCommandPauser)
 	if !ok {
 		if agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
 			return errors.New("dedicated Runner does not support sandbox pause")
+		}
+		if s.taskRunnerExists(taskID, time.Now()) {
+			return errors.New("当前 Runner 缺少冻结控制，无法确认沙箱已冻结")
 		}
 		return nil
 	}
@@ -210,25 +253,40 @@ func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
 		setTaskSandboxError(task, err)
 		return err
 	}
-	if s == nil || s.workerCommandRunner == nil {
-		var err error
-		if task.AntiHoneypotEnabled {
-			err = errors.New("Sandbox Supervisor 不可用，无法确认沙箱已冻结")
-		}
-		setTaskSandboxError(task, err)
-		return err
-	}
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if s == nil || (s.workerCommandRunner == nil && !s.taskRunnerExists(taskID, time.Now())) {
+		setTaskSandboxError(task, nil)
+		return nil
+	}
 	if err != nil || taskID <= 0 {
 		err = fmt.Errorf("invalid task id for sandbox pause")
 	} else {
 		err = s.pauseTaskRunner(ctx, taskID)
 	}
 	if err == nil {
-		s.refreshTaskRunnerSnapshot(ctx)
+		err = s.confirmTaskRunnerPause(ctx, taskID, task)
 	}
 	setTaskSandboxError(task, err)
 	return err
+}
+
+func (s *Server) confirmTaskRunnerPause(ctx context.Context, taskID int64, task *Task) error {
+	snapshot, err := s.refreshTaskRunnerSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if snapshot == nil {
+		if s.taskRunnerExists(taskID, time.Now()) ||
+			(agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) && task.lifecycleSnapshot().FirstRunAt > 0) {
+			return errors.New("缺少沙箱状态采样，无法确认冻结")
+		}
+		return nil
+	}
+	metric := snapshot.runner(taskID)
+	if metric != nil && !taskRunnerFrozen(metric) {
+		return errors.New("沙箱仍在运行或冻结状态未确认")
+	}
+	return nil
 }
 
 func (s *Server) resumeTaskRunner(ctx context.Context, taskID int64) error {
@@ -273,28 +331,35 @@ func (s *Server) resumeTaskSandbox(ctx context.Context, task *Task) error {
 		err = s.resumeTaskRunner(ctx, taskID)
 	}
 	if err == nil {
-		s.refreshTaskRunnerSnapshot(ctx)
+		if _, refreshErr := s.refreshTaskRunnerSnapshot(ctx); refreshErr != nil {
+			log.Printf("[sandbox] 恢复后刷新 Runner 状态失败: %v", refreshErr)
+		}
 	}
 	setTaskSandboxError(task, err)
 	return err
 }
 
-func (s *Server) refreshTaskRunnerSnapshot(parent context.Context) {
-	if s == nil {
-		return
-	}
+func (s *Server) refreshTaskRunnerSnapshot(parent context.Context) (*taskRunnerSnapshot, error) {
 	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
 	if !ok {
-		return
+		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	ctx, cancel := context.WithTimeout(parent, taskRunnerCloseTimeout)
 	defer cancel()
+	started := time.Now()
 	metrics, err := provider.SandboxMetrics(ctx)
 	if err != nil {
-		log.Printf("[sandbox] 刷新 Runner 生命周期状态失败: %v", err)
-		return
+		return nil, errors.New("无法读取 Sandbox Supervisor 最新状态")
 	}
-	s.observeTaskRunners(metrics, time.Now())
+	// 控制前缓存的记录无法证明本次操作生效。并发轮询取得的更新证据仍然有效。
+	if !metrics.CollectedAt.Before(started) {
+		s.observeTaskRunners(metrics, time.Now())
+	}
+	snapshot := s.taskRunnerSnapshotAt(time.Now())
+	if snapshot == nil || snapshot.metrics.CollectedAt.Before(started) {
+		return nil, errors.New("缺少本次操作后的有效沙箱状态采样")
+	}
+	return snapshot, nil
 }
 
 func setTaskSandboxError(task *Task, err error) {
