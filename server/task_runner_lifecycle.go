@@ -17,9 +17,10 @@ import (
 const taskRunnerCloseTimeout = 5 * time.Second
 
 type taskRunnerSnapshot struct {
-	metrics runner.SandboxMetrics
-	active  map[int64]*runner.SandboxTaskMetric
-	partial *runner.SandboxMetrics
+	metrics     runner.SandboxMetrics
+	active      map[int64]*runner.SandboxTaskMetric
+	partial     *runner.SandboxMetrics
+	partialLive map[int64]time.Time
 }
 
 func (snapshot *taskRunnerSnapshot) overview() runner.SandboxMetrics {
@@ -54,17 +55,24 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt ti
 		if current != nil && !metrics.CollectedAt.After(current.overview().CollectedAt) {
 			return false
 		}
-		// 缺项不能证明容器消失或延长旧证据的有效期，明确冲突的明细仍须撤销旧冻结标记。
 		if metrics.ActiveRunners > len(active) {
-			next = &taskRunnerSnapshot{partial: &metrics}
+			// 缺项不能清除或延长其他容器的存活证据。只有完整采样可以重新确认冻结或释放。
+			next = &taskRunnerSnapshot{partial: &metrics, partialLive: make(map[int64]time.Time, len(active))}
 			if current != nil {
 				next.metrics, next.active = current.metrics, maps.Clone(current.active)
-				for id, observed := range active {
-					if taskRunnerFrozen(current.runner(id)) && !taskRunnerFrozen(observed) {
-						uncertain := *observed
-						uncertain.Paused, uncertain.PauseUnconfirmed = false, true
-						next.active[id] = &uncertain
+				for id, seen := range current.partialLive {
+					if taskRunnerEvidenceFresh(seen, receivedAt) {
+						next.partialLive[id] = seen
 					}
+				}
+			}
+			for id, observed := range active {
+				next.partialLive[id] = metrics.CollectedAt
+				previous := current.runner(id)
+				if previous != nil && !previous.PauseUnconfirmed && (observed.PauseUnconfirmed || previous.Paused != observed.Paused) {
+					uncertain := *observed
+					uncertain.Paused, uncertain.PauseUnconfirmed = false, true
+					next.active[id] = &uncertain
 				}
 			}
 		}
@@ -74,23 +82,43 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt ti
 	}
 }
 
+func taskRunnerEvidenceFresh(collectedAt, now time.Time) bool {
+	age := now.Sub(collectedAt)
+	return !collectedAt.IsZero() && age >= 0 && age <= 2*sandboxMetricsPollInterval
+}
+
 func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
 	if s == nil {
 		return nil
 	}
 	snapshot := s.taskRunners.Load()
-	if snapshot == nil {
-		return nil
-	}
-	age := now.Sub(snapshot.metrics.CollectedAt)
-	if age < 0 || age > 2*sandboxMetricsPollInterval {
+	if snapshot == nil || !taskRunnerEvidenceFresh(snapshot.metrics.CollectedAt, now) {
 		return nil
 	}
 	return snapshot
 }
 
+func (s *Server) taskRunnerObservationAt(taskID int64, now time.Time) (metric *runner.SandboxTaskMetric, hasFreshComplete bool) {
+	if s == nil {
+		return nil, false
+	}
+	snapshot := s.taskRunners.Load()
+	if snapshot == nil {
+		return nil, false
+	}
+	hasFreshComplete = taskRunnerEvidenceFresh(snapshot.metrics.CollectedAt, now)
+	if hasFreshComplete {
+		metric = snapshot.active[taskID]
+	}
+	if metric == nil && taskRunnerEvidenceFresh(snapshot.partialLive[taskID], now) {
+		metric = &runner.SandboxTaskMetric{TaskID: taskID, PauseUnconfirmed: true}
+	}
+	return metric, hasFreshComplete
+}
+
 func (s *Server) taskRunnerExists(taskID int64, now time.Time) bool {
-	return s.taskRunnerSnapshotAt(now).runner(taskID) != nil
+	metric, _ := s.taskRunnerObservationAt(taskID, now)
+	return metric != nil
 }
 
 func (snapshot *taskRunnerSnapshot) runner(taskID int64) *runner.SandboxTaskMetric {
@@ -137,7 +165,7 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 		return
 	}
 
-	metric := s.taskRunnerSnapshotAt(now).runner(taskID)
+	metric, _ := s.taskRunnerObservationAt(taskID, now)
 	runnerExists := metric != nil
 	requiresSandbox := taskRunnerReleaseExpected(task, s.workerCommandRunner)
 	if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" ||

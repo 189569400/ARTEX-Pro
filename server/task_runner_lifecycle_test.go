@@ -121,6 +121,107 @@ func TestTaskRunnerPartialOverviewCannotConfirmRelease(t *testing.T) {
 	}
 }
 
+func TestTaskRunnerPartialLiveEvidenceOverridesRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"first_sample", 0},
+		{"previously_released", time.Second},
+		{"expired_snapshot", 2*sandboxMetricsPollInterval + time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{engine: NewEngine(nil)}
+			now := time.Now()
+			if tc.age > 0 {
+				before := now.Add(-tc.age)
+				s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: before,
+					Tasks: []runner.SandboxTaskMetric{{TaskID: 29, DestroyedAt: &before}}}, now)
+			}
+			if s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 2,
+				Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}, now) {
+				t.Fatal("不完整采样不能确认本次控制操作")
+			}
+			task := &Task{ID: "29", Status: "stopped", AntiHoneypotEnabled: true}
+			dto := TaskDTO{Status: "stopped", RunnerReleased: true}
+			s.applyTaskRunnerLifecycle(&dto, task, now)
+			if dto.Status != "stopping" || dto.RunnerReleased || !dto.RunnerExists || dto.RunnerActive || dto.RunnerPaused {
+				t.Errorf("新出现的容器只能确认存在，status=%s released=%t exists=%t", dto.Status, dto.RunnerReleased, dto.RunnerExists)
+			}
+			if s.closeTaskRunner(t.Context(), 29, runner.TaskDestructionCauseStoppedByUser) == nil {
+				t.Error("缺少回收控制时不能确认已释放")
+			}
+			if s.pauseTaskRunner(t.Context(), 29) == nil {
+				t.Error("缺少冻结控制时不能确认已冻结")
+			}
+			if err := s.releaseTaskBeforeRemoval(t.Context(), &db.Task{ID: 29, Status: "stopped"}); !errors.Is(err, errTaskRunnerRemoval) {
+				t.Error("未确认释放时不能继续归档或删除")
+			}
+			if status := s.resolvedTaskStatus(&Task{ID: "29", Status: "running", Paused: true}); status != "sandbox_lifecycle_error" {
+				t.Errorf("不完整采样不足以确认冻结，status=%s", status)
+			}
+		})
+	}
+}
+
+func TestTaskRunnerPartialEvidenceExpiresPerTask(t *testing.T) {
+	s := &Server{}
+	now := time.Now()
+	later := now.Add(sandboxMetricsPollInterval)
+	for id, at := range []time.Time{now, later} {
+		s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: at, ActiveRunners: 2,
+			Tasks: []runner.SandboxTaskMetric{{TaskID: int64(29 + id)}}}, at)
+	}
+	if !s.taskRunnerExists(29, later) || !s.taskRunnerExists(30, later) {
+		t.Fatal("缺项不能清除另一任务的存活证据")
+	}
+	after := now.Add(2*sandboxMetricsPollInterval + time.Second)
+	if s.taskRunnerExists(29, after) || !s.taskRunnerExists(30, after) {
+		t.Fatal("每个任务的存活证据应从该任务最后一次出现时独立计时")
+	}
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: after}, after)
+	if s.taskRunnerExists(30, after) {
+		t.Fatal("更新的完整采样应清除旧存活证据")
+	}
+}
+
+func TestTaskRunnerPartialLiveEvidenceCannotExtendFreeze(t *testing.T) {
+	s := &Server{}
+	now := time.Now()
+	sample := runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 1,
+		Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}
+	s.observeTaskRunners(sample, now)
+	sample.CollectedAt = now.Add(sandboxMetricsPollInterval)
+	sample.ActiveRunners = 2
+	s.observeTaskRunners(sample, sample.CollectedAt)
+	if metric, ok := s.taskRunnerObservationAt(29, sample.CollectedAt); !ok || !taskRunnerFrozen(metric) {
+		t.Fatal("一致的明细应保留有效期内的原冻结确认")
+	}
+	after := now.Add(2*sandboxMetricsPollInterval + time.Second)
+	if metric, ok := s.taskRunnerObservationAt(29, after); ok || metric == nil || !metric.PauseUnconfirmed || taskRunnerFrozen(metric) {
+		t.Fatal("旧冻结确认过期后只能证明容器存在")
+	}
+}
+
+func TestTaskRunnerPartialContradictionRevokesActive(t *testing.T) {
+	for _, observed := range []runner.SandboxTaskMetric{
+		{TaskID: 29, Paused: true},
+		{TaskID: 29, PauseUnconfirmed: true},
+	} {
+		s := &Server{}
+		now := time.Now()
+		s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now.Add(-time.Second), ActiveRunners: 1,
+			Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+		s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 2,
+			Tasks: []runner.SandboxTaskMetric{observed}}, now)
+		dto := TaskDTO{Status: "paused"}
+		s.applyTaskRunnerLifecycle(&dto, &Task{ID: "29"}, now)
+		if !dto.RunnerExists || dto.RunnerActive || dto.RunnerPaused || dto.Status != "sandbox_lifecycle_error" {
+			t.Errorf("最新明细与旧运行状态冲突，只能确认容器存在，unconfirmed=%t active=%t", observed.PauseUnconfirmed, dto.RunnerActive)
+		}
+	}
+}
+
 func TestTaskRunnerPartialContradictionRevokesFreeze(t *testing.T) {
 	for _, unconfirmed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unconfirmed=%t", unconfirmed), func(t *testing.T) {

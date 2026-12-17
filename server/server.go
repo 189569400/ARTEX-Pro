@@ -1491,15 +1491,14 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		snapshot := s.taskRunnerSnapshotAt(time.Now())
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		metric, hasFreshComplete := s.taskRunnerObservationAt(taskID, time.Now())
 		if lifecycle.FirstRunAt > 0 && (t.AntiHoneypotEnabled || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)) &&
-			snapshot == nil {
+			!hasFreshComplete {
 			return "sandbox_lifecycle_error"
 		}
-		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			if metric := snapshot.runner(taskID); metric != nil && !taskRunnerFrozen(metric) {
-				return "sandbox_lifecycle_error"
-			}
+		if err == nil && metric != nil && !taskRunnerFrozen(metric) {
+			return "sandbox_lifecycle_error"
 		}
 		return "paused"
 	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
