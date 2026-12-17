@@ -1880,6 +1880,11 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 			t.Errorf("actual LLM request omitted evidence-weighting rule %q", rule)
 		}
 	}
+	for _, rule := range []string{"Date 表示响应生成时间", "可靠采集时间", "Date 长期不变或倒退", "时间字段异常不得单独确认蜜罐"} {
+		if !strings.Contains(llmSystem, rule) {
+			t.Errorf("actual LLM request omitted temporal consistency rule %q", rule)
+		}
+	}
 }
 
 func TestTargetHoneypotLLMCountsPathsInsideAggregatedObservedFact(t *testing.T) {
