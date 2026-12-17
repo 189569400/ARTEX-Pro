@@ -4125,10 +4125,11 @@ func (s *Server) latestSandboxMetrics() (runner.SandboxMetrics, bool) {
 	if sample == nil {
 		return runner.SandboxMetrics{}, false
 	}
-	if age := time.Since(sample.metrics.CollectedAt); age < 0 || age > sandboxMetricsCacheMaxAge {
+	metrics := sample.overview()
+	if age := time.Since(metrics.CollectedAt); age < 0 || age > sandboxMetricsCacheMaxAge {
 		return runner.SandboxMetrics{}, false
 	}
-	return sample.metrics, true
+	return metrics, true
 }
 
 // collectSandboxMetricsLoop keeps lifecycle records durable without assigning

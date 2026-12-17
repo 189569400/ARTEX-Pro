@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestEngineDeleteBarrierRejectsNewTaskOperations(t *testing.T) {
@@ -179,6 +181,155 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	s.abortTaskDelete(task.ID)
 	if !s.engine.IsPaused(task.ID) {
 		t.Fatal("persisted queued task lost its execution barrier after abort")
+	}
+}
+
+func TestDeletePersistsHoldBeforeRunnerRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		queued, isolated bool
+	}{
+		{name: "running"},
+		{name: "isolated", isolated: true},
+		{name: "queued", queued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, task, ctrl, path := newRemovalFixture(t, tc.isolated)
+			id := mustTaskID(t, task.ID)
+			if err := s.m.ApplyTaskAdmission(task.ID, task.lifecycleSnapshot().Status, "running", tc.queued, "resume", false, true); err != nil {
+				t.Fatal(err)
+			}
+			attempts := 0
+			ctrl.onClose = func() {
+				attempts++
+				persisted, err := s.m.pg.GetTask(id)
+				if err != nil || persisted == nil || !persisted.Paused || persisted.Queued || !s.engine.IsDeleting(task.ID) {
+					t.Errorf("发起远端回收前必须持久暂停并退出队列，err=%v", err)
+				}
+			}
+			remove := func() int {
+				req := httptest.NewRequest(http.MethodDelete, "/tasks", strings.NewReader(`{"delete_files":true}`))
+				req.SetPathValue("id", task.ID)
+				res := httptest.NewRecorder()
+				s.pgDeleteTask(res, req)
+				return res.Code
+			}
+			if status := remove(); status != http.StatusConflict || attempts != 1 {
+				t.Fatalf("回收失败时应取消删除，HTTP %d attempts=%d", status, attempts)
+			}
+			assertTaskRetained(t, s, task, path)
+			state := task.lifecycleSnapshot()
+			if !state.Paused || state.Queued || state.SandboxError == "" || ctrl.pausedTaskID != id ||
+				s.resolvedTaskStatus(task) != "sandbox_lifecycle_error" {
+				t.Fatal("释放和冻结均失败后必须阻止自动调度并显示异常")
+			}
+			if _, err := s.applyTaskControl(task, "resume"); err == nil {
+				t.Fatal("未确认沙箱状态时不应允许直接恢复")
+			}
+			reloaded := &Manager{pg: s.m.pg, tasks: map[string]*Task{}}
+			reloaded.LoadExisting()
+			after, ok := reloaded.Task(task.ID)
+			if !ok || !after.lifecycleSnapshot().Paused || after.lifecycleSnapshot().Queued {
+				t.Fatal("重新加载任务后必须保持暂停且不进入调度队列")
+			}
+			ctrl.err = nil
+			if status := remove(); status != http.StatusOK || attempts != 2 || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) {
+				t.Fatalf("重试成功后应清除执行屏障，HTTP %d attempts=%d", status, attempts)
+			}
+		})
+	}
+}
+
+type deleteFallbackRunner struct {
+	*dedicatedTaskRunnerLifecycleFake
+}
+
+func (r *deleteFallbackRunner) PauseTask(ctx context.Context, taskID int64) error {
+	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil {
+		return errors.New("冻结上下文已取消或没有截止时间")
+	}
+	r.pausedTaskID = taskID
+	return nil
+}
+
+func (r *deleteFallbackRunner) SandboxMetrics(context.Context) (runner.SandboxMetrics, error) {
+	return runner.SandboxMetrics{CollectedAt: time.Now(), ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{
+		{TaskID: r.pausedTaskID, Paused: true},
+	}}, nil
+}
+
+func TestDeleteDisconnectStillFreezesRunner(t *testing.T) {
+	s, task, ctrl, path := newRemovalFixture(t, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctrl.onClose = cancel
+	s.workerCommandRunner = &deleteFallbackRunner{&dedicatedTaskRunnerLifecycleFake{ctrl}}
+	req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/tasks", strings.NewReader(`{"delete_files":true}`))
+	req.SetPathValue("id", task.ID)
+	res := httptest.NewRecorder()
+	s.pgDeleteTask(res, req)
+	assertTaskRetained(t, s, task, path)
+	dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+	s.applyTaskRunnerLifecycle(&dto, task, time.Now())
+	if res.Code != http.StatusConflict || ctx.Err() == nil || ctrl.pausedTaskID != mustTaskID(t, task.ID) ||
+		!dto.RunnerPaused || dto.RunnerReleased || task.lifecycleSnapshot().SandboxError != "" {
+		t.Fatalf("客户端断开后应独立确认冻结，不能标为已释放，HTTP %d", res.Code)
+	}
+}
+
+func TestDeleteDoesNotReleaseBeforeDurablePause(t *testing.T) {
+	s, task, ctrl, _ := newRemovalFixture(t, false)
+	if err := s.m.ApplyTaskAdmission(task.ID, task.lifecycleSnapshot().Status, "running", false, "", false, true); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.m.pg.GetTask(mustTaskID(t, task.ID))
+	if err != nil || row == nil || !s.beginTaskDelete(task.ID) {
+		t.Fatalf("准备合成任务失败，err=%v", err)
+	}
+	defer s.abortTaskDelete(task.ID)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.prepareRunnerForDelete(ctx, task.ID, row); err == nil ||
+		ctrl.closedTaskID != 0 || ctrl.pausedTaskID != 0 || task.lifecycleSnapshot().Paused {
+		t.Fatal("暂停写入失败时必须在发送远端操作前退出")
+	}
+}
+
+func TestDeleteRetainsHoldWhenCommitFailsAfterRelease(t *testing.T) {
+	s, task, ctrl, path := newRemovalFixture(t, true)
+	if err := s.m.ApplyTaskAdmission(task.ID, task.lifecycleSnapshot().Status, "running", false, "", false, true); err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	ctrl.err = nil
+	// 故障仅作用于本测试创建的行，模拟远端回收已生效而本地事务回滚。
+	name := fmt.Sprintf("test_release_rollback_%d", id)
+	if _, err := s.m.pg.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN RAISE EXCEPTION 'synthetic delete failure'; END $body$`, name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := s.m.pg.Exec(fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON tasks", name)); err != nil {
+			t.Error(err)
+		}
+		if _, err := s.m.pg.Exec(fmt.Sprintf("DROP FUNCTION IF EXISTS %s()", name)); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := s.m.pg.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE DELETE ON tasks
+FOR EACH ROW WHEN (OLD.id = %d) EXECUTE FUNCTION %s()`, name, id, name)); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/tasks", strings.NewReader(`{"delete_files":true}`))
+	req.SetPathValue("id", task.ID)
+	res := httptest.NewRecorder()
+	s.pgDeleteTask(res, req)
+	if res.Code != http.StatusInternalServerError || ctrl.closedTaskID != id {
+		t.Fatalf("必须先完成远端回收再遇到数据库提交失败，HTTP %d", res.Code)
+	}
+	assertTaskRetained(t, s, task, path)
+	if ctrl.pausedTaskID != 0 || task.lifecycleSnapshot().SandboxError != "" {
+		t.Fatal("已确认回收时不应再次冻结容器或误报沙箱异常")
 	}
 }
 

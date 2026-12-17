@@ -18,6 +18,14 @@ const taskRunnerCloseTimeout = 5 * time.Second
 type taskRunnerSnapshot struct {
 	metrics runner.SandboxMetrics
 	active  map[int64]*runner.SandboxTaskMetric
+	partial *runner.SandboxMetrics
+}
+
+func (snapshot *taskRunnerSnapshot) overview() runner.SandboxMetrics {
+	if snapshot.partial != nil {
+		return *snapshot.partial
+	}
+	return snapshot.metrics
 }
 
 func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt time.Time) bool {
@@ -35,19 +43,25 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt ti
 			active[metric.TaskID] = metric
 		}
 	}
-	// 不完整的列表不能用来证明某个任务已无容器。
-	if metrics.ActiveRunners > len(active) || metrics.ActiveRunners < 0 {
+	if metrics.ActiveRunners < 0 {
 		return false
 	}
 	// 定时轮询和手动暂停后的刷新可能乱序返回，迟到的响应不能覆盖更新的证据。
 	next := &taskRunnerSnapshot{metrics: metrics, active: active}
 	for {
 		current := s.taskRunners.Load()
-		if current != nil && !metrics.CollectedAt.After(current.metrics.CollectedAt) {
+		if current != nil && !metrics.CollectedAt.After(current.overview().CollectedAt) {
 			return false
 		}
+		// 汇总计数可先于明细到达。仅更新设置页，不能用缺项证明容器已消失或延长旧证据的有效期。
+		if metrics.ActiveRunners > len(active) {
+			next = &taskRunnerSnapshot{partial: &metrics}
+			if current != nil {
+				next.metrics, next.active = current.metrics, current.active
+			}
+		}
 		if s.taskRunners.CompareAndSwap(current, next) {
-			return true
+			return next.partial == nil
 		}
 	}
 }
@@ -191,6 +205,42 @@ func (s *Server) closeTaskRunnerForTask(ctx context.Context, task *Task, taskID 
 }
 
 var errTaskRunnerRemoval = errors.New("无法确认沙箱释放，已取消操作，请检查执行环境后重试")
+
+func (s *Server) prepareRunnerForDelete(ctx context.Context, id string, row *db.Task) error {
+	if db.IsTerminal(row.Status) || db.IsTaskStopState(row.Status) {
+		return s.releaseTaskBeforeRemoval(ctx, row)
+	}
+	task := &Task{ID: id, AntiHoneypotEnabled: row.AntiHoneypotEnabled, FirstRunAt: unixOrZero(row.FirstRunAt)}
+	if !taskRunnerReleaseExpected(task, s.workerCommandRunner) &&
+		s.engine.runnerTaskClose == nil && !s.taskRunnerExists(row.ID, time.Now()) {
+		return nil
+	}
+
+	// 远端回收不能随删除事务回滚。即使控制面在两者之间重启，也不能重新启动任务。
+	if !row.Paused || row.Queued {
+		pauseCtx, cancel := context.WithTimeout(ctx, taskRunnerCloseTimeout)
+		err := s.m.applyTaskPause(pauseCtx, id, true)
+		cancel()
+		if err != nil {
+			log.Printf("[task-delete] task %s 持久化调度暂停失败: %v", id, err)
+			return errors.New("无法保存任务暂停状态，已取消删除，未发起沙箱回收")
+		}
+	}
+	if err := s.releaseTaskBeforeRemoval(ctx, row); err != nil {
+		// 客户端可能已断开，仍要为可能存活的容器尝试一次有时限的冻结。
+		freezeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskRunnerCloseTimeout)
+		defer cancel()
+		freezeErr := s.pauseTaskSandbox(freezeCtx, task)
+		if current, ok := s.m.Task(id); ok {
+			if freezeErr != nil {
+				freezeErr = errors.New("沙箱释放和冻结均未确认，请重试暂停、停止或删除任务")
+			}
+			setTaskSandboxError(current, freezeErr)
+		}
+		return err
+	}
+	return nil
+}
 
 // 删除屏障仍有效时确认回收。归档记录和 API 只暴露可重试原因，避免写入控制器的通信细节。
 func (s *Server) releaseTaskBeforeRemoval(ctx context.Context, row *db.Task) error {
@@ -356,7 +406,7 @@ func (s *Server) refreshTaskRunnerSnapshot(parent context.Context) (*taskRunnerS
 		s.observeTaskRunners(metrics, time.Now())
 	}
 	snapshot := s.taskRunnerSnapshotAt(time.Now())
-	if snapshot == nil || snapshot.metrics.CollectedAt.Before(started) {
+	if snapshot == nil || snapshot.partial != nil || snapshot.metrics.CollectedAt.Before(started) {
 		return nil, errors.New("缺少本次操作后的有效沙箱状态采样")
 	}
 	return snapshot, nil

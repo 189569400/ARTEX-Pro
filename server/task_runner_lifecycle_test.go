@@ -92,6 +92,35 @@ func TestTaskRunnerConcurrentSamplesKeepLatest(t *testing.T) {
 	}
 }
 
+func TestTaskRunnerPartialOverviewCannotConfirmRelease(t *testing.T) {
+	s := &Server{}
+	now := time.Now()
+	before := now.Add(-10 * time.Second)
+	if !s.observeTaskRunners(runner.SandboxMetrics{
+		CollectedAt: before, ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}},
+	}, now) {
+		t.Fatal("完整采样应可用")
+	}
+	if s.observeTaskRunners(runner.SandboxMetrics{
+		CollectedAt: now, ActiveRunners: 2, Tasks: []runner.SandboxTaskMetric{{TaskID: 30}},
+	}, now) {
+		t.Fatal("汇总数据不能作为完整的生命周期采样")
+	}
+	if metrics, ok := s.latestSandboxMetrics(); !ok || metrics.ActiveRunners != 2 || !metrics.CollectedAt.Equal(now) {
+		t.Fatal("设置页应显示最新汇总")
+	}
+	if !s.taskRunnerExists(29, now) || s.taskRunnerExists(29, before.Add(2*sandboxMetricsPollInterval+time.Second)) {
+		t.Fatal("缺失明细不能清除旧容器或刷新旧采样时间")
+	}
+	if s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now.Add(-time.Second)}, now) {
+		t.Fatal("迟到的采样不能覆盖较新的汇总")
+	}
+	after := now.Add(time.Second)
+	if !s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: after}, after) || s.taskRunnerExists(29, after) {
+		t.Fatal("后续完整采样应能更新任务状态")
+	}
+}
+
 func TestTaskRunnerUnconfirmedPauseIsNeitherActiveNorFrozen(t *testing.T) {
 	t.Parallel()
 	s := &Server{engine: NewEngine(nil)}

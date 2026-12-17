@@ -167,7 +167,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.m.deleteTask(id, opts, func(row *db.Task) error {
-		return s.releaseTaskBeforeRemoval(r.Context(), row)
+		return s.prepareRunnerForDelete(r.Context(), id, row)
 	})
 	if err != nil {
 		if errors.Is(err, errTaskDeleteRestore) {
