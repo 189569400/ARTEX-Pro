@@ -248,3 +248,45 @@ func TestPlannerAutomaticallyReportsFinalAnalysisForCompletedIntents(t *testing.
 		t.Fatalf("handoff should contain only unique completed Worker intents, got %v", reported[0].IntentIDs)
 	}
 }
+
+func TestRenderTriggersHandsOffCompletedTargetHoneypotVerification(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTask("蜜罐核验触发交接测试", "交接已完成的离线核验", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	store := d.Exploration(task.ExplorationID)
+	intentID, err := store.AddIntent(map[string]any{
+		"summary":                 "离线核验蜜罐线索",
+		"target_honeypot_risk_id": 73,
+	}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	trigger := renderTriggers(store, []TriggerEvent{{Kind: "done", IntentID: intentID}})
+	for _, expected := range []string{
+		"【蜜罐核验交接】",
+		"review_target_honeypot",
+		"risk_id=73",
+		fmt.Sprintf("verification_intent_id=%d", intentID),
+		"先读取该意图的事实和输出",
+	} {
+		if !strings.Contains(trigger, expected) {
+			t.Fatalf("completed verification trigger missing %q: %s", expected, trigger)
+		}
+	}
+}

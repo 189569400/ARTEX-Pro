@@ -391,10 +391,24 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("；本意图新产生的事实 id：%s ", fids))
 			}
+			if intent, err := ts.GetNode(ev.IntentID); err == nil {
+				b.WriteString(renderTargetHoneypotVerificationHandoff(intent))
+			}
 		}
 	}
 	b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings 再查。）")
 	return b.String()
+}
+
+func renderTargetHoneypotVerificationHandoff(intent *db.Node) string {
+	if intent == nil || intent.ID <= 0 || intent.Kind != db.KindIntent || intent.Origin != "planner" || intent.State != "done" {
+		return ""
+	}
+	riskID, ok := targetHoneypotVerificationRiskID(intent)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("\n【蜜罐核验交接】离线核验子意图 #%d 已正常完成，对应 risk_id=%d。先读取该意图的事实和输出，再调用 review_target_honeypot，使用 verification_intent_id=%d、risk_id=%d，并依据已保存证据选择 confirmed、false_positive 或 inconclusive；不要重复派发该线索的核验意图。", intent.ID, riskID, intent.ID, riskID)
 }
 
 // factIDsYielded lists the fact ids an intent produced this run as "#12、#15", so the
