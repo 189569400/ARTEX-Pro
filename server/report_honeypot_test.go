@@ -53,6 +53,12 @@ func TestTargetHoneypotReportSeparatesWeakAndFailedObservations(t *testing.T) {
 			want:       "【证据不足】",
 		},
 		{
+			name:       "suspected endpoint remains suspected when assessment is inconclusive",
+			risk:       &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected, Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"},
+			assessment: &db.TaskTargetHoneypotLLMAssessment{Assessment: "inconclusive"},
+			want:       "【疑似蜜罐】",
+		},
+		{
 			name:       "failed LLM assessment",
 			risk:       &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"},
 			assessment: &db.TaskTargetHoneypotLLMAssessment{State: "failed", FailureClass: "timeout"},

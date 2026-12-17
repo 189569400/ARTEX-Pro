@@ -120,6 +120,9 @@ func targetHoneypotReportLabel(risk *db.TaskTargetHoneypot, assessment *db.TaskT
 		(assessment != nil && assessment.Assessment == "confirmed_honeypot") {
 		return "【蜜罐】"
 	}
+	if risk.Status == db.TaskTargetHoneypotStatusSuspected {
+		return "【疑似蜜罐】"
+	}
 	if risk.Signal != "service_observation" || risk.Confidence == "high" ||
 		(assessment != nil && assessment.Assessment == "suspected") {
 		return "【疑似蜜罐】"
