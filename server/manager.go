@@ -1410,6 +1410,10 @@ func (m *Manager) ApplyTaskLLMPause(ctx context.Context, id, errorKind string) (
 func (m *Manager) ApplyTaskTokenLimitPause(ctx context.Context, id string, used, limit int64, errorKind string) (bool, error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
+	return m.applyTaskTokenLimitPauseLocked(ctx, id, used, limit, errorKind)
+}
+
+func (m *Manager) applyTaskTokenLimitPauseLocked(ctx context.Context, id string, used, limit int64, errorKind string) (bool, error) {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false, err

@@ -302,6 +302,9 @@ func TestTokenLimitPauseRetriesUnavailableWebhookAfterRestart(t *testing.T) {
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	ctx := t.Context()
+	if _, err := f.pg.ExecContext(ctx, `UPDATE tasks SET token_limit=1000 WHERE id=$1`, f.taskID); err != nil {
+		t.Fatal(err)
+	}
 	if _, changed, err := f.pg.PauseTaskForTokenLimit(ctx, f.taskID, 1000, 1000, "token_limit_reached"); err != nil || !changed {
 		t.Fatalf("暂停失败: changed=%v err=%v", changed, err)
 	}

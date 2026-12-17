@@ -222,6 +222,9 @@ func (s *Server) restoreTaskTokenPause(t *Task, kind string, used, limit int64) 
 		return
 	}
 	t.updateLifecycle(func(state *taskLifecycleState) { markTaskTokenPaused(state, kind) })
+	if saveErr != nil {
+		s.scheduleTokenPauseRetry(t, kind, used, limit)
+	}
 }
 
 func (s *Server) checkTaskResumeBudget(t *Task) error {
@@ -270,6 +273,77 @@ func (s *Server) persistTaskTokenPause(t *Task, errorKind string, used, limit in
 	return s.m.ApplyTaskTokenLimitPause(ctx, t.ID, used, limit, errorKind)
 }
 
+// 本地暂停会拦截后续模型请求，不能依赖下一次用量回调来补写暂停和通知。
+func (s *Server) scheduleTokenPauseRetry(t *Task, kind string, used, limit int64) {
+	if s.m.pg == nil || s.ctx == nil {
+		return
+	}
+	s.goBackground(func() {
+		delay := time.Second
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-timer.C:
+			}
+			done, err := s.retryTokenPause(t, kind, used, limit)
+			if done {
+				return
+			}
+			if s.ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				log.Printf("[task-token] task %s 补存暂停失败，保留本地暂停并重试: %v", t.ID, err)
+				delay = min(2*delay, 30*time.Second)
+			} else {
+				delay = time.Second
+			}
+			timer.Reset(delay)
+		}
+	})
+}
+
+func (s *Server) retryTokenPause(t *Task, kind string, used, limit int64) (done bool, err error) {
+	// 和继续、调额共用写锁，避免在校验之后把已恢复的任务再次暂停。
+	if !s.m.taskStateMu.TryLock() {
+		return false, nil
+	}
+	defer s.m.taskStateMu.Unlock()
+	current, ok := s.m.Task(t.ID)
+	if !ok || current != t {
+		return true, nil
+	}
+	state := t.lifecycleSnapshot()
+	if !state.Paused || state.TokenPauseKind != kind || state.TokenLimit <= 0 ||
+		isTerminalStatus(state.Status) || db.IsTaskStopState(state.Status) {
+		return true, nil
+	}
+	// 调额只解除旧的触顶原因，不能解除待核对的用量。
+	if state.needsTokenUsageReview() {
+		limit = state.TokenLimit
+	} else if state.TokenLimit != limit {
+		return true, nil
+	}
+	if s.engine != nil && s.engine.IsDeleting(t.ID) {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel()
+	if kind == "token_limit_reached" {
+		found, err := s.m.pg.BackfillNotifiedTokenPause(ctx, t.ID, limit)
+		if err != nil {
+			log.Printf("[task-token] task %s 补存时核对历史通知失败，将尝试保存暂停: %v", t.ID, err)
+		} else if found {
+			return true, nil
+		}
+	}
+	_, err = s.m.applyTaskTokenLimitPauseLocked(ctx, t.ID, used, limit, kind)
+	return err == nil, err
+}
+
 func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) bool {
 	if t == nil || s.engine.IsDeleting(t.ID) {
 		return false
@@ -289,6 +363,7 @@ func (s *Server) pauseTaskForTokenLimit(t *Task, errorKind string, used int64) b
 	if err != nil {
 		log.Printf("[task-token] task %s 自动暂停持久化失败: %v", t.ID, err)
 		s.pauseTaskInMemory(t, errorKind)
+		s.scheduleTokenPauseRetry(t, errorKind, used, lifecycle.TokenLimit)
 		return false
 	}
 	if !changed {
