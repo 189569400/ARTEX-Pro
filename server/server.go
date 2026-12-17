@@ -158,13 +158,12 @@ type Server struct {
 	// workerCommandRunner is installed only when the deployment configured a
 	// dedicated Runner endpoint. It is immutable after startup so a task's saved
 	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
-	workerCommandRunner  agent.WorkerCommandRunner
-	cachedSandboxMetrics atomic.Pointer[sandboxMetricsCache]
-	taskRunners          atomic.Pointer[taskRunnerSnapshot]
-	systemMonitor        atomic.Pointer[systemMonitorSample]
-	systemWorkspace      atomic.Pointer[systemWorkspaceSample]
-	taskBoundMu          sync.Mutex
-	taskBoundRuns        map[int64]map[*taskBoundRun]struct{}
+	workerCommandRunner agent.WorkerCommandRunner
+	taskRunners         atomic.Pointer[taskRunnerSnapshot]
+	systemMonitor       atomic.Pointer[systemMonitorSample]
+	systemWorkspace     atomic.Pointer[systemWorkspaceSample]
+	taskBoundMu         sync.Mutex
+	taskBoundRuns       map[int64]map[*taskBoundRun]struct{}
 	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
 	// It is neither a console credential nor available to task Runners.
 	sandboxEgressPolicyToken string
@@ -174,11 +173,6 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
-}
-
-type sandboxMetricsCache struct {
-	metrics    runner.SandboxMetrics
-	observedAt time.Time
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -1497,13 +1491,13 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		now := time.Now()
+		snapshot := s.taskRunnerSnapshotAt(time.Now())
 		if lifecycle.FirstRunAt > 0 && (t.AntiHoneypotEnabled || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)) &&
-			s.taskRunnerSnapshotAt(now) == nil {
+			snapshot == nil {
 			return "sandbox_lifecycle_error"
 		}
 		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			if s.taskRunnerExists(taskID, now) && !s.taskRunnerFrozen(taskID, now) {
+			if metric := snapshot.runner(taskID); metric != nil && !taskRunnerFrozen(metric) {
 				return "sandbox_lifecycle_error"
 			}
 		}
@@ -4126,8 +4120,11 @@ func (s *Server) latestSandboxMetrics() (runner.SandboxMetrics, bool) {
 	if s == nil {
 		return runner.SandboxMetrics{}, false
 	}
-	sample := s.cachedSandboxMetrics.Load()
-	if sample == nil || time.Since(sample.observedAt) > sandboxMetricsCacheMaxAge {
+	sample := s.taskRunners.Load()
+	if sample == nil {
+		return runner.SandboxMetrics{}, false
+	}
+	if age := time.Since(sample.metrics.CollectedAt); age < 0 || age > sandboxMetricsCacheMaxAge {
 		return runner.SandboxMetrics{}, false
 	}
 	return sample.metrics, true
@@ -4167,9 +4164,9 @@ func (s *Server) collectSandboxMetrics() {
 	if err != nil {
 		return
 	}
-	metrics.Tasks = append([]runner.SandboxTaskMetric(nil), metrics.Tasks...)
-	s.cachedSandboxMetrics.Store(&sandboxMetricsCache{metrics: metrics, observedAt: time.Now()})
-	s.observeTaskRunners(metrics, time.Now())
+	if !s.observeTaskRunners(metrics, time.Now()) {
+		return
+	}
 	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
 	for _, metric := range metrics.Tasks {
 		inputs = append(inputs, db.TaskSandboxMetricInput{

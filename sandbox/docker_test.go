@@ -1492,6 +1492,49 @@ func TestDockerSupervisorMetricsSamplesActiveRunner(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorMetricsRecheckPausedRunner(t *testing.T) {
+	t.Parallel()
+	var state string
+	var inspectErr error
+	fake := &fakeCommandRunner{run: func(name string, args ...string) ([]byte, error) {
+		if name != "docker" || len(args) == 0 || args[len(args)-1] != "runner-42-id" {
+			return nil, errors.New("unexpected metrics command")
+		}
+		if args[0] == "stats" {
+			return []byte("0.00%|8MiB / 1GiB"), nil
+		}
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte(state), inspectErr
+		}
+		return nil, errors.New("unexpected lifecycle command")
+	}}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.metrics[42] = &sandboxTaskMetric{containerID: "runner-42-id",
+		metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now(), Paused: true}}
+	for _, tc := range []struct {
+		name, state string
+		err         error
+		frozen      bool
+		unknown     bool
+	}{
+		{name: "冻结已确认", state: "true|true", frozen: true},
+		{name: "容器已恢复", state: "true|false"},
+		{name: "容器未运行", state: "false|true", unknown: true},
+		{name: "无法读取", err: errors.New("inspection unavailable"), unknown: true},
+		{name: "响应不完整", state: "true", unknown: true},
+		{name: "重新确认", state: "true|true", frozen: true},
+	} {
+		state, inspectErr = tc.state, tc.err
+		metrics, err := supervisor.SandboxMetrics(t.Context())
+		if err != nil || len(metrics.Tasks) != 1 || metrics.Tasks[0].Paused != tc.frozen || metrics.Tasks[0].PauseUnconfirmed != tc.unknown {
+			t.Errorf("%s: metrics=%+v err=%v", tc.name, metrics, err)
+		}
+	}
+}
+
 func TestDockerSupervisorIgnoresStatsFromReplacedRunner(t *testing.T) {
 	fake := &fakeCommandRunner{}
 	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)

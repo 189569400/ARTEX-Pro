@@ -121,10 +121,10 @@ func (s *Server) getSystemMonitor(w http.ResponseWriter, _ *http.Request) {
 	if !s.antiHoneypotRunnerAvailable() {
 		count := 0
 		sample.SandboxCount = &count
-	} else if snapshot := s.taskRunners.Load(); snapshot != nil && now.Sub(snapshot.observedAt) <= 2*sandboxMetricsPollInterval {
+	} else if snapshot := s.taskRunnerSnapshotAt(now); snapshot != nil {
 		count := len(snapshot.active)
 		sample.SandboxCount = &count
-		sample.MemoryUsedBytes = snapshot.deploymentMemoryBytes
+		sample.MemoryUsedBytes = snapshot.metrics.DeploymentMemoryBytes
 	}
 	writeJSON(w, http.StatusOK, sample)
 }

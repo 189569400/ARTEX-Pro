@@ -45,18 +45,15 @@ func TestSettingsSandboxMetricsUseBackgroundSnapshot(t *testing.T) {
 		t.Fatalf("missing sample should be unavailable: %+v", payload)
 	}
 
-	s.cachedSandboxMetrics.Store(&sandboxMetricsCache{
-		metrics: runner.SandboxMetrics{
-			CollectedAt:   time.Now(),
-			ActiveRunners: 2,
-			Tasks: []runner.SandboxTaskMetric{{
-				TaskID:          41,
-				CPUPercentPeak:  12.5,
-				MemoryBytesPeak: 8 << 20,
-			}},
-		},
-		observedAt: time.Now(),
-	})
+	s.observeTaskRunners(runner.SandboxMetrics{
+		CollectedAt:   time.Now(),
+		ActiveRunners: 2,
+		Tasks: []runner.SandboxTaskMetric{{
+			TaskID:          41,
+			CPUPercentPeak:  12.5,
+			MemoryBytesPeak: 8 << 20,
+		}},
+	}, time.Now())
 	payload = s.honeypotAvoidanceMetrics()
 	if metricsRunner.calls.Load() != 0 {
 		t.Fatal("settings metrics refreshed the Supervisor synchronously")
@@ -65,7 +62,9 @@ func TestSettingsSandboxMetricsUseBackgroundSnapshot(t *testing.T) {
 		t.Fatalf("fresh cached metrics missing from settings payload: %+v", payload)
 	}
 
-	s.cachedSandboxMetrics.Store(&sandboxMetricsCache{observedAt: time.Now().Add(-sandboxMetricsCacheMaxAge - time.Second)})
+	stale := time.Now().Add(-sandboxMetricsCacheMaxAge - time.Second)
+	s.taskRunners.Store(nil)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: stale}, stale)
 	payload = s.honeypotAvoidanceMetrics()
 	if payload["available"] != false {
 		t.Fatalf("expired metrics should be unavailable: %+v", payload)

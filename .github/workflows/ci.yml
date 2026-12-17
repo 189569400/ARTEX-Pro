@@ -70,6 +70,7 @@ jobs:
           ARTEX_TEST_DOCKER_NETWORK_POOL: 10.249.239.224/28
         run: |
           docker pull "$ARTEX_TEST_DOCKER_NETWORK_IMAGE"
+          ARTEX_TEST_DOCKER_IMAGE="$ARTEX_TEST_DOCKER_NETWORK_IMAGE" go test ./sandbox -run '^TestDockerSupervisorVerifiesRealFreeze$' -count=1 -timeout 60s -v
           go test ./sandbox -run '^TestTaskNetworkRealDockerIsolation$' -count=1 -timeout 100s -v
 
   deployment-scripts:

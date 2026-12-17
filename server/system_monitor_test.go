@@ -57,12 +57,14 @@ func TestSystemMonitorSeparatesWorkspaceAndHostSamples(t *testing.T) {
 	s.systemMonitor.Store(nil)
 	s.systemWorkspace.Store(&systemWorkspaceSample{usage: 5, observedAt: now})
 	used := uint64(500 << 20)
-	s.observeTaskRunners(runner.SandboxMetrics{DeploymentMemoryBytes: &used, Tasks: []runner.SandboxTaskMetric{{TaskID: 42}}}, now)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, DeploymentMemoryBytes: &used, Tasks: []runner.SandboxTaskMetric{{TaskID: 42}}}, now)
 	if sample := read(); sample.CPUPercent != nil || sample.WorkspaceUsedBytes == nil || *sample.WorkspaceUsedBytes != 5 ||
 		sample.MemoryUsedBytes == nil || *sample.MemoryUsedBytes != used || sample.SandboxCount == nil || *sample.SandboxCount != 1 {
 		t.Fatalf("missing host stats obscured workspace usage: %+v", sample)
 	}
-	s.observeTaskRunners(runner.SandboxMetrics{DeploymentMemoryBytes: &used}, now.Add(-time.Minute))
+	stale := now.Add(-time.Minute)
+	s.taskRunners.Store(nil)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: stale, DeploymentMemoryBytes: &used}, stale)
 	if sample := read(); sample.MemoryUsedBytes != nil || sample.WorkspaceUsedBytes == nil {
 		t.Fatalf("expired Runner metrics leaked or obscured workspace usage: %+v", sample)
 	}

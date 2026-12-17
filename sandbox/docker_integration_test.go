@@ -8,7 +8,64 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/runner"
 )
+
+func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
+	image := strings.TrimSpace(os.Getenv("ARTEX_TEST_DOCKER_IMAGE"))
+	if image == "" {
+		t.Skip("ARTEX_TEST_DOCKER_IMAGE is not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	cfg := testConfig()
+	cfg.Instance = fmt.Sprintf("freeze-%d-%d", os.Getpid(), time.Now().UnixNano())
+	docker := systemCommandRunner{}
+	supervisor, err := newTestDockerSupervisor(t, cfg, docker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := supervisor.sandboxName(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := docker.Run(ctx, "docker", "run", "--detach", "--rm", "--pull=never", "--network", "none",
+		"--read-only", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
+		"--name", name, "--label", "io.artex.sandbox=worker-runner", "--label", "io.artex.supervisor="+cfg.Instance,
+		"--label", "io.artex.task-id=42", "--entrypoint", "sleep", image, "60")
+	if err != nil {
+		t.Fatalf("创建无网络测试容器失败: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+	if !validDockerID(id) {
+		t.Fatal("测试容器 ID 无效")
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if output, err := docker.Run(cleanup, "docker", "stop", "--timeout", "1", id); err != nil && !dockerContainerNotFound(output, err) {
+			t.Errorf("结束测试容器失败: %v", err)
+		}
+	})
+	supervisor.metrics[42] = &sandboxTaskMetric{containerID: id, metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now()}}
+	if err := supervisor.Pause(ctx, 42); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantPaused bool) {
+		t.Helper()
+		metrics, err := supervisor.SandboxMetrics(ctx)
+		if err != nil || len(metrics.Tasks) != 1 || metrics.Tasks[0].PauseUnconfirmed || metrics.Tasks[0].Paused != wantPaused {
+			t.Fatalf("冻结状态应为 %t，采样结果 %+v，错误 %v", wantPaused, metrics, err)
+		}
+	}
+	check(true)
+	// 模拟 Docker 实际状态与 Supervisor 上一次成功操作的记录不一致。
+	if _, err := docker.Run(ctx, "docker", "container", "unpause", id); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
 
 func TestDockerSupervisorDiscoversRealOrphan(t *testing.T) {
 	image := strings.TrimSpace(os.Getenv("ARTEX_TEST_DOCKER_IMAGE"))

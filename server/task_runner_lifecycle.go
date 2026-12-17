@@ -16,26 +16,33 @@ import (
 const taskRunnerCloseTimeout = 5 * time.Second
 
 type taskRunnerSnapshot struct {
-	observedAt            time.Time
-	active                map[int64]struct{}
-	paused                map[int64]struct{}
-	deploymentMemoryBytes *uint64
+	metrics runner.SandboxMetrics
+	active  map[int64]*runner.SandboxTaskMetric
 }
 
-func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt time.Time) {
-	active := make(map[int64]struct{}, len(metrics.Tasks))
-	paused := make(map[int64]struct{}, len(metrics.Tasks))
-	for _, metric := range metrics.Tasks {
+func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, receivedAt time.Time) bool {
+	if metrics.CollectedAt.IsZero() || metrics.CollectedAt.After(receivedAt) || receivedAt.Sub(metrics.CollectedAt) > sandboxMetricsCacheMaxAge {
+		return false
+	}
+	metrics.Tasks = append([]runner.SandboxTaskMetric(nil), metrics.Tasks...)
+	active := make(map[int64]*runner.SandboxTaskMetric, len(metrics.Tasks))
+	for i := range metrics.Tasks {
+		metric := &metrics.Tasks[i]
 		if metric.DestroyedAt == nil {
-			active[metric.TaskID] = struct{}{}
-			if metric.Paused {
-				paused[metric.TaskID] = struct{}{}
-			}
+			active[metric.TaskID] = metric
 		}
 	}
-	s.taskRunners.Store(&taskRunnerSnapshot{
-		observedAt: observedAt, active: active, paused: paused, deploymentMemoryBytes: metrics.DeploymentMemoryBytes,
-	})
+	// 定时轮询和手动暂停后的刷新可能乱序返回，迟到的响应不能覆盖更新的证据。
+	next := &taskRunnerSnapshot{metrics: metrics, active: active}
+	for {
+		current := s.taskRunners.Load()
+		if current != nil && !metrics.CollectedAt.After(current.metrics.CollectedAt) {
+			return false
+		}
+		if s.taskRunners.CompareAndSwap(current, next) {
+			return true
+		}
+	}
 }
 
 func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
@@ -46,7 +53,7 @@ func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
 	if snapshot == nil {
 		return nil
 	}
-	age := now.Sub(snapshot.observedAt)
+	age := now.Sub(snapshot.metrics.CollectedAt)
 	if age < 0 || age > 2*sandboxMetricsPollInterval {
 		return nil
 	}
@@ -54,25 +61,22 @@ func (s *Server) taskRunnerSnapshotAt(now time.Time) *taskRunnerSnapshot {
 }
 
 func (s *Server) taskRunnerExists(taskID int64, now time.Time) bool {
-	snapshot := s.taskRunnerSnapshotAt(now)
+	return s.taskRunnerSnapshotAt(now).runner(taskID) != nil
+}
+
+func (snapshot *taskRunnerSnapshot) runner(taskID int64) *runner.SandboxTaskMetric {
 	if snapshot == nil {
-		return false
+		return nil
 	}
-	_, ok := snapshot.active[taskID]
-	return ok
+	return snapshot.active[taskID]
 }
 
 func taskRunnerUnfrozen(exists, frozen bool) bool {
 	return exists && !frozen
 }
 
-func (s *Server) taskRunnerFrozen(taskID int64, now time.Time) bool {
-	snapshot := s.taskRunnerSnapshotAt(now)
-	if snapshot == nil {
-		return false
-	}
-	_, ok := snapshot.paused[taskID]
-	return ok
+func taskRunnerFrozen(metric *runner.SandboxTaskMetric) bool {
+	return metric != nil && metric.Paused && !metric.PauseUnconfirmed
 }
 
 func taskRunnerPaused(status string, active, frozen bool, sandboxError string) bool {
@@ -104,7 +108,8 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 		return
 	}
 
-	runnerExists := s.taskRunnerExists(taskID, now)
+	metric := s.taskRunnerSnapshotAt(now).runner(taskID)
+	runnerExists := metric != nil
 	requiresSandbox := taskRunnerReleaseExpected(task, s.workerCommandRunner)
 	if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" ||
 		dto.Status == "stopping" || (dto.Status == "stopped" && (requiresSandbox || runnerExists)) {
@@ -125,8 +130,12 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 	}
 	dto.Status = stoppedTaskStatus(dto.Status, requiresSandbox, dto.RunnerReleased, runnerExists)
 	dto.RunnerExists = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && runnerExists
-	frozen := s.taskRunnerFrozen(taskID, now)
-	dto.RunnerActive = taskRunnerUnfrozen(dto.RunnerExists, frozen)
+	frozen := taskRunnerFrozen(metric)
+	// 生成任务状态和补全 DTO 之间可能收到更新的容器状态。
+	if dto.Status == "paused" && runnerExists && !frozen {
+		dto.Status = "sandbox_lifecycle_error"
+	}
+	dto.RunnerActive = metric != nil && !metric.PauseUnconfirmed && taskRunnerUnfrozen(dto.RunnerExists, frozen)
 	dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
 }
 

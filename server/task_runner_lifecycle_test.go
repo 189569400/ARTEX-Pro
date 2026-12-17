@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +23,7 @@ func TestTaskRunnerExistsUsesLatestSupervisorSnapshot(t *testing.T) {
 	if s.taskRunnerExists(29, now) {
 		t.Fatal("Supervisor 未返回快照时无法确认 Runner 存在")
 	}
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{
 		{TaskID: 29},
 		{TaskID: 30, DestroyedAt: &now},
 		{TaskID: 31, Paused: true},
@@ -30,18 +31,85 @@ func TestTaskRunnerExistsUsesLatestSupervisorSnapshot(t *testing.T) {
 	if !s.taskRunnerExists(29, now) || s.taskRunnerExists(30, now) || !s.taskRunnerExists(31, now) || s.taskRunnerExists(32, now) {
 		t.Fatal("只有 Supervisor 仍在管理的任务 Runner 可以释放")
 	}
-	if !s.taskRunnerFrozen(31, now) || s.taskRunnerFrozen(29, now) || s.taskRunnerFrozen(30, now) {
+	current := s.taskRunnerSnapshotAt(now)
+	if !taskRunnerFrozen(current.runner(31)) || taskRunnerFrozen(current.runner(29)) || taskRunnerFrozen(current.runner(30)) {
 		t.Fatal("只有 Supervisor 确认已冻结的活动容器才标记为沙箱已冻结")
 	}
 	if s.taskRunnerExists(29, now.Add(3*sandboxMetricsPollInterval)) {
 		t.Fatal("过期快照无法确认 Runner 仍然存在")
 	}
-	if s.taskRunnerFrozen(31, now.Add(3*sandboxMetricsPollInterval)) {
+	if taskRunnerFrozen(s.taskRunnerSnapshotAt(now.Add(3 * sandboxMetricsPollInterval)).runner(31)) {
 		t.Fatal("过期快照无法确认沙箱仍处于冻结状态")
 	}
-	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(time.Second))
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now.Add(time.Second)}, now.Add(time.Second))
 	if s.taskRunnerExists(29, now.Add(time.Second)) {
 		t.Fatal("Supervisor 返回空快照后应移除旧 Runner 状态")
+	}
+}
+
+func TestTaskRunnerFreezeEvidenceUsesCollectionTime(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	task := &Task{ID: "29", Status: "running", Paused: true, AntiHoneypotEnabled: true, FirstRunAt: now.Unix()}
+	frozen := runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}
+	for _, collected := range []time.Time{{}, now.Add(-3 * sandboxMetricsPollInterval), now.Add(time.Minute)} {
+		s := &Server{engine: NewEngine(nil)}
+		frozen.CollectedAt = collected
+		s.observeTaskRunners(frozen, now)
+		if taskRunnerFrozen(s.taskRunnerSnapshotAt(now).runner(29)) || s.resolvedTaskStatus(task) != "sandbox_lifecycle_error" {
+			t.Errorf("不能用无效采样时间 %v 确认冻结", collected)
+		}
+	}
+
+	s := &Server{engine: NewEngine(nil)}
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	frozen.CollectedAt = now.Add(-time.Second)
+	s.observeTaskRunners(frozen, now)
+	if taskRunnerFrozen(s.taskRunnerSnapshotAt(now).runner(29)) || s.resolvedTaskStatus(task) != "sandbox_lifecycle_error" {
+		t.Fatal("迟到的冻结确认覆盖了较新的活动状态")
+	}
+}
+
+func TestTaskRunnerConcurrentSamplesKeepLatest(t *testing.T) {
+	t.Parallel()
+	s := &Server{}
+	now := time.Now()
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.observeTaskRunners(runner.SandboxMetrics{
+				CollectedAt: now.Add(-time.Duration(i) * time.Millisecond),
+				Tasks:       []runner.SandboxTaskMetric{{TaskID: 29, Paused: i > 0}},
+			}, now)
+		}()
+	}
+	wg.Wait()
+	latest, ok := s.latestSandboxMetrics()
+	if !ok || !latest.CollectedAt.Equal(now) || latest.Tasks[0].Paused || !s.taskRunnerExists(29, now) {
+		t.Fatal("多个刷新请求完成后应保留采样时间最新的状态")
+	}
+}
+
+func TestTaskRunnerUnconfirmedPauseIsNeitherActiveNorFrozen(t *testing.T) {
+	t.Parallel()
+	s := &Server{engine: NewEngine(nil)}
+	now := time.Now()
+	task := &Task{ID: "29", Status: "running", Paused: true}
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{
+		{TaskID: 29, PauseUnconfirmed: true},
+		{TaskID: 30, Paused: true},
+	}}, now)
+	dto := TaskDTO{Status: s.resolvedTaskStatus(task)}
+	s.applyTaskRunnerLifecycle(&dto, task, now)
+	if dto.Status != "sandbox_lifecycle_error" || !dto.RunnerExists || dto.RunnerActive || dto.RunnerPaused || !taskRunnerFrozen(s.taskRunnerSnapshotAt(now).runner(30)) {
+		t.Fatalf("无法确认冻结时应保留任务边界和其他任务的采样结果: %+v", dto)
+	}
+	dto = TaskDTO{Status: "paused"}
+	s.applyTaskRunnerLifecycle(&dto, task, now)
+	if dto.Status != "sandbox_lifecycle_error" {
+		t.Fatal("生成任务详情时更新的异常证据应覆盖旧暂停状态")
 	}
 }
 
@@ -122,7 +190,7 @@ func TestApplyTaskRunnerLifecycleExposesStoppedSandboxReleaseRetry(t *testing.T)
 		t.Fatalf("unconfirmed stopped sandbox DTO=%+v, want stopping with explicit retry", dto)
 	}
 
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
 	dto = TaskDTO{Status: "stopped", RunnerReleased: true}
 	s.applyTaskRunnerLifecycle(&dto, task, now)
 	if dto.Status != "stopping" || !dto.RunnerExists || dto.RunnerReleased {
@@ -188,13 +256,13 @@ func TestListTasksReflectsSupervisorSandboxState(t *testing.T) {
 		return TaskDTO{}
 	}
 
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: taskID, Paused: true}}}, time.Now())
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: time.Now(), Tasks: []runner.SandboxTaskMetric{{TaskID: taskID, Paused: true}}}, time.Now())
 	frozen := readTask()
 	if frozen.Status != "paused" || !frozen.RunnerExists || frozen.RunnerActive || !frozen.RunnerPaused {
 		t.Fatalf("冻结 Runner 的任务 API 状态不符：%+v", frozen)
 	}
 
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: taskID}}}, time.Now())
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: time.Now(), Tasks: []runner.SandboxTaskMetric{{TaskID: taskID}}}, time.Now())
 	active := readTask()
 	if active.Status != "sandbox_lifecycle_error" || !active.RunnerExists || !active.RunnerActive || active.RunnerPaused {
 		t.Fatalf("仍活动的 Runner 不应显示为已暂停：%+v", active)
@@ -226,12 +294,12 @@ func TestResolvedTaskStatusDoesNotCallUnfrozenRunnerPaused(t *testing.T) {
 	s := &Server{engine: NewEngine(nil)}
 	task := &Task{ID: "29", Status: "running", Paused: true}
 	now := time.Now()
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
 	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
 		t.Fatalf("unfrozen active Runner status=%q, want sandbox_lifecycle_error", got)
 	}
 
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}, time.Now())
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: time.Now(), Tasks: []runner.SandboxTaskMetric{{TaskID: 29, Paused: true}}}, time.Now())
 	if got := s.resolvedTaskStatus(task); got != "paused" {
 		t.Fatalf("confirmed frozen Runner status=%q, want paused", got)
 	}
@@ -251,12 +319,14 @@ func TestResolvedStartedSandboxTaskRequiresFreshRunnerSnapshotToShowPaused(t *te
 	}
 
 	now := time.Now()
-	s.observeTaskRunners(runner.SandboxMetrics{}, now)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now}, now)
 	if got := s.resolvedTaskStatus(task); got != "paused" {
 		t.Fatalf("fresh snapshot without a live Runner status=%q, want paused", got)
 	}
 
-	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(-3*sandboxMetricsPollInterval))
+	stale := now.Add(-3 * sandboxMetricsPollInterval)
+	s.taskRunners.Store(nil)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: stale}, stale)
 	if got := s.resolvedTaskStatus(task); got != "sandbox_lifecycle_error" {
 		t.Fatalf("stale Runner snapshot status=%q, want sandbox_lifecycle_error", got)
 	}
@@ -330,7 +400,7 @@ func TestCloseTaskRunnerRejectsDedicatedRunnerWithoutReleaseSupport(t *testing.T
 func TestCloseTaskRunnerRejectsLiveRunnerWithoutReleaseControl(t *testing.T) {
 	now := time.Now()
 	s := &Server{workerCommandRunner: agent.DirectWorkerCommandRunner{}}
-	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, Tasks: []runner.SandboxTaskMetric{{TaskID: 29}}}, now)
 	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
 		t.Fatal("live Runner without a release controller was reported as released")
 	}

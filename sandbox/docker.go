@@ -1032,12 +1032,13 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 	type sampleTarget struct {
 		taskID      int64
 		containerID string
+		paused      bool
 	}
 	s.mu.Lock()
 	targets := make([]sampleTarget, 0, len(s.metrics))
 	for taskID, entry := range s.metrics {
 		if entry != nil && entry.metric.DestroyedAt == nil {
-			targets = append(targets, sampleTarget{taskID: taskID, containerID: entry.containerID})
+			targets = append(targets, sampleTarget{taskID: taskID, containerID: entry.containerID, paused: entry.metric.Paused})
 		}
 	}
 	s.mu.Unlock()
@@ -1069,9 +1070,21 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		}
 		s.mu.Unlock()
 	}
+	// 暂停操作的历史结果不能证明容器仍被冻结。检查期间不持锁，结果只适用于同一容器。
+	collectedAt := time.Now()
+	verified := make(map[string]bool)
+	for _, target := range targets {
+		if !target.paused || missing[target.taskID] != "" {
+			continue
+		}
+		state, err := s.inspectTaskRunnerState(ctx, target.containerID)
+		if err == nil && state.Exists && state.Running {
+			verified[target.containerID] = state.Paused
+		}
+	}
 	now := time.Now()
 	s.mu.Lock()
-	result := runner.SandboxMetrics{CollectedAt: now, DeploymentMemoryBytes: deploymentMemory, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
+	result := runner.SandboxMetrics{CollectedAt: collectedAt, DeploymentMemoryBytes: deploymentMemory, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
 	for _, entry := range s.metrics {
 		if entry == nil {
 			continue
@@ -1084,6 +1097,11 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		if metric.DestroyedAt != nil {
 			end = *metric.DestroyedAt
 		} else {
+			if metric.Paused {
+				paused, confirmed := verified[entry.containerID]
+				metric.Paused = paused
+				metric.PauseUnconfirmed = !confirmed
+			}
 			result.ActiveRunners++
 		}
 		metric.RuntimeSeconds = int64(end.Sub(metric.CreatedAt).Seconds())

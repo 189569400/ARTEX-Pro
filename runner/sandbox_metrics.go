@@ -59,6 +59,7 @@ type SandboxTaskMetric struct {
 	CPUPercentPeak   float64    `json:"cpu_percent_peak"`
 	MemoryBytesPeak  uint64     `json:"memory_bytes_peak"`
 	Paused           bool       `json:"paused,omitempty"`
+	PauseUnconfirmed bool       `json:"pause_unconfirmed,omitempty"`
 	DestroyedAt      *time.Time `json:"destroyed_at,omitempty"`
 	DestructionCause string     `json:"destruction_cause,omitempty"`
 }
