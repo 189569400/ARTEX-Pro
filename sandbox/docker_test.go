@@ -159,7 +159,8 @@ func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 		"--security-opt", "seccomp=builtin",
 		"--user", runnerUID, "--network", testConfig().Network, "--pids-limit", "256", "--memory", "1g", "--memory-swap", "1g", "--cpus", "1.0",
 		"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
-		"/workspace:rw,nosuid,nodev,mode=0777,size=1g", runnerEmptyDataMount, "-runner", "-runner-public-key", publicKeyMount,
+		"/tmp:rw,nosuid,nodev,mode=1777,size=256m", "/workspace:rw,nosuid,nodev,mode=0777,size=1g",
+		runnerEmptyDataMount, "-runner", "-runner-public-key", publicKeyMount,
 	} {
 		if !contains(args, required) {
 			t.Fatalf("Docker args missing %q: %#v", required, args)
