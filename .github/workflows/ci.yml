@@ -28,6 +28,10 @@ jobs:
           tools/defense-review/fixtures/task11-labels.json
           tools/defense-review/fixtures/task11-outcomes.json
           --split development > "$RUNNER_TEMP/task11-development-report.json"
+      - name: Publish development metrics
+        run: >-
+          python3 -B tools/defense-review/github_summary.py
+          "$RUNNER_TEMP/task11-development-report.json" >> "$GITHUB_STEP_SUMMARY"
 
   go-tests:
     name: Go tests
