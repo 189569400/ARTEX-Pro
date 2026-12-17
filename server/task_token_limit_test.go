@@ -117,9 +117,11 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	runnerLifecycle := &taskRunnerLifecycleFake{}
 	s := &Server{
 		m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel,
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{},
+		workerCommandRunner: &dedicatedTaskRunnerLifecycleFake{taskRunnerLifecycleFake: runnerLifecycle},
 	}
 	s.lifecycleMu.Lock()
 	s.closing = true
@@ -127,7 +129,13 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 	defer m.Close()
 	defer s.Close()
 
-	task, err := m.CreateTaskWithOptions("token budget", "pause at limit", db.TaskCreateOptions{TokenLimit: 5})
+	if err := m.pg.SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	antiHoneypotEnabled := true
+	task, err := m.CreateTaskWithOptions("token budget", "pause at limit", db.TaskCreateOptions{
+		TokenLimit: 5, AntiHoneypotEnabledOverride: &antiHoneypotEnabled,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,6 +173,12 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 	current, exists := m.Task(task.ID)
 	if !exists || !current.lifecycleSnapshot().Paused {
 		t.Fatalf("task was not paused at token limit: task=%+v", current)
+	}
+	if runnerLifecycle.pausedTaskID != taskID {
+		t.Fatalf("sandbox runner pause task id=%d, want %d", runnerLifecycle.pausedTaskID, taskID)
+	}
+	if got := current.lifecycleSnapshot().SandboxError; got != "" {
+		t.Fatalf("successful sandbox pause retained lifecycle error %q", got)
 	}
 	var eventKind, summary string
 	if err := m.pg.QueryRow(`SELECT kind, snapshot->>'summary' FROM notification_events
