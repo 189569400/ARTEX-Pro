@@ -1420,11 +1420,13 @@ function RaiseTaskTokenLimit({
   taskId,
   current,
   used,
+  usageUnconfirmed,
   onSaved,
 }: {
   taskId: string;
   current: number;
   used: number | null;
+  usageUnconfirmed: boolean;
   onSaved: (limit: number) => void;
 }) {
   const [editing, setEditing] = React.useState(false);
@@ -1485,7 +1487,7 @@ function RaiseTaskTokenLimit({
       <p id={hint} className="text-muted-foreground text-xs" aria-live="polite">
         {invalid || next === null
           ? "请输入高于当前上限和已用量的新总上限。"
-          : `新上限 ${fmtTokens(next)} Token${used === null ? "" : `，预计剩余 ${fmtTokens(next - used)} Token`}。`}
+          : `新上限 ${fmtTokens(next)} Token${used === null || usageUnconfirmed ? "" : `，预计剩余 ${fmtTokens(next - used)} Token`}。`}
         已用量保留，保存后仍暂停。
       </p>
       {error && <p className="text-destructive text-xs" role="alert">{error}</p>}
@@ -1959,6 +1961,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   const tokenLimit = task?.id === taskId ? (task.token_limit ?? 0) : 0;
+  const usageUnconfirmed = task?.paused === true && task.token_pause_kind === "token_usage_unavailable";
   const usedTokens = task?.tokens ? task.tokens.input_tokens + task.tokens.output_tokens : null;
   let tokenUsageLabel = "用量待确认";
   let tokenLimitMessage: string | null = null;
@@ -2464,15 +2467,22 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               {usedTokens !== null && (
                 <Progress value={Math.min(100, (usedTokens / tokenLimit) * 100)} aria-hidden="true" />
               )}
-              <p className="text-muted-foreground text-xs">
-                按 ARTEX 记录的输入与输出 Token 统计，缓存 Token 已包含在输入用量中；单次调用结束后核对并暂停。
-              </p>
+              {usageUnconfirmed ? (
+                <p role="status" className="text-destructive text-xs">
+                  Token 用量无法确认，已暂停模型调用。已记账数量可能偏低，请核对供应商用量后再点击「继续」。
+                </p>
+              ) : (
+                <p className="text-muted-foreground text-xs">
+                  按 ARTEX 记录的输入与输出 Token 统计，缓存用量已包含在输入中。每次调用结束后核对用量，触顶时暂停。
+                </p>
+              )}
               {task?.status === "paused" && (
                 <RaiseTaskTokenLimit
                   key={`${taskId}:${tokenLimit}`}
                   taskId={taskId}
                   current={tokenLimit}
                   used={usedTokens}
+                  usageUnconfirmed={usageUnconfirmed}
                   onSaved={(limit) =>
                     setTask((prev) =>
                       prev?.id === taskId && prev.token_limit === tokenLimit ? { ...prev, token_limit: limit } : prev,

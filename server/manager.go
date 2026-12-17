@@ -61,6 +61,7 @@ type Task struct {
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	TokenLimit           int64                  `json:"token_limit"`
+	TokenPauseKind       string                 `json:"token_pause_kind,omitempty"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 兼容字段：蜜罐识别与规避策略快照(创建时定)
@@ -89,7 +90,9 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
-	TokenLimit    int64
+	TokenPauseKind string
+	TokenLimit     int64
+
 	Name          string
 	PinnedAt      int64
 	Status        string
@@ -118,7 +121,9 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		TokenLimit:    t.TokenLimit,
+		TokenPauseKind: t.TokenPauseKind,
+		TokenLimit:     t.TokenLimit,
+
 		Name:          t.Name,
 		PinnedAt:      t.PinnedAt,
 		Status:        t.Status,
@@ -144,6 +149,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.lifecycleMu.Lock()
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
+	t.TokenPauseKind = state.TokenPauseKind
 	t.TokenLimit = state.TokenLimit
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
@@ -927,7 +933,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		LLMFailoverState: pt.LLMFailoverState, LLMFailoverReason: pt.LLMFailoverReason,
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
-		TimeoutSeconds: pt.TimeoutSeconds, TokenLimit: pt.TokenLimit, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
+		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
+		TokenLimit: pt.TokenLimit, TokenPauseKind: pt.TokenPauseKind,
 		CoverageEnabled: pt.CoverageEnabled, AntiHoneypotEnabled: pt.AntiHoneypotEnabled,
 		runWindow:  newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
@@ -1231,6 +1238,9 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = paused
+			if !paused {
+				state.TokenPauseKind = ""
+			}
 		})
 	}
 	m.mu.Unlock()
@@ -1245,7 +1255,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // preservePosition applies only when the row is already queued. A repeated
 // admission keeps its FIFO timestamp; a task that was explicitly paused and is
 // now re-queued receives a fresh tail position.
-func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition, allowIsolatedResume bool) error {
+func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition, allowPausedResume bool) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1268,7 +1278,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
 	    END,
-	    paused=false,
+	    paused=false, token_pause_kind='',
 	    queued=$3,
 	    queued_at=CASE
 	        WHEN NOT $3 THEN NULL
@@ -1289,8 +1299,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6 AND status NOT IN ('stopping','stopped')
-	  AND ($7 OR NOT anti_honeypot_enabled OR NOT paused)
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, allowIsolatedResume).
+	  AND ($7 OR NOT paused OR (NOT anti_honeypot_enabled AND token_pause_kind <> 'token_usage_unavailable'))
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, allowPausedResume).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
@@ -1304,6 +1314,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
 			state.Paused = false
+			state.TokenPauseKind = ""
 			state.Queued = queued
 			state.QueueMode = committedMode
 			state.QueuedAt = 0
@@ -1410,9 +1421,7 @@ func (m *Manager) ApplyTaskTokenLimitPause(ctx context.Context, id string, used,
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Paused = true
-			state.Queued = false
-			state.QueuedAt = 0
+			markTaskTokenPaused(state, errorKind)
 			state.QueueMode = mode
 		})
 	}

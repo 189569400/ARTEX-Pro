@@ -114,21 +114,30 @@ func (s *Server) runningTaskCount(excludeID string) int {
 	return count
 }
 
+type taskAdmissionSource uint8
+
+const (
+	admissionDefault taskAdmissionSource = iota
+	admissionExplicitResume
+	admissionWindowChange
+)
+
 // admitTask is the single admission path for new, resumed, rerun and follow-up
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false)
+	return s.admitTaskWhen(t, mode, admissionDefault)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true)
+	return s.admitTaskWhen(t, "resume", admissionExplicitResume)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
+func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource) (queued bool, err error) {
+	requirePaused := source != admissionDefault
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -184,6 +193,10 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
 	}
 	if lifecycle.Paused {
+		// 保存定时安排后会重新获取调度锁，期间可能刚收到计量失败的结果。
+		if source != admissionExplicitResume && lifecycle.needsTokenUsageReview() {
+			return false, errTaskTokenUsageUnavailable
+		}
 		if err := s.checkTaskResumeBudget(t); err != nil {
 			return false, err
 		}

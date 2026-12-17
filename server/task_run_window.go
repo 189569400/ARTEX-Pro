@@ -183,7 +183,7 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 定时安排可以独立保存，额度不足时不能借修改窗口解除暂停。
-	budgetBlocked := lifecycle.Paused && s.checkTaskResumeBudget(task) != nil
+	budgetBlocked := lifecycle.needsTokenUsageReview() || lifecycle.Paused && s.checkTaskResumeBudget(task) != nil
 	s.m.taskStateMu.Lock()
 	keepPaused := budgetBlocked || task.AntiHoneypotEnabled && (task.lifecycleSnapshot().Paused || task.integrityInProgress.Load() > 0 ||
 		s.engine.integrityPausePending(id))
@@ -217,7 +217,7 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, dto)
 		return
 	}
-	if _, err := s.admitPausedTask(task); err != nil {
+	if _, err := s.admitTaskWhen(task, "resume", admissionWindowChange); err != nil {
 		log.Printf("[run-window] task %s 更新暂停时间后继续失败: %v", id, err)
 		writeErr(w, http.StatusInternalServerError, "暂停时间已保存，但任务未能继续："+err.Error())
 		return

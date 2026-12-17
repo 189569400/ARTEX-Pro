@@ -26,26 +26,7 @@ func TestTaskTokenGateSerializesAndReleasesCanceledWaiters(t *testing.T) {
 		waitDone <- err
 	}()
 
-	deadline := time.After(2 * time.Second)
-	for {
-		s.taskTokenGateMu.Lock()
-		entry := s.taskTokenGates["task-1"]
-		refs := 0
-		if entry != nil {
-			refs = entry.refs
-		}
-		s.taskTokenGateMu.Unlock()
-		if refs == 2 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("canceled waiter did not register on the task gate")
-		default:
-			runtime.Gosched()
-		}
-	}
-
+	waitForTokenGateWaiter(t, s, "task-1")
 	cancel()
 	select {
 	case err := <-waitDone:
@@ -62,4 +43,28 @@ func TestTaskTokenGateSerializesAndReleasesCanceledWaiters(t *testing.T) {
 	if len(s.taskTokenGates) != 0 {
 		t.Fatalf("task gate entries leaked after release: %d", len(s.taskTokenGates))
 	}
+}
+
+func waitForTokenGateWaiter(t *testing.T, s *Server, taskID string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		s.taskTokenGateMu.Lock()
+		entry := s.taskTokenGates[taskID]
+		refs := 0
+		if entry != nil {
+			refs = entry.refs
+		}
+		s.taskTokenGateMu.Unlock()
+		if refs == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("waiter did not register on the task gate")
+		default:
+			runtime.Gosched()
+		}
+	}
+
 }

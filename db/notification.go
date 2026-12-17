@@ -364,11 +364,12 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 	}
 	defer tx.Rollback() //nolint:errcheck // commit 后为 no-op
 
+	// 普通暂停后的只读调用也会消耗额度，同一轮额度暂停只生成一条通知。
 	err = tx.QueryRowContext(ctx, `UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL
-		WHERE id=$1 AND deleted_at IS NULL AND paused=false
+		SET paused=true, queued=false, queued_at=NULL, token_pause_kind=$2
+		WHERE id=$1 AND deleted_at IS NULL AND (NOT paused OR token_pause_kind='')
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
-		RETURNING COALESCE(queue_mode,'')`, taskID).Scan(&queueMode)
+		RETURNING COALESCE(queue_mode,'')`, taskID, errorKind).Scan(&queueMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		if commitErr := tx.Commit(); commitErr != nil {
 			return "", false, commitErr

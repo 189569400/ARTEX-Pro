@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
@@ -221,6 +222,144 @@ func TestTaskTokenBudgetRestoreWithoutLedger(t *testing.T) {
 		} else if state.Paused || !state.Queued || state.QueuedAt != 42 {
 			t.Errorf("重启核账不应改变 %s 任务状态", status)
 		}
+	}
+}
+
+func newTokenPauseFixture(t *testing.T) (*Server, *Task) {
+	t.Helper()
+	if _, _, err := db.DSN(); err != nil {
+		t.Skip("requires a PostgreSQL fixture")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("关闭测试库失败: %v", err)
+		}
+	})
+	s := newAdmissionTestServer(t, m, func(*Task) bool { return false })
+	isolated := false
+	task, err := m.CreateTaskWithOptions("只读问答", "暂停后记账", db.TaskCreateOptions{TokenLimit: 5, AntiHoneypotEnabledOverride: &isolated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	t.Cleanup(func() {
+		if _, err := m.pg.Exec(`DELETE FROM notification_events WHERE snapshot->>'task_id'=$1`, task.ID); err != nil {
+			t.Errorf("清理通知失败: %v", err)
+		}
+		if _, err := m.pg.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, task.ID); err != nil {
+			t.Errorf("清理用量失败: %v", err)
+		}
+		if err := m.pg.DeleteTask(id); err != nil {
+			t.Errorf("清理任务失败: %v", err)
+		}
+	})
+	t.Cleanup(s.Close)
+	return s, task
+}
+
+func TestTaskTokenUsageUnavailableBlocksWaitersUntilExplicitResume(t *testing.T) {
+	s, task := newTokenPauseFixture(t)
+	release, err := s.admitTaskTokenCall(t.Context(), task.ID, nil)
+	if err != nil || release == nil {
+		t.Fatalf("首个调用未获准: %v", err)
+	}
+	defer release()
+	waiter := make(chan error, 1)
+	go func() {
+		next, err := s.admitTaskTokenCall(t.Context(), task.ID, nil)
+		if next != nil {
+			next()
+		}
+		waiter <- err
+	}()
+	waitForTokenGateWaiter(t, s, task.ID)
+	s.taskTokenUsageRecorded(task.ID, errors.New("模型未返回用量"))
+	release()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, errTaskTokenUsageUnavailable) {
+			t.Fatalf("排队请求未被拒绝: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("排队请求未退出")
+	}
+	id := mustTaskID(t, task.ID)
+	if code, msg := s.savePausedTaskTokenLimit(t.Context(), task.ID, id, 5, 10); code != http.StatusOK {
+		t.Fatal(msg)
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	defer restoreConcurrencySetting(t, m)()
+	if err := m.SetConcurrency(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newAdmissionTestServer(t, m, func(*Task) bool { return false })
+	defer restarted.Close()
+	m.LoadExisting()
+	loaded, ok := m.Task(task.ID)
+	if !ok || taskDTO(loaded, "paused").TokenPauseKind != "token_usage_unavailable" {
+		t.Fatal("调额并重启后应保留用量无法确认的原因")
+	}
+	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"revision":0,"window":{"end":"08:00","time_zone":"UTC"}}`))
+	req.SetPathValue("id", task.ID)
+	response := httptest.NewRecorder()
+	restarted.updateTaskRunWindow(response, req)
+	if response.Code != http.StatusOK || !loaded.lifecycleSnapshot().Paused {
+		t.Fatalf("修改定时安排不应解除暂停: %d", response.Code)
+	}
+	if _, err := restarted.admitTask(loaded, "resume"); !errors.Is(err, errTaskTokenUsageUnavailable) {
+		t.Fatalf("自动恢复未被拒绝: %v", err)
+	}
+	if _, err := restarted.admitTaskWhen(loaded, "resume", admissionWindowChange); !errors.Is(err, errTaskTokenUsageUnavailable) {
+		t.Fatalf("保存定时安排后的并发恢复未被拒绝: %v", err)
+	}
+	if _, err := restarted.admitTaskTokenCall(t.Context(), task.ID, nil); !errors.Is(err, errTaskTokenUsageUnavailable) {
+		t.Fatalf("重启后仍能请求模型: %v", err)
+	}
+	if _, err := restarted.applyTaskControl(loaded, "resume"); err != nil {
+		t.Fatalf("明确继续后应恢复正常准入: %v", err)
+	}
+	persisted, err := m.pg.GetTask(id)
+	if err != nil || persisted == nil || persisted.Paused || persisted.TokenPauseKind != "" || loaded.lifecycleSnapshot().TokenPauseKind != "" {
+		t.Fatalf("继续后未清除暂停原因: %v", err)
+	}
+}
+
+func TestTaskTokenBudgetAlreadyPausedStillNotifiesOnce(t *testing.T) {
+	s, task := newTokenPauseFixture(t)
+	m := s.m
+	if err := m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	release, err := s.admitTaskTokenCall(t.Context(), task.ID, nil)
+	if err != nil || release == nil {
+		t.Fatalf("普通暂停且余额充足时应允许只读问答: %v", err)
+	}
+	defer release()
+	if err := m.pg.InsertLLMUsage(&db.LLMUsage{TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 3, OutputTokens: 2, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	s.taskTokenUsageRecorded(task.ID, nil)
+	release()
+	for range 2 {
+		if _, err := s.admitTaskTokenCall(t.Context(), task.ID, nil); !errors.Is(err, errTaskTokenLimitReached) {
+			t.Fatalf("用量触顶后仍允许模型请求: %v", err)
+		}
+	}
+	var events int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM notification_events WHERE snapshot->>'task_id'=$1
+		AND snapshot->>'llm_error_kind'='token_limit_reached'`, task.ID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 || !task.lifecycleSnapshot().Paused {
+		t.Fatalf("应保持暂停并且仅产生一次触顶通知，实际 %d 次", events)
 	}
 }
 

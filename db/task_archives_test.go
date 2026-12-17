@@ -180,7 +180,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, llmProfileID)
 		_, _ = d.Exec(`DELETE FROM companies WHERE id=$1`, companyID)
 	}()
-	if err := d.SetPaused(task.ID, true); err != nil {
+	if _, err := d.Exec(`UPDATE tasks SET paused=true, token_pause_kind='token_usage_unavailable' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	assetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("archive-%d.example", task.ID), TaskID: task.ID})
@@ -336,9 +336,12 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatalf("decode archived task row: rows=%d err=%v", len(archivedTasks), err)
 	}
 	wantLimit := task.TokenLimit
+	wantKind := "token_usage_unavailable"
 	if legacy {
 		delete(archivedTasks[0], "token_limit")
+		delete(archivedTasks[0], "token_pause_kind")
 		wantLimit = 0
+		wantKind = ""
 		snapshot.Tables["tasks"], err = json.Marshal(archivedTasks)
 		if err != nil {
 			t.Fatal(err)
@@ -365,6 +368,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if live.Name != "cold task" || !live.Paused {
 		t.Fatalf("restored task metadata mismatch: %+v", live)
+	}
+	if live.TokenPauseKind != wantKind {
+		t.Fatalf("归档恢复后额度暂停原因=%q，期望 %q", live.TokenPauseKind, wantKind)
 	}
 	if evidence, err := d.TaskCyberspaceEvidence(t.Context(), task.ID, nil); err != nil || len(evidence) != 1 ||
 		evidence[0].ID != evidenceID || evidence[0].AssetID != assetID {

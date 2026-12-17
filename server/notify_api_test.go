@@ -392,10 +392,10 @@ func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T)
 				t.Fatalf("首次调用后任务状态不一致：db_paused=%t db_limit=%d want_limit=%d memory_paused=%t engine_paused=%t",
 					persisted.Paused, persisted.TokenLimit, tc.limit, lifecycle.Paused, s.engine.IsPaused(dto.ID))
 			}
+			if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
+				t.Fatalf("再次调用应拒绝，实际 %v，模型调用次数 %d", err, provider.calls)
+			}
 			if tc.rejected != errTaskTokenUsageUnavailable {
-				if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
-					t.Fatalf("再次调用应拒绝，实际 %v", err)
-				}
 				if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, tc.rejected) {
 					t.Fatalf("无可用额度时继续任务应被拒绝，实际 %v", err)
 				}

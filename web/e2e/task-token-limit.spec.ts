@@ -66,7 +66,15 @@ test("任务总览按输入和输出合计显示预算，保留超额部分", as
   const tokens = { input_tokens: 900, output_tokens: 100, cache_read_tokens: 200, cache_write_tokens: 25 };
   const changes: unknown[] = [];
   let resumes = 0;
-  const task = { id: "42", name: "合成任务", status: "paused", paused: true, token_limit: 1000, tokens };
+  const task = {
+    id: "42",
+    name: "合成任务",
+    status: "paused",
+    paused: true,
+    token_limit: 1000,
+    token_pause_kind: "token_limit_reached",
+    tokens,
+  };
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     let response: unknown = {};
@@ -106,11 +114,21 @@ test("任务总览按输入和输出合计显示预算，保留超额部分", as
   await expect(draft).toBeHidden();
   expect(changes).toEqual([{ expected_token_limit: 1000, token_limit: 2500 }]);
   expect(resumes).toBe(0);
+  task.token_pause_kind = "token_usage_unavailable";
+  await page.reload();
+  const warning = page.getByText(/Token 用量无法确认，已暂停模型调用/);
+  await expect(warning).toBeVisible();
+  await edit.click();
+  await draft.fill("0.003");
+  await expect(page.getByText(/新上限 3.0k Token/)).toBeVisible();
+  await expect(page.getByText(/预计剩余/)).toHaveCount(0);
+  task.token_pause_kind = "";
   task.status = "running";
   task.paused = false;
   await page.reload();
   await expect(page.getByText("已记账 1.0k / 上限 2.5k Token")).toBeVisible();
   await expect(edit).toBeHidden();
+  await expect(warning).toBeHidden();
   task.token_limit = 0;
   await page.reload();
   await expect(page.getByText("LLM Token 用量")).toBeVisible();
