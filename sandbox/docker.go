@@ -95,6 +95,9 @@ type DockerSupervisor struct {
 
 	mu              sync.Mutex
 	closing         bool
+	lookupChecks    chan struct{}
+	bindingChecks   chan struct{}
+	bindingVersions map[int64]uint64
 	endpoints       map[int64]string
 	knownContainers map[int64]string
 	profiles        map[int64]runner.SandboxProfile
@@ -162,6 +165,9 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 	return &DockerSupervisor{
 		cfg:             cfg,
 		command:         command,
+		lookupChecks:    make(chan struct{}, 1),
+		bindingChecks:   make(chan struct{}, 1),
+		bindingVersions: make(map[int64]uint64),
 		endpoints:       make(map[int64]string),
 		knownContainers: make(map[int64]string),
 		profiles:        make(map[int64]runner.SandboxProfile),
@@ -385,6 +391,7 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	delete(s.endpoints, taskID)
+	delete(s.bindingVersions, taskID)
 	s.pendingCleanup[taskID] = cause
 	id, err := s.findTaskContainer(cleanupCtx, name, taskID)
 	if err != nil {
@@ -452,6 +459,10 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	defer s.mu.Unlock()
 	if s.closing {
 		return fmt.Errorf("sandbox supervisor is closing")
+	}
+	// 即使后续状态确认失败，Docker 也可能已执行控制命令。
+	if s.endpoints[taskID] != "" {
+		s.bindingVersions[taskID]++
 	}
 	opCtx, cancel := context.WithTimeout(ctx, taskRunnerControlTimeout)
 	defer cancel()
@@ -653,6 +664,7 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	// Keep every Runner out of the routing table even if Docker cleanup fails.
 	clear(s.endpoints)
+	clear(s.bindingVersions)
 	var failures []error
 	for _, taskID := range taskIDs {
 		cause := s.pendingCleanup[taskID]
@@ -697,6 +709,7 @@ type taskRunnerBinding struct {
 	containerID string
 	endpoint    string
 	network     *taskNetwork
+	version     uint64
 }
 
 func pausedTaskIDs(runners []taskRunnerBinding) map[int64]struct{} {
@@ -943,8 +956,11 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 		s.desiredProfiles[taskID] = *profile
 	}
 	if endpoint := s.endpoints[taskID]; endpoint != "" {
-		if err := s.verifyCachedRunnerLocked(ctx, taskID); err != nil {
+		if err := s.verifyCachedRunnerLocked(ctx, s.cachedRunnerBindingLocked(taskID), s.bindingChecks); err != nil {
 			return "", err
+		}
+		if profile != nil && s.desiredProfiles[taskID] != *profile {
+			return "", fmt.Errorf("sandbox profile revision is stale")
 		}
 		if profile != nil && s.profiles[taskID] != *profile {
 			if err := s.applySandboxProfileLocked(ctx, taskID, *profile); err != nil {
@@ -1211,7 +1227,7 @@ func (s *DockerSupervisor) Lookup(ctx context.Context, taskID int64) (string, bo
 	if s.closing || endpoint == "" || s.pendingCleanup[taskID] != "" {
 		return "", false, nil
 	}
-	if err := s.verifyCachedRunnerLocked(ctx, taskID); err != nil {
+	if err := s.verifyCachedRunnerLocked(ctx, s.cachedRunnerBindingLocked(taskID), s.lookupChecks); err != nil {
 		return "", false, err
 	}
 	return endpoint, true, nil
@@ -1471,13 +1487,13 @@ func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) err
 	}
 	var failures []error
 	// 地址可能已重新分配。批量核验失败时先撤销失效登记，再登记已确认的容器。
-	if len(bindings) == 1 || s.verifyRunnerBindings(ctx, bindings, false) != nil {
+	if len(bindings) == 1 || s.inspectCachedBindingsLocked(ctx, bindings, s.bindingChecks) != nil {
 		verified := bindings[:0]
 		for _, binding := range bindings {
 			if err := ctx.Err(); err != nil {
 				return errors.Join(append(failures, err)...)
 			}
-			if err := s.verifyCachedRunnerLocked(ctx, binding.taskID); err != nil {
+			if err := s.verifyCachedRunnerLocked(ctx, binding, s.bindingChecks); err != nil {
 				failures = append(failures, fmt.Errorf("verify task %d before egress registration: %w", binding.taskID, err))
 				continue
 			}
@@ -1488,6 +1504,10 @@ func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) err
 	for _, binding := range bindings {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
+		}
+		if err := s.checkBindingCurrentLocked(binding); err != nil {
+			failures = append(failures, err)
+			continue
 		}
 		if err := s.registerEgressLocked(ctx, binding.taskID, binding.endpoint); err != nil {
 			failures = append(failures, fmt.Errorf("restore egress registration for task %d: %w", binding.taskID, err))

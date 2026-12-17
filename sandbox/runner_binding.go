@@ -73,6 +73,7 @@ func (s *DockerSupervisor) verifyRunnerBindings(ctx context.Context, runners []t
 func (s *DockerSupervisor) cachedRunnerBindingLocked(taskID int64) taskRunnerBinding {
 	binding := taskRunnerBinding{
 		taskID: taskID, containerID: s.knownContainers[taskID], endpoint: s.endpoints[taskID],
+		version: s.bindingVersions[taskID],
 	}
 	if s.taskNetworks != nil || s.cfg.TaskNetworkPool != "" {
 		network := s.ownedNetworks[taskID]
@@ -81,16 +82,56 @@ func (s *DockerSupervisor) cachedRunnerBindingLocked(taskID int64) taskRunnerBin
 	return binding
 }
 
-func (s *DockerSupervisor) verifyCachedRunnerLocked(ctx context.Context, taskID int64) error {
-	binding := s.cachedRunnerBindingLocked(taskID)
-	err := s.verifyRunnerBindings(ctx, []taskRunnerBinding{binding}, false)
-	if err == nil {
-		return nil
+func (s *DockerSupervisor) checkBindingCurrentLocked(binding taskRunnerBinding) error {
+	taskID := binding.taskID
+	_, pending := s.pendingCleanup[taskID]
+	current := s.cachedRunnerBindingLocked(taskID)
+	if s.closing || pending || current.endpoint == "" || current.endpoint != binding.endpoint ||
+		current.containerID != binding.containerID || current.version != binding.version ||
+		(current.network == nil) != (binding.network == nil) ||
+		(current.network != nil && *current.network != *binding.network) {
+		return fmt.Errorf("task %d sandbox changed during identity verification", taskID)
 	}
+	return nil
+}
+
+// 控制请求的地址查询与常规检查各限一个 Docker 进程。等待和只读检查期间
+// 允许暂停、停止先行，调用方重新持锁后必须逐项确认快照仍有效。
+func (s *DockerSupervisor) inspectCachedBindingsLocked(ctx context.Context, bindings []taskRunnerBinding, slot chan struct{}) error {
+	if len(bindings) == 0 {
+		return ctx.Err()
+	}
+	s.mu.Unlock()
+	select {
+	case slot <- struct{}{}:
+		defer func() {
+			s.mu.Lock()
+			<-slot
+		}()
+	case <-ctx.Done():
+		s.mu.Lock()
+		return ctx.Err()
+	}
+	return s.verifyRunnerBindings(ctx, bindings, false)
+}
+
+func (s *DockerSupervisor) verifyCachedRunnerLocked(ctx context.Context, binding taskRunnerBinding, slot chan struct{}) error {
+	if err := s.checkBindingCurrentLocked(binding); err != nil {
+		return err
+	}
+	err := s.inspectCachedBindingsLocked(ctx, []taskRunnerBinding{binding}, slot)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if changed := s.checkBindingCurrentLocked(binding); changed != nil {
+		return changed
+	}
+	if err == nil {
+		return nil
+	}
 	// 按任务撤销网关权限。身份不明时不能用缓存地址操作容器或断开其网络。
+	taskID := binding.taskID
+	s.bindingVersions[taskID]++
 	revoke, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskRunnerControlTimeout)
 	defer cancel()
 	if revokeErr := s.egress.UnregisterAndClose(revoke, taskID); revokeErr != nil {
