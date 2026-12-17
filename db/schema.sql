@@ -1872,6 +1872,13 @@ ALTER TABLE notification_events ALTER COLUMN finding_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_events_pending
     ON notification_events(id) WHERE NOT fanned_out;
 
+-- 事件表暂时拒绝写入时，仍按每次暂停分别保存快照，避免调额后覆盖前一次通知。
+CREATE TABLE IF NOT EXISTS pending_token_pause_notifications (
+    id         BIGSERIAL PRIMARY KEY,
+    snapshot   JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 投递任务：一条事件 × 一个启用渠道 = 一行。fan-out 在事务外做，所以渠道
 -- 后开不会补历史(与 agent_triggers 的「迟开 trigger 不补历史」语义一致，
 -- 避免启用渠道时一次性刷屏历史积压)。

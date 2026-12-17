@@ -376,11 +376,18 @@ func TestTaskTokenBudgetReconcilesRecordedUsageOnRestart(t *testing.T) {
 		name      string
 		limit     int64
 		queued    bool
+		paused    bool
+		legacy    bool
+		previous  bool
 		wantPause bool
 		id        string
 	}{
 		{name: "刚好触顶", limit: 5, wantPause: true},
 		{name: "排队期间超额", limit: 4, queued: true, wantPause: true},
+		{name: "只读问答触顶后重启", limit: 5, paused: true, wantPause: true},
+		{name: "普通暂停仍有余额", limit: 6, paused: true},
+		{name: "旧版本已发触顶通知", limit: 5, paused: true, legacy: true, wantPause: true},
+		{name: "调额后只读问答再次触顶", limit: 5, paused: true, previous: true, wantPause: true},
 		{name: "还有一个 Token", limit: 6, queued: true},
 		{name: "不限额", queued: true},
 	}
@@ -407,9 +414,21 @@ func TestTaskTokenBudgetReconcilesRecordedUsageOnRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if tc.paused {
+			if err := m.pg.SetPaused(task.ID, true); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := m.pg.InsertLLMUsage(&db.LLMUsage{TaskID: tc.id, ExplorationID: task.ExplorationID,
 			InputTokens: 3, OutputTokens: 2, CacheRead: 2, Status: "ok"}); err != nil {
 			t.Fatal(err)
+		}
+		if tc.legacy || tc.previous {
+			if _, err := m.pg.Exec(`INSERT INTO notification_events(kind, snapshot, created_at)
+				VALUES ($1, jsonb_build_object('task_id', $2::bigint, 'llm_error_kind', 'token_limit_reached'),
+				CASE WHEN $3 THEN now()-interval '1 hour' ELSE now() END)`, notify.EventTaskLLMError, task.ID, tc.previous); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -430,16 +449,26 @@ func TestTaskTokenBudgetReconcilesRecordedUsageOnRestart(t *testing.T) {
 				}
 				state := task.lifecycleSnapshot()
 				wantQueued := tc.queued && !tc.wantPause
-				if state.Paused != tc.wantPause || state.Queued != wantQueued || !s.engine.IsPaused(tc.id) {
+				if state.Paused != (tc.paused || tc.wantPause) || state.Queued != wantQueued || !s.engine.IsPaused(tc.id) {
 					t.Errorf("%s 恢复后 paused=%t queued=%t enginePaused=%t", tc.name, state.Paused, state.Queued, s.engine.IsPaused(tc.id))
+				}
+				if (state.TokenPauseKind == "token_limit_reached") != tc.wantPause {
+					t.Errorf("%s 暂停原因不符，实际 %q", tc.name, state.TokenPauseKind)
 				}
 				var events int
 				if err := m.pg.QueryRow(`SELECT count(*) FROM notification_events
 					WHERE snapshot->>'task_id'=$1 AND snapshot->>'llm_error_kind'='token_limit_reached'`, tc.id).Scan(&events); err != nil {
 					t.Fatal(err)
 				}
-				if tc.wantPause && events != 1 || !tc.wantPause && events != 0 {
-					t.Errorf("%s 触顶事件数为 %d", tc.name, events)
+				wantEvents := 0
+				if tc.wantPause {
+					wantEvents++
+				}
+				if tc.previous {
+					wantEvents++
+				}
+				if events != wantEvents {
+					t.Errorf("%s 触顶事件数为 %d，期望 %d", tc.name, events, wantEvents)
 				}
 			}
 		})

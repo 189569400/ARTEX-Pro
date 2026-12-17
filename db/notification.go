@@ -255,19 +255,27 @@ func RecordTaskNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string,
 		log.Printf("[notify] 序列化任务推送事件失败 task=%d: %v", snap.TaskID, err)
 		return false
 	}
+	return writeTaskNotificationTx(ctx, tx, snap.TaskID,
+		`INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2)`, kind, string(raw))
+}
+
+func writeTaskNotificationTx(ctx context.Context, tx *sql.Tx, taskID int64, statement string, args ...any) bool {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT task_notify_event`); err != nil {
-		log.Printf("[notify] 建立任务推送保存点失败 task=%d: %v", snap.TaskID, err)
+		log.Printf("[notify] 建立任务推送保存点失败 task=%d: %v", taskID, err)
 		return false
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2)`, kind, string(raw)); err != nil {
-		log.Printf("[notify] 写入任务推送事件失败 task=%d: %v", snap.TaskID, err)
+	_, writeErr := tx.ExecContext(ctx, statement, args...)
+	if writeErr != nil {
+		log.Printf("[notify] 写入任务推送事件失败 task=%d: %v", taskID, writeErr)
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT task_notify_event`); rbErr != nil {
-			log.Printf("[notify] 回滚任务推送保存点失败 task=%d: %v", snap.TaskID, rbErr)
+			log.Printf("[notify] 回滚任务推送保存点失败 task=%d: %v", taskID, rbErr)
+			return false
 		}
-		return false
 	}
-	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT task_notify_event`)
-	return true
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT task_notify_event`); err != nil {
+		log.Printf("[notify] 释放任务推送保存点失败 task=%d: %v", taskID, err)
+	}
+	return writeErr == nil
 }
 
 func formatTokenMillions(tokens int64) string {
@@ -355,8 +363,28 @@ func (d *DB) PauseTaskForLLM(ctx context.Context, taskID int64, errorKind string
 	return queueMode, true, nil
 }
 
-// PauseTaskForTokenLimit atomically pauses a task after its persisted LLM usage
-// reaches the configured budget and records the task alert in the same transaction.
+// BackfillNotifiedTokenPause 仅用于启动核账已确认触顶的旧任务。调额后的新消耗
+// 会晚于上一轮通知，此时必须走正常暂停流程，为新一轮生成通知。
+func (d *DB) BackfillNotifiedTokenPause(ctx context.Context, taskID string, limit int64) (bool, error) {
+	result, err := d.ExecContext(ctx, `UPDATE tasks
+		SET token_pause_kind='token_limit_reached', queued=false, queued_at=NULL
+		WHERE id=$1 AND deleted_at IS NULL AND paused AND token_pause_kind='' AND token_limit=$2
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
+		  AND EXISTS (
+			SELECT 1 FROM notification_events
+			WHERE kind=$3 AND snapshot->>'task_id'=($1::bigint)::text
+			  AND snapshot->>'llm_error_kind'='token_limit_reached'
+			  AND created_at >= (SELECT max(ts) FROM llm_usage WHERE task_id=($1::bigint)::text
+				AND (input_tokens>0 OR output_tokens>0))
+		  )`, mustPositiveTaskID(taskID), limit, notify.EventTaskLLMError)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// PauseTaskForTokenLimit 优先保存暂停状态。通知表写入失败时在同一事务中保存补发快照。
 func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int64, errorKind string) (queueMode string, changed bool, err error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -391,7 +419,7 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
 		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查 ARTEX 用量记录后再继续。"
 	}
-	RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
+	snap := notify.Snapshot{
 		Kind:         notify.EventTaskLLMError,
 		TaskID:       taskID,
 		Name:         name,
@@ -399,7 +427,16 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 		Severity:     "high",
 		Summary:      summary,
 		LLMErrorKind: errorKind,
-	})
+	}
+	if !RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, snap) {
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			log.Printf("[notify] 序列化 Token 暂停补发记录失败 task=%d: %v", taskID, err)
+		} else if !writeTaskNotificationTx(ctx, tx, taskID,
+			`INSERT INTO pending_token_pause_notifications(snapshot) VALUES($1)`, string(raw)) {
+			log.Printf("[notify] Token 暂停通知及补发记录均未保存 task=%d", taskID)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return "", false, err
 	}
@@ -422,6 +459,17 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, deliveryCount int, err error) {
 	if limit <= 0 {
 		limit = 200
+	}
+	// 原子移交避免并发重复。补发失败时单独回滚，已有通知仍能正常分派。
+	if _, err := d.ExecContext(ctx, `WITH batch AS (
+		SELECT id FROM pending_token_pause_notifications ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1
+	), moved AS (
+		DELETE FROM pending_token_pause_notifications p USING batch
+		WHERE p.id=batch.id RETURNING p.id, p.snapshot, p.created_at
+	)
+	INSERT INTO notification_events(kind, snapshot, created_at)
+	SELECT $2, snapshot, created_at FROM moved ORDER BY id`, limit, notify.EventTaskLLMError); err != nil {
+		log.Printf("[notify] 补发 Token 暂停通知失败，下轮重试: %v", err)
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

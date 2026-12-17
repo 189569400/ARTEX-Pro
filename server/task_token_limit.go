@@ -164,7 +164,8 @@ func (s *Server) restoreTaskTokenBudgets(tasks []*Task) {
 	var limited []*Task
 	for _, t := range tasks {
 		state := t.lifecycleSnapshot()
-		if state.TokenLimit <= 0 || state.Paused || isTerminalStatus(state.Status) || db.IsTaskStopState(state.Status) {
+		// 普通暂停期间的只读调用也可能在记账后、通知前被进程退出打断。
+		if state.TokenLimit <= 0 || (state.Paused && state.TokenPauseKind != "") || isTerminalStatus(state.Status) || db.IsTaskStopState(state.Status) {
 			continue
 		}
 		ids = append(ids, t.ID)
@@ -199,6 +200,17 @@ func (s *Server) restoreTaskTokenBudgets(tasks []*Task) {
 }
 
 func (s *Server) restoreTaskTokenPause(t *Task, kind string, used, limit int64) {
+	if kind == "token_limit_reached" && t.lifecycleSnapshot().Paused && s.m.pg != nil {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		found, err := s.m.pg.BackfillNotifiedTokenPause(ctx, t.ID, limit)
+		cancel()
+		if err != nil {
+			log.Printf("[task-token] task %s 核对历史通知失败，将重试保存暂停和通知: %v", t.ID, err)
+		} else if found {
+			t.updateLifecycle(func(state *taskLifecycleState) { markTaskTokenPaused(state, kind) })
+			return
+		}
+	}
 	// 记账与暂停分两次提交。恢复阶段只补齐暂停和通知，统一由启动流程冻结沙箱。
 	changed, saveErr := s.persistTaskTokenPause(t, kind, used, limit)
 	if saveErr != nil {

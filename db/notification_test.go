@@ -195,6 +195,93 @@ func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
 	}
 }
 
+func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := t.Context()
+	task, err := d.CreateTaskWithOptions("暂停通知故障", "验证补发", TaskCreateOptions{TokenLimit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM pending_token_pause_notifications WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
+			t.Errorf("清理测试补发记录失败: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM public.notification_events WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
+			t.Errorf("清理测试通知失败: %v", err)
+		}
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("清理测试任务失败: %v", err)
+		}
+	})
+	filter, err := json.Marshal(notify.Filter{TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
+	// 仅让当前连接上的通知写入失败，不修改其他测试共用的持久表。
+	d.SetMaxOpenConns(1)
+	if _, err := d.Exec(`CREATE TEMP TABLE notification_events
+		(LIKE public.notification_events INCLUDING DEFAULTS, CHECK (false))`); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int64{5, 8} {
+		if limit > 5 {
+			if changed, err := d.RaisePausedTaskTokenLimit(ctx, task.ID, 5, limit); err != nil || !changed {
+				t.Fatalf("调额失败: changed=%v err=%v", changed, err)
+			}
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, changed, err := d.PauseTaskForTokenLimit(ctx, task.ID, limit, limit, "token_limit_reached"); err != nil || changed != (attempt == 0) {
+				t.Fatalf("触顶暂停结果不符: changed=%v err=%v", changed, err)
+			}
+		}
+	}
+	stored, err := d.GetTask(task.ID)
+	if err != nil || stored == nil || !stored.Paused || stored.TokenPauseKind != "token_limit_reached" {
+		t.Fatalf("通知故障不能影响暂停: %v", err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 10); err != nil {
+		t.Fatalf("补发仍失败时不应阻止正常分派: %v", err)
+	}
+	checkPending := func(conn *DB, want int) {
+		t.Helper()
+		var got int
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pending_token_pause_notifications
+			WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID).Scan(&got); err != nil || got != want {
+			t.Fatalf("待补发条数=%d，期望 %d，错误=%v", got, want, err)
+		}
+	}
+	checkPending(d, 2)
+	// 使用新连接模拟重启，重放不能依赖进程内队列或当前额度。
+	restarted := notifyTestDB(t)
+	results := make(chan error, 4)
+	for range cap(results) {
+		go func() {
+			_, _, err := restarted.FanOutPendingEvents(ctx, 1)
+			results <- err
+		}()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Errorf("并发补发失败: %v", err)
+		}
+	}
+	if _, _, err := restarted.FanOutPendingEvents(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	checkPending(restarted, 0)
+	var events, deliveries, summaries int
+	if err := restarted.QueryRowContext(ctx, `SELECT count(DISTINCT e.id), count(d.id), count(DISTINCT e.snapshot->>'summary')
+		FROM notification_events e LEFT JOIN notification_deliveries d ON d.event_id=e.id AND d.channel_id=$1
+		WHERE e.snapshot->>'task_id'=($2::bigint)::text AND e.snapshot->>'llm_error_kind'='token_limit_reached'`,
+		channel.ID, task.ID).Scan(&events, &deliveries, &summaries); err != nil {
+		t.Fatal(err)
+	}
+	if events != 2 || deliveries != 2 || summaries != 2 {
+		t.Fatalf("两轮暂停应各自只分派一次，实际事件=%d 投递=%d 独立摘要=%d", events, deliveries, summaries)
+	}
+}
+
 func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()

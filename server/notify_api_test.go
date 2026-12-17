@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -279,6 +280,59 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	}
 	if pending != 0 {
 		t.Fatalf("投递后仍有 %d 条未标记 sent", pending)
+	}
+}
+
+func TestTokenLimitPauseRetriesUnavailableWebhookAfterRestart(t *testing.T) {
+	f := newNotifyFixture(t)
+	var attempts atomic.Int32
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`); err != nil {
+			t.Errorf("响应模拟通知失败: %v", err)
+		}
+	}))
+	defer hook.Close()
+	channelID := f.createChannel(t, map[string]any{
+		"name": "额度通知重试", "kind": notify.KindDingTalk, "mode": db.NotifyModeDigest,
+		"config": map[string]any{"webhook": hook.URL},
+	})
+	ctx := t.Context()
+	if _, changed, err := f.pg.PauseTaskForTokenLimit(ctx, f.taskID, 1000, 1000, "token_limit_reached"); err != nil || !changed {
+		t.Fatalf("暂停失败: changed=%v err=%v", changed, err)
+	}
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	channel := f.channel(t, channelID)
+	check := func(state string, count int32) {
+		t.Helper()
+		var total int
+		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries
+			WHERE channel_id=$1 AND state=$2 AND attempts=$3`, channelID, state, count).Scan(&total)
+		if err != nil || total != 1 || attempts.Load() != count {
+			t.Fatalf("投递状态应为 %s，行数=%d，HTTP 请求=%d，错误=%v", state, total, attempts.Load(), err)
+		}
+	}
+	f.n.stepLLMErrorRealtime(ctx, channel, 10, "")
+	check(db.NotifyStatePending, 1)
+	// 用数据库时钟推进这条投递，避免依赖测试机器的墙钟和真实重试等待时间。
+	if _, err := f.pg.ExecContext(ctx, `UPDATE notification_deliveries SET next_attempt_at=now()
+		WHERE channel_id=$1 AND state=$2`, channelID, db.NotifyStatePending); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newNotifier(f.s)
+	for range 2 {
+		restarted.stepLLMErrorRealtime(ctx, channel, 10, "")
+	}
+	check(db.NotifyStateSent, 2)
+	task, err := f.pg.GetTask(f.taskID)
+	if err != nil || task == nil || !task.Paused {
+		t.Fatalf("通知重试期间应保持暂停: %v", err)
 	}
 }
 
