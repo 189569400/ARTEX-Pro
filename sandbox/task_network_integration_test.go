@@ -73,7 +73,13 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		}
 		return nil
 	}
-	start := func(network, suffix string, taskID int64, command ...string) string {
+	// 与生产 Runner 一样由服务进程直接担任容器主进程。外层 timeout 会多留一个活动进程。
+	const serve = `import runpy, signal, sys
+signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.alarm(120)
+runpy.run_module("http.server", run_name="__main__")`
+	start := func(network, suffix string, taskID int64) string {
 		t.Helper()
 		name := instance + "-" + suffix
 		labels := []string{}
@@ -88,18 +94,17 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m",
 			"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3"}
 		args = append(args, labels...)
-		args = append(args, "--entrypoint", "timeout", image, "120")
-		id := run(ctx, append(args, command...)...)
+		args = append(args, "--entrypoint", "python", image, "-B", "-c", serve, "8000", "--directory", "/tmp")
+		id := run(ctx, args...)
 		if !validDockerID(id) {
 			t.Fatalf("invalid fixture container ID %q", id)
 		}
 		cleanup(func(ctx context.Context) error { return stop(ctx, id) })
 		return id
 	}
-	serve := []string{"python", "-B", "-m", "http.server", "8000", "--directory", "/tmp"}
-	supervisor := start(seed, "supervisor", 0, serve...)
-	egress := start(seed, "egress", 0, serve...)
-	outside := start(outsideNetwork, "outside", 0, serve...)
+	supervisor := start(seed, "supervisor", 0)
+	egress := start(seed, "egress", 0)
+	outside := start(outsideNetwork, "outside", 0)
 	run(ctx, "network", "connect", outsideNetwork, egress)
 	controlIP, err := netip.ParseAddr(run(ctx, "container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", supervisor))
 	if err != nil {
@@ -129,7 +134,7 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id := start(network.ID, "", taskID, serve...)
+		id := start(network.ID, "", taskID)
 		info, exists, err := manager.inspect(ctx, network)
 		if err != nil || !exists || len(info.Containers) != 3 {
 			t.Fatalf("task %d network: exists=%v members=%d err=%v", taskID, exists, len(info.Containers), err)

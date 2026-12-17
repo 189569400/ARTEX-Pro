@@ -584,6 +584,8 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 			switch args[3] {
 			case taskContainerOwnershipFormat:
 				return []byte("runner-42-id|worker-runner|artex-supervisor|42"), nil
+			case frozenProcessFormat:
+				return []byte("runner-42-id|true|true|567"), nil
 			case "{{.State.Running}}|{{.State.Paused}}":
 				if paused {
 					return []byte("true|true"), nil
@@ -592,6 +594,9 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 			default:
 				t.Fatalf("unexpected inspect format: %q", args[3])
 			}
+		}
+		if args[1] == "top" {
+			return []byte("PID STAT\n567 Ssl\n"), nil
 		}
 		if args[1] == "pause" {
 			paused = true
@@ -633,6 +638,8 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", taskContainerOwnershipFormat, "artex-sandbox-artex-supervisor-42"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
+		{name: "docker", args: []string{"container", "top", "runner-42-id", "-eo", "pid,stat"}},
+		{name: "docker", args: []string{"container", "inspect", "--format", frozenProcessFormat, "artex-sandbox-artex-supervisor-42"}},
 		{name: "docker", args: []string{"container", "unpause", "runner-42-id"}},
 		{name: "docker", args: []string{"container", "inspect", "--format", "{{.State.Running}}|{{.State.Paused}}", "runner-42-id"}},
 	}
@@ -641,6 +648,67 @@ func TestDockerSupervisorPausesAndResumesOnlyTheOwnedTaskContainer(t *testing.T)
 	}
 	if paused {
 		t.Fatal("task sandbox remained paused after resume")
+	}
+}
+
+func TestDockerSupervisorVerifiesFrozenProcessList(t *testing.T) {
+	for _, tc := range []struct {
+		name, list, state string
+		topErr            error
+		allow, busy       bool
+	}{
+		{name: "main", list: "PID  STAT\n567  Ssl\n", allow: true},
+		{name: "zombie", list: "PID STAT\n568 Z+\n567 Sl", allow: true},
+		{name: "running", list: "PID STAT\n567 Ssl\n568 R", busy: true},
+		{name: "sleeping", list: "PID STAT\n568 S\n567 Ssl", busy: true},
+		{name: "stopped", list: "PID STAT\n567 Ssl\n568 T", busy: true},
+		{name: "empty"},
+		{name: "no_main", list: "PID STAT\n568 Z"},
+		{name: "dead_main", list: "PID STAT\n567 Z"},
+		{name: "duplicate_main", list: "PID STAT\n567 Sl\n567 Sl"},
+		{name: "wrong_columns", list: "PID CMD\n567 Sl"},
+		{name: "truncated", list: "PID STAT\n567 S\n568"},
+		{name: "bad_pid", list: "PID STAT\n567 S\n0 Z"},
+		{name: "bad_status", list: "PID STAT\n567 S\n568 Zunknown"},
+		{name: "top_unavailable", topErr: context.DeadlineExceeded},
+		{name: "replaced", list: "PID STAT\n567 S", state: "other|true|true|567"},
+		{name: "thawed", list: "PID STAT\n567 S", state: "runner-42-id|true|false|567"},
+		{name: "stopped_container", list: "PID STAT\n567 S", state: "runner-42-id|false|true|567"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			thawed := false
+			fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+				switch args[1] {
+				case "top":
+					return []byte(tc.list), tc.topErr
+				case "inspect":
+					switch args[3] {
+					case taskContainerOwnershipFormat:
+						return []byte("runner-42-id|worker-runner|artex-supervisor|42"), nil
+					case frozenProcessFormat:
+						if tc.state != "" {
+							return []byte(tc.state), nil
+						}
+						return []byte("runner-42-id|true|true|567"), nil
+					case "{{.State.Running}}|{{.State.Paused}}":
+						return fmt.Appendf(nil, "true|%t", !thawed), nil
+					}
+				case "unpause":
+					thawed = true
+					return nil, nil
+				}
+				t.Fatalf("非预期的容器操作 %v", args)
+				return nil, nil
+			}}
+			s, err := newTestDockerSupervisor(t, testConfig(), fake)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.Resume(t.Context(), 42)
+			if (err == nil) != tc.allow || thawed != tc.allow || errors.Is(err, errFrozenRunnerBusy) != tc.busy {
+				t.Fatalf("解冻=%v，错误=%v", thawed, err)
+			}
+		})
 	}
 }
 

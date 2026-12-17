@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -44,13 +45,18 @@ type taskRunnerLifecycleController interface {
 }
 
 type taskRunnerContainerState struct {
-	Exists  bool
-	Running bool
-	Paused  bool
+	Exists      bool
+	Running     bool
+	Paused      bool
+	containerID string
 }
 
 type taskRunnerStateResolver interface {
 	TaskRunnerState(context.Context, int64) (taskRunnerContainerState, error)
+}
+
+type taskRunnerConditionalResumer interface {
+	resumeFromState(context.Context, int64, taskRunnerContainerState) error
 }
 
 // TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
@@ -404,8 +410,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		}
 		return true
 	}
-	requiresEndpoint := false
-	wasFrozen := false
+	var initial taskRunnerContainerState
 	if stateResolver, ok := s.resolver.(taskRunnerStateResolver); ok {
 		ctx := r.Context()
 		if pausing {
@@ -430,8 +435,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 			http.Error(w, "task Runner container is not running", http.StatusConflict)
 			return
 		}
-		requiresEndpoint = true
-		wasFrozen = state.Paused
+		initial = state
 	}
 
 	endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
@@ -442,7 +446,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		http.Error(w, "task Runner endpoint lookup failed", http.StatusBadGateway)
 		return
 	}
-	if requiresEndpoint && !found {
+	if initial.Exists && !found {
 		if pausing && !freeze() {
 			return
 		}
@@ -477,9 +481,20 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		http.Error(w, "task Runner resume cancelled", http.StatusRequestTimeout)
 		return
 	}
-	if err := controller.Resume(r.Context(), claim.TaskID); err != nil {
+	// 恢复路径取决于先前的冻结状态，不能用同一请求解冻后来才暂停的容器。
+	if guarded, ok := controller.(taskRunnerConditionalResumer); ok && initial.Exists {
+		err = guarded.resumeFromState(r.Context(), claim.TaskID, initial)
+	} else {
+		err = controller.Resume(r.Context(), claim.TaskID)
+	}
+	if err != nil {
 		// Docker 可能已经完成解冻，只是后续状态核验失败。
 		if freeze() {
+			if errors.Is(err, errFrozenRunnerBusy) {
+				log.Printf("[sandbox] task %d 恢复前仍有未退出的子进程，容器保持冻结", claim.TaskID)
+				http.Error(w, "task Runner has residual processes", http.StatusConflict)
+				return
+			}
 			http.Error(w, "task Runner resume failed", http.StatusBadGateway)
 		}
 		return
@@ -494,7 +509,7 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	}
 	forwarded := httptest.NewRecorder()
 	resumeRequest := r
-	if wasFrozen {
+	if initial.Paused {
 		// 暂停请求未必送达 Runner。只有 Supervisor 确认过冻结时才要求额外清理。
 		resumeRequest = r.Clone(r.Context())
 		resumeRequest.URL.Path = runner.ResumeFrozenTaskPath

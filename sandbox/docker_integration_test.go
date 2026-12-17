@@ -46,8 +46,12 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 	if image == "" {
 		t.Skip("ARTEX_TEST_DOCKER_IMAGE is not set")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
-	defer cancel()
+	t.Run("idle", func(t *testing.T) { checkIdleFreeze(t, image) })
+	t.Run("residual", func(t *testing.T) { checkFrozenChild(t, image) })
+}
+
+func startOfflineFreezeFixture(t *testing.T, ctx context.Context, image, entrypoint string, command ...string) (*DockerSupervisor, string) {
+	t.Helper()
 	cfg := testConfig()
 	cfg.Instance = fmt.Sprintf("freeze-%d-%d", os.Getpid(), time.Now().UnixNano())
 	docker := systemCommandRunner{}
@@ -59,10 +63,11 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := docker.Run(ctx, "docker", "run", "--detach", "--rm", "--pull=never", "--network", "none",
+	args := []string{"run", "--detach", "--rm", "--pull=never", "--network", "none", "--pids-limit", "32",
 		"--read-only", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
-		"--name", name, "--label", "io.artex.sandbox=worker-runner", "--label", "io.artex.supervisor="+cfg.Instance,
-		"--label", "io.artex.task-id=42", "--entrypoint", "sleep", image, "60")
+		"--name", name, "--label", "io.artex.sandbox=worker-runner", "--label", "io.artex.supervisor=" + cfg.Instance,
+		"--label", "io.artex.task-id=42", "--entrypoint", entrypoint, image}
+	out, err := docker.Run(ctx, "docker", append(args, command...)...)
 	if err != nil {
 		t.Fatalf("创建无网络测试容器失败: %v", err)
 	}
@@ -78,6 +83,73 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 		}
 	})
 	supervisor.metrics[42] = &sandboxTaskMetric{containerID: id, metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now()}}
+	return supervisor, id
+}
+
+func checkFrozenChild(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	// 子进程仅向本容器日志输出标记，能观察恢复被拒绝前是否已经短暂运行。
+	supervisor, id := startOfflineFreezeFixture(t, ctx, image, "sh", "-c",
+		`(i=0; while [ "$i" -lt 3000 ]; do echo tick; sleep 0.01; i=$((i+1)); done) & wait`)
+	ticks := func() []time.Time {
+		t.Helper()
+		out, err := supervisor.command.Run(ctx, "docker", "logs", "--timestamps", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stamps []time.Time
+		for _, line := range strings.Split(string(out), "\n") {
+			if stamp, ok := strings.CutSuffix(line, " tick"); ok {
+				at, err := time.Parse(time.RFC3339Nano, stamp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stamps = append(stamps, at)
+			}
+		}
+		return stamps
+	}
+	for len(ticks()) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := supervisor.Pause(ctx, 42); err != nil {
+		t.Fatal(err)
+	}
+	before := len(ticks())
+	var forwarded atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		forwarded.Store(true)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer backend.Close()
+	supervisor.knownContainers[42] = id
+	supervisor.endpoints[42] = backend.URL
+	signer, gateway := newSandboxServer(t, offlineFreezeResolver{DockerSupervisor: supervisor, receiver: backend.URL})
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, lifecycleRequest(t, ctx, signer, false))
+	after := ticks()
+	if len(after) > before {
+		t.Errorf("恢复请求期间旧进程新增 %d 条标记，首尾间隔 %s", len(after)-before, after[len(after)-1].Sub(after[before]))
+	}
+	if response.Code != http.StatusConflict || forwarded.Load() {
+		t.Errorf("存在残留进程时应在解冻前拒绝恢复，状态码 %d，已转发 %t", response.Code, forwarded.Load())
+	}
+	state, err := supervisor.TaskRunnerState(ctx, 42)
+	if err != nil || !state.Exists || !state.Running || !state.Paused {
+		t.Fatalf("原容器未保持冻结，状态 %+v，错误 %v", state, err)
+	}
+}
+
+func checkIdleFreeze(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	supervisor, id := startOfflineFreezeFixture(t, ctx, image, "sleep", "60")
+	cfg, docker := supervisor.cfg, supervisor.command
+	name, err := supervisor.sandboxName(42)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := supervisor.Pause(ctx, 42); err != nil {
 		t.Fatal(err)
 	}

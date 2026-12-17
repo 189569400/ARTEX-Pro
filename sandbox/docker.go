@@ -414,11 +414,15 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 }
 
 func (s *DockerSupervisor) Pause(ctx context.Context, taskID int64) error {
-	return s.setTaskPaused(ctx, taskID, true)
+	return s.setTaskPaused(ctx, taskID, true, nil)
 }
 
 func (s *DockerSupervisor) Resume(ctx context.Context, taskID int64) error {
-	return s.setTaskPaused(ctx, taskID, false)
+	return s.setTaskPaused(ctx, taskID, false, nil)
+}
+
+func (s *DockerSupervisor) resumeFromState(ctx context.Context, taskID int64, initial taskRunnerContainerState) error {
+	return s.setTaskPaused(ctx, taskID, false, &initial)
 }
 
 func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (taskRunnerContainerState, error) {
@@ -447,7 +451,7 @@ func (s *DockerSupervisor) TaskRunnerState(ctx context.Context, taskID int64) (t
 	return s.inspectTaskRunnerState(ctx, id)
 }
 
-func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool) error {
+func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paused bool, initial *taskRunnerContainerState) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
 	}
@@ -473,12 +477,18 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	if err := s.verifyTrackedContainerID(taskID, id); err != nil {
 		return err
 	}
+	if initial != nil && (id == "" || id != initial.containerID) {
+		return errors.New("task sandbox changed before resume")
+	}
 	if id == "" {
 		return nil
 	}
 	state, err := s.inspectTaskRunnerState(opCtx, id)
 	if err != nil {
 		return err
+	}
+	if initial != nil && state != *initial {
+		return errors.New("task sandbox state changed before resume")
 	}
 	if !state.Running {
 		return fmt.Errorf("task sandbox is not running")
@@ -489,6 +499,9 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	}
 	action := "pause"
 	if !paused {
+		if err := s.verifyFrozenProcessesLocked(opCtx, taskID, name, id); err != nil {
+			return err
+		}
 		action = "unpause"
 	}
 	output, commandErr := s.command.Run(opCtx, "docker", "container", action, id)
@@ -504,6 +517,86 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 		return fmt.Errorf("verify %s task sandbox: %w", action, inspectErr)
 	}
 	return fmt.Errorf("%s task sandbox did not reach the requested state", action)
+}
+
+var errFrozenRunnerBusy = errors.New("task sandbox still contains a live child process")
+var frozenProcessStatus = regexp.MustCompile(`^[RSDTtIZ][<NLsl+]*$`)
+
+const frozenProcessFormat = `{{.Id}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Pid}}`
+
+// Docker 同时解冻整个容器。必须在解冻前检查，不能等 Runner 收到恢复请求才处置旧进程。
+func (s *DockerSupervisor) verifyFrozenProcessesLocked(ctx context.Context, taskID int64, name, id string) error {
+	if _, pending := s.pendingCleanup[taskID]; pending {
+		return errors.New("task sandbox is awaiting cleanup")
+	}
+	binding := s.cachedRunnerBindingLocked(taskID)
+	// 已登记任务有版本号，进程检查期间允许暂停和停止先行。无登记时仍串行操作。
+	if binding.endpoint != "" {
+		s.mu.Unlock()
+	}
+	err := s.checkFrozenProcesses(ctx, name, id)
+	if binding.endpoint != "" {
+		s.mu.Lock()
+		if changed := s.checkBindingCurrentLocked(binding); changed != nil {
+			return changed
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s *DockerSupervisor) checkFrozenProcesses(ctx context.Context, name, id string) error {
+	// 只读取进程号和状态，避免命令参数进入 Supervisor。
+	list, err := s.command.Run(ctx, "docker", "container", "top", id, "-eo", "pid,stat")
+	if err != nil {
+		return fmt.Errorf("list frozen task processes: %w", err)
+	}
+	out, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", frozenProcessFormat, name)
+	if err != nil {
+		return fmt.Errorf("confirm frozen task process identity: %w", err)
+	}
+	fields := strings.Split(strings.TrimSpace(string(out)), "|")
+	if len(fields) != 4 || fields[0] != id || fields[1] != "true" || fields[2] != "true" {
+		return errors.New("frozen task sandbox identity or state changed")
+	}
+	return verifyFrozenProcessList(list, fields[3])
+}
+
+func verifyFrozenProcessList(list []byte, mainPID string) error {
+	invalid := errors.New("cannot verify frozen task process list")
+	header, rows, ok := strings.Cut(strings.TrimSpace(string(list)), "\n")
+	if !ok || strings.Join(strings.Fields(header), " ") != "PID STAT" {
+		return invalid
+	}
+	var foundMain bool
+	for row := range strings.SplitSeq(rows, "\n") {
+		fields := strings.Fields(row)
+		if len(fields) != 2 || !frozenProcessStatus.MatchString(fields[1]) {
+			return invalid
+		}
+		pid, err := strconv.ParseUint(fields[0], 10, 32)
+		if err != nil || pid == 0 {
+			return invalid
+		}
+		// 已退出、等待父进程回收的僵尸进程不再执行指令。
+		zombie := strings.HasPrefix(fields[1], "Z")
+		if fields[0] != mainPID {
+			if !zombie {
+				return errFrozenRunnerBusy
+			}
+			continue
+		}
+		if foundMain || zombie {
+			return invalid
+		}
+		foundMain = true
+	}
+	if !foundMain {
+		return invalid
+	}
+	return nil
 }
 
 func (s *DockerSupervisor) recordTaskRunnerPausedLocked(taskID int64, containerID string, paused bool) {
@@ -532,7 +625,7 @@ func (s *DockerSupervisor) inspectTaskRunnerState(ctx context.Context, id string
 	if err != nil {
 		return taskRunnerContainerState{}, fmt.Errorf("inspect task sandbox paused state: %w", err)
 	}
-	return taskRunnerContainerState{Exists: true, Running: running, Paused: paused}, nil
+	return taskRunnerContainerState{Exists: true, Running: running, Paused: paused, containerID: id}, nil
 }
 
 // RetryPendingCleanup keeps failed cleanup attempts from leaving task Runners

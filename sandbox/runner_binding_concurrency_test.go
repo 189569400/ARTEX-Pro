@@ -22,6 +22,7 @@ type delayedBindingDocker struct {
 	paused    bool
 	failFirst bool
 	failLater bool
+	delayTop  bool
 }
 
 func (d *delayedBindingDocker) Run(ctx context.Context, _ string, args ...string) ([]byte, error) {
@@ -53,9 +54,23 @@ func (d *delayedBindingDocker) Run(ctx context.Context, _ string, args ...string
 				return nil, errors.New("无容器归属记录")
 			}
 			return []byte(strings.Join(fields[:4], "|")), nil
+		case frozenProcessFormat:
+			id, _, _ := strings.Cut(d.rows[args[4]], "|")
+			return fmt.Appendf(nil, "%s|true|%t|567", id, d.paused), nil
 		case `{{.State.Running}}|{{.State.Paused}}`:
 			return fmt.Appendf(nil, "true|%t", d.paused), nil
 		}
+	}
+	if len(args) == 5 && args[1] == "top" {
+		if d.delayTop {
+			close(d.started)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-d.release:
+			}
+		}
+		return []byte("PID STAT\n567 Ssl\n"), nil
 	}
 	if len(args) == 3 && args[0] == "container" && (args[1] == "pause" || args[1] == "unpause") {
 		d.paused = args[1] == "pause"
@@ -99,6 +114,74 @@ func (d *delayedBindingDocker) duringCheck(t *testing.T, check, action func() er
 		t.Fatalf("并发操作失败: %v", err)
 	}
 	return result
+}
+
+func TestDockerSupervisorFrozenProcessCheckYieldsToControl(t *testing.T) {
+	for _, operation := range []string{"pause", "stop", "unrelated", "cancel"} {
+		t.Run(operation, func(t *testing.T) {
+			s, _, d := newDelayedBindingCache(t)
+			d.paused, d.delayTop = true, true
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := d.duringCheck(t, func() error {
+				return s.Resume(ctx, 42)
+			}, func() error {
+				switch operation {
+				case "pause":
+					return s.Pause(t.Context(), 42)
+				case "stop":
+					return s.Stop(t.Context(), 42, runner.TaskDestructionCauseClosed)
+				case "unrelated":
+					return s.Pause(t.Context(), 43)
+				default:
+					cancel()
+					return nil
+				}
+			})
+			if operation == "unrelated" {
+				if err != nil || d.paused {
+					t.Fatalf("其他任务的暂停不应取消本次恢复: %v", err)
+				}
+			} else if err == nil || !d.paused {
+				t.Fatal("控制状态改变后不得使用旧的进程检查结果解冻")
+			}
+		})
+	}
+}
+
+type changedFreezeResolver struct {
+	*DockerSupervisor
+	docker  *delayedBindingDocker
+	changed bool
+}
+
+func (r *changedFreezeResolver) Lookup(_ context.Context, taskID int64) (string, bool, error) {
+	if !r.changed {
+		// 在网关选定恢复路径后，模拟 Docker 实际冻结状态发生变化。
+		r.changed = true
+		r.docker.paused = !r.docker.paused
+	}
+	return r.endpoints[taskID], true, nil
+}
+
+func TestDockerSupervisorResumeRejectsChangedFreezeState(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initially_paused_%t", paused), func(t *testing.T) {
+			s, _, d := newDelayedBindingCache(t)
+			d.paused = paused
+			signer, gateway := newSandboxServer(t, &changedFreezeResolver{DockerSupervisor: s, docker: d})
+			forwarded := false
+			gateway.http.Transport = artifactResponseTransport(func(*http.Request) (*http.Response, error) {
+				forwarded = true
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			})
+			response := httptest.NewRecorder()
+			gateway.ServeHTTP(response, lifecycleRequest(t, t.Context(), signer, false))
+			if response.Code < 400 || !d.paused || forwarded {
+				t.Fatalf("状态改变后仍使用了旧恢复请求，状态码 %d，冻结 %t，转发 %t", response.Code, d.paused, forwarded)
+			}
+		})
+	}
 }
 
 func TestDockerSupervisorBindingDiscardsSupersededResults(t *testing.T) {
