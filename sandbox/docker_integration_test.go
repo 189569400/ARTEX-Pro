@@ -3,9 +3,12 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,6 +61,29 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 		if err != nil || len(metrics.Tasks) != 1 || metrics.Tasks[0].PauseUnconfirmed || metrics.Tasks[0].Paused != wantPaused {
 			t.Fatalf("冻结状态应为 %t，采样结果 %+v，错误 %v", wantPaused, metrics, err)
 		}
+	}
+	check(true)
+	// 本机接收端只负责在 Docker 已解冻后取消请求，容器始终无网络且只运行 sleep。
+	requestCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	var sawRunning atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		state, err := supervisor.TaskRunnerState(ctx, 42)
+		sawRunning.Store(err == nil && state.Exists && state.Running && !state.Paused)
+		disconnect()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer backend.Close()
+	supervisor.endpoints[42] = backend.URL
+	signer, gateway := newSandboxServer(t, supervisor)
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, lifecycleRequest(t, requestCtx, signer, false))
+	if response.Code < 400 || !sawRunning.Load() {
+		t.Fatalf("未能复现解除冻结后断开请求的场景，状态码 %d", response.Code)
+	}
+	state, err := supervisor.TaskRunnerState(ctx, 42)
+	if err != nil || !state.Exists || !state.Running || !state.Paused {
+		t.Fatalf("请求中断后实际容器未重新冻结: state=%+v err=%v", state, err)
 	}
 	check(true)
 	// 模拟 Docker 实际状态与 Supervisor 上一次成功操作的记录不一致。

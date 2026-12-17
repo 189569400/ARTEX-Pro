@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/runner"
@@ -65,6 +66,50 @@ type Server struct {
 	verifier *runner.Verifier
 	resolver TaskRunnerResolver
 	http     *http.Client
+
+	controlMu sync.Mutex
+	controls  map[int64]*taskRunnerControl
+}
+
+type taskRunnerControl struct {
+	active       int
+	cancelResume context.CancelFunc
+}
+
+// 同一任务的暂停优先于尚未确认的恢复。保护范围覆盖 Docker 操作、Runner 确认和
+// 失败后的重新冻结，避免旧请求的回滚覆盖新请求已经返回的成功结果。
+func (s *Server) beginTaskControl(ctx context.Context, taskID int64, pausing bool) (context.Context, func()) {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	current := s.controls[taskID]
+	if current != nil && !pausing {
+		return ctx, nil
+	}
+	if current == nil {
+		if s.controls == nil {
+			s.controls = make(map[int64]*taskRunnerControl)
+		}
+		current = &taskRunnerControl{}
+		s.controls[taskID] = current
+	}
+	current.active++
+	if !pausing {
+		ctx, current.cancelResume = context.WithCancel(ctx)
+	} else if current.cancelResume != nil {
+		current.cancelResume()
+	}
+	return ctx, func() {
+		s.controlMu.Lock()
+		defer s.controlMu.Unlock()
+		if !pausing {
+			current.cancelResume()
+			current.cancelResume = nil
+		}
+		current.active--
+		if current.active == 0 {
+			delete(s.controls, taskID)
+		}
+	}
 }
 
 // NewServer constructs a Supervisor handler from public trust material only.
@@ -338,9 +383,33 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	}
 
 	pausing := r.URL.Path == "/v1/tasks/pause"
+	controlCtx, finish := s.beginTaskControl(r.Context(), claim.TaskID, pausing)
+	if finish == nil {
+		http.Error(w, "task Runner lifecycle change in progress", http.StatusConflict)
+		return
+	}
+	defer finish()
+	r = r.WithContext(controlCtx)
+	// 已授权的冻结不能随控制面断线一起取消。恢复和业务转发仍使用原请求的上下文。
+	freeze := func() bool {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), taskRunnerControlTimeout)
+		defer cancel()
+		if err := controller.Pause(ctx, claim.TaskID); err != nil {
+			log.Printf("[sandbox] task %d freeze unconfirmed during %s", claim.TaskID, r.URL.Path)
+			http.Error(w, "task Runner pause failed", http.StatusBadGateway)
+			return false
+		}
+		return true
+	}
 	requiresEndpoint := false
 	if stateResolver, ok := s.resolver.(taskRunnerStateResolver); ok {
-		state, err := stateResolver.TaskRunnerState(r.Context(), claim.TaskID)
+		ctx := r.Context()
+		if pausing {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), taskRunnerControlTimeout)
+			defer cancel()
+		}
+		state, err := stateResolver.TaskRunnerState(ctx, claim.TaskID)
 		if err != nil {
 			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
 			return
@@ -358,21 +427,15 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 
 	endpoint, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
 	if err != nil {
-		if pausing && requiresEndpoint {
-			if pauseErr := controller.Pause(r.Context(), claim.TaskID); pauseErr != nil {
-				http.Error(w, "task Runner pause failed", http.StatusBadGateway)
-				return
-			}
+		if pausing && requiresEndpoint && !freeze() {
+			return
 		}
 		http.Error(w, "task Runner endpoint lookup failed", http.StatusBadGateway)
 		return
 	}
 	if requiresEndpoint && !found {
-		if pausing {
-			if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
-				http.Error(w, "task Runner pause failed", http.StatusBadGateway)
-				return
-			}
+		if pausing && !freeze() {
+			return
 		}
 		http.Error(w, "task Runner endpoint is unavailable", http.StatusBadGateway)
 		return
@@ -385,34 +448,50 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 	if pausing {
 		forwarded := httptest.NewRecorder()
 		forwardStatus := s.forward(forwarded, r, endpoint, body)
-		if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
-			http.Error(w, "task Runner pause failed", http.StatusBadGateway)
+		if !freeze() {
 			return
 		}
 		if forwardStatus != http.StatusNoContent {
-			copyResponse(w, forwarded)
+			writeTaskControlError(w, forwarded)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
+	if r.Context().Err() != nil {
+		http.Error(w, "task Runner resume cancelled", http.StatusRequestTimeout)
+		return
+	}
 	if err := controller.Resume(r.Context(), claim.TaskID); err != nil {
-		http.Error(w, "task Runner resume failed", http.StatusBadGateway)
+		// Docker 可能已经完成解冻，只是后续状态核验失败。
+		if freeze() {
+			http.Error(w, "task Runner resume failed", http.StatusBadGateway)
+		}
 		return
 	}
 	forwarded := httptest.NewRecorder()
-	if s.forward(forwarded, r, endpoint, body) != http.StatusNoContent {
-		if err := controller.Pause(r.Context(), claim.TaskID); err != nil {
-			log.Printf("[sandbox] task %d resume failed and sandbox rollback failed: %v", claim.TaskID, err)
+	status := s.forward(forwarded, r, endpoint, body)
+	if status != http.StatusNoContent || r.Context().Err() != nil {
+		if !freeze() {
+			return
 		}
-		copyResponse(w, forwarded)
+		if status == http.StatusNoContent {
+			http.Error(w, "task Runner resume cancelled", http.StatusRequestTimeout)
+			return
+		}
+		writeTaskControlError(w, forwarded)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func copyResponse(w http.ResponseWriter, response *httptest.ResponseRecorder) {
+func writeTaskControlError(w http.ResponseWriter, response *httptest.ResponseRecorder) {
+	// 生命周期协议只接受 204。容器已重新冻结时，不能把意外的 2xx 透传为成功。
+	if response.Code < http.StatusBadRequest || response.Code > 599 {
+		http.Error(w, "unexpected task Runner lifecycle response", http.StatusBadGateway)
+		return
+	}
 	for key, values := range response.Header() {
 		w.Header()[key] = append([]string(nil), values...)
 	}
