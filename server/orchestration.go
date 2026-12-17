@@ -241,6 +241,10 @@ func (s *Server) toolListLLMProfiles() actool.CoreTool {
 		})
 }
 
+func tokenLimitMillionsParam() map[string]any {
+	return map[string]any{"type": "number", "minimum": 0, "description": "可选的本任务 Token 上限，单位 M。1 M 等于 1000000 个 Token，可填小数，省略或 0 表示不限。达到上限后自动暂停。"}
+}
+
 func (s *Server) toolSpawnTask() actool.CoreTool {
 	return wrTool("spawn_task",
 		"新建一个子任务并启动探索引擎，返回 task_id。用于把一件事(如一道题/一个目标)派成独立任务。parent_ref 可选：填当前编排关联的父任务 id 做父子关联。",
@@ -251,11 +255,13 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("可选：只读继承的来源任务 id 列表(最多 %d 个)。子任务可只读引用这些任务已探明的资产/结论作为起点；与 parent_ref 的纯父子指针不同，这是内容继承。", db.MaxTaskSourceCount)},
 			"llm_profile_id":         map[string]any{"type": "integer", "description": "可选：指定本子任务 planner/worker 用的 LLM 配置 id(见 list_llm_profiles)；留空则继承父任务、再回退全局激活配置"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "可选：任务级超时(秒)。到点后触发优雅收尾并进入 timeout 终态；留空或 0 = 不限时"},
+			"token_limit_m":          tokenLimitMillionsParam(),
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：对于简单任务可开启，创建时直接下发一条种子意图(内容=描述+目标)让 worker 免等首轮 planner 直接开跑测试；默认 false(走标准先规划再执行)。"},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
+				taskTokenLimitInput
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
 				ParentRef            string          `json:"parent_ref"`
@@ -265,7 +271,13 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("任务参数格式无效"), nil
+			}
+			tokenLimit, err := a.tokens()
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if strings.TrimSpace(a.Description) == "" {
 				a.Description = "未命名任务"
 			}
@@ -312,6 +324,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				SourceTaskIDs:        sourceIDs,
 				LLMProfileIDs:        llmIDs,
 				TimeoutSeconds:       a.TimeoutSeconds,
+				TokenLimit:           tokenLimit,
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
 			})
 			if err != nil {
@@ -609,6 +622,7 @@ func (s *Server) seedOrchestrationTools() {
 		}
 	}
 	s.refreshBuiltinToolSchemas()
+	s.upgradeTaskTokenLimitSchema()
 	s.upgradeFindingReportToolDescriptionV3() // Burp 包改为报告自有内容，避免沿用流量绑定说明
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
@@ -700,6 +714,33 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] 已刷新 orchestration/platform 工具 schema 到代码默认(一次性)")
+}
+
+// 旧库可能自定义过工具描述、参数或绑定，只补缺失的预算字段。
+func (s *Server) upgradeTaskTokenLimitSchema() {
+	const flag = "spawn_task_token_limit_m_v1"
+	done, _, err := s.m.pg.GetSetting(flag)
+	if err != nil {
+		log.Printf("[tools] 读取任务额度字段升级状态失败: %v", err)
+		return
+	}
+	if done == "true" {
+		return
+	}
+	param, err := json.Marshal(tokenLimitMillionsParam())
+	if err != nil {
+		log.Printf("[tools] 序列化任务额度字段失败: %v", err)
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,'{properties,token_limit_m}',$1::jsonb,true)
+		WHERE key='spawn_task' AND system AND jsonb_typeof(schema->'properties')='object'
+		  AND NOT (schema->'properties' ? 'token_limit_m')`, string(param)); err != nil {
+		log.Printf("[tools] 补充任务额度字段失败: %v", err)
+		return
+	}
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[tools] 保存任务额度字段升级状态失败: %v", err)
+	}
 }
 
 func (s *Server) upgradeFindingReportToolSchema() {
