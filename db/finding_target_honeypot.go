@@ -118,23 +118,6 @@ func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID
 	return suspected, err
 }
 
-func findingTargetHostBehaviorCorroborated(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
-	if taskID <= 0 || endpoint == nil {
-		return false, nil
-	}
-	rowsQueryer, ok := queryer.(interface {
-		Query(string, ...any) (*sql.Rows, error)
-	})
-	if !ok {
-		return false, errors.New("蜜罐行为聚集查询不可用")
-	}
-	hostKey, err := taskTargetHoneypotAssetHostKey(queryer, taskID, endpoint.AssetID)
-	if err != nil {
-		return false, err
-	}
-	return taskTargetHoneypotAssetClusterCorroborated(rowsQueryer, taskID, hostKey)
-}
-
 func findingTargetEndpointForFinding(queryer findingTargetHoneypotQueryer, findingID int64) (int64, *FindingTargetEndpoint, error) {
 	var taskID sql.NullInt64
 	var payload []byte
@@ -174,11 +157,7 @@ func findingTargetHoneypotSuppressed(queryer findingTargetHoneypotQueryer, findi
 	if err != nil || endpoint == nil {
 		return false, err
 	}
-	suppressed, err := findingTargetEndpointSuppressed(queryer, taskID, endpoint)
-	if err != nil || suppressed {
-		return suppressed, err
-	}
-	return findingTargetHostBehaviorCorroborated(queryer, taskID, endpoint)
+	return findingTargetEndpointSuppressed(queryer, taskID, endpoint)
 }
 
 func findingTargetHoneypotSuspected(queryer findingTargetHoneypotQueryer, findingID int64) (bool, error) {
@@ -199,8 +178,8 @@ func (d *DB) FindingTargetHoneypotAvoided(findingID int64) (bool, error) {
 	return findingTargetHoneypotAvoided(d, findingID)
 }
 
-// FindingTargetHoneypotSuppressed reports an avoided or isolated endpoint, or
-// a corroborated multi-service honeypot verdict for the task-scoped host.
+// FindingTargetHoneypotSuppressed reports an avoided or isolated exact endpoint.
+// Host-level correlation must not suppress findings on other service ports.
 func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
 	if findingID <= 0 {
 		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
@@ -341,17 +320,7 @@ func (d *DB) ReportableFindingNodeIDs(taskID int64) (map[int64]struct{}, error) 
 		return nil, err
 	}
 	for _, finding := range findings {
-		taskID, endpoint, err := findingTargetEndpointForFinding(d, finding.findingID)
-		if err != nil {
-			return nil, err
-		}
-		corroborated, err := findingTargetHostBehaviorCorroborated(d, taskID, endpoint)
-		if err != nil {
-			return nil, err
-		}
-		if !corroborated {
-			result[finding.nodeID] = struct{}{}
-		}
+		result[finding.nodeID] = struct{}{}
 	}
 	return result, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -143,5 +144,68 @@ func TestFindingReportsRejectEndpointAvoidedAfterFindingWasRecorded(t *testing.T
 	}
 	if _, err := d.SetFindingReportVersionByNodeID(context.Background(), finding.NodeID, "detail", nil); !errors.Is(err, db.ErrFindingTargetHoneypotAvoided) {
 		t.Fatalf("detailed report save error = %v, want avoided endpoint error", err)
+	}
+}
+
+func TestFindingOnUnmarkedEndpointSurvivesOtherPortHoneypotCluster(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("跨端口蜜罐线索不阻断正常漏洞", "fixture", db.TaskCreateOptions{
+		AntiHoneypotEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	const host = "cluster-scope.example.test"
+	for _, observation := range []struct {
+		port   int
+		signal string
+	}{
+		{port: 9101, signal: "interaction_trap"},
+		{port: 9102, signal: "deception_fingerprint"},
+		{port: 9103, signal: "inconsistent_service"},
+	} {
+		assetID, err := d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL: fmt.Sprintf("https://%s:%d", host, observation.port), TaskID: task.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := d.RecordTaskTargetHoneypotWithDecision(db.TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, Port: observation.port, Scheme: "https",
+			Source: "detector", Signal: observation.signal, Confidence: "medium",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observation.port == 9103 && !decision.AssetClusterCorroborated {
+			t.Fatal("expected separate-port evidence to corroborate the host cluster")
+		}
+	}
+
+	assetID, err := d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: fmt.Sprintf("https://%s:9443", host), TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := d.Exploration(task.ExplorationID).RecordFinding(context.Background(), db.RecordFindingInput{
+		TaskID: task.ID, AssetIDs: []int64{assetID}, Severity: "high", Summary: "vulnerable control service",
+		TargetEndpoint: &db.FindingTargetEndpoint{AssetID: assetID, Port: 9443, Scheme: "https"},
+	})
+	if err != nil {
+		t.Fatalf("unmarked endpoint on a host with honeypot signals should remain testable: %v", err)
+	}
+	if suppressed, err := d.FindingTargetHoneypotSuppressed(recorded.FindingID); err != nil || suppressed {
+		t.Fatalf("finding on an unmarked endpoint suppression=%v err=%v; want reportable", suppressed, err)
+	}
+	reportable, err := d.ReportableFindingNodeIDs(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reportable[recorded.NodeID]; !ok {
+		t.Fatal("finding on an unmarked endpoint was excluded from task reports")
 	}
 }

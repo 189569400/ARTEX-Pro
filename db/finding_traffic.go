@@ -377,11 +377,8 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	} else if avoided {
 		return nil, ErrFindingTargetHoneypotAvoided
 	}
-	if corroborated, err := findingTargetHostBehaviorCorroborated(tx, in.TaskID, endpoint); err != nil {
-		return nil, err
-	} else if corroborated {
-		return nil, ErrFindingTargetHoneypotSuppressed
-	}
+	// Host-level correlation informs honeypot classification, while only the
+	// endpoint's own containment rule may reject a vulnerability finding.
 	in.TargetEndpoint = endpoint
 	if in.TaskID > 0 {
 		var expID int64
