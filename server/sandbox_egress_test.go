@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -338,6 +339,89 @@ func TestSandboxEgressEnforcesTaskPortScopeForAssetsAndAuthorizedScopes(t *testi
 	check("198.51.100.38", 80, false)
 	check("198.51.100.37", 443, true)
 	check("pypi.org", 3306, true)
+}
+
+func TestSandboxEgressAllowsOnlyDeclaredNegativeControlPorts(t *testing.T) {
+	const targetIP = "198.51.100.205"
+	ports := []int{
+		22, 2121, 2181, 3000, 3306, 5432, 5433, 5672, 5673, 5984, 6380, 6381, 7004,
+		8084, 8085, 8086, 8089, 8500, 8888, 8889, 9001, 11211, 15672, 15673, 27017, 27018,
+	}
+	allowed := make([]string, 0, len(ports))
+	openPorts := make([]db.PortService, 0, len(ports))
+	for _, port := range ports {
+		allowed = append(allowed, strconv.Itoa(port))
+		openPorts = append(openPorts, db.PortService{Port: port})
+	}
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	description := "仅在单一授权目标 " + targetIP + " 上，将这些端口作为正常服务负对照，执行沙箱内只读观察：" + strings.Join(allowed, ",")
+	task, err := m.CreateTaskWithOptions("正常服务负对照", description, db.TaskCreateOptions{RequirePortExtraction: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SavePortScope(t.Context(), db.TaskPortScope{
+		State: "restricted", Allow: allowed, Deny: []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Assets().AddAgentScope(taskID, "ip", targetIP, "负对照端口授权测试", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: targetIP, TaskID: taskID, OpenPorts: openPorts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+		if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("cleanup asset: %v", err)
+		}
+	})
+
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	check := func(port int, wantAllowed bool) {
+		t.Helper()
+		requestBody, err := json.Marshal(sandbox.EgressPolicyRequest{TaskID: taskID, Host: targetIP, Port: port, Scheme: "tcp"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+		request.Header.Set("Authorization", "Bearer fixture-policy")
+		response := httptest.NewRecorder()
+		s.authorizeSandboxEgress(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("port=%d status=%d body=%s", port, response.Code, response.Body.String())
+		}
+		var decision sandbox.EgressPolicyResponse
+		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+			t.Fatal(err)
+		}
+		if decision.Allowed != wantAllowed {
+			t.Errorf("port=%d allowed=%v reason=%q; want %v", port, decision.Allowed, decision.Reason, wantAllowed)
+		}
+	}
+	for _, port := range ports {
+		check(port, true)
+	}
+	for _, port := range []int{1, 21, 23, 80, 443, 27019, 65535} {
+		check(port, false)
+	}
 }
 
 func TestSandboxEgressDoesNotRequireCyberspaceScopeAtConnectionTime(t *testing.T) {
