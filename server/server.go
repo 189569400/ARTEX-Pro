@@ -4819,7 +4819,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, err := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	findings, hasOlderFindings, err := t.Store.ListByKindPage(db.KindFinding, 0, 1000)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -4874,6 +4874,8 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
+		UnlistedFindingCount:   len(allFindings) - len(findings) - len(suppressedHoneypotFindings),
+		HasOlderFindings:       hasOlderFindings,
 		HoneypotWarningSignals: warnings, HoneypotWarningLabels: warningLabels,
 		HoneypotSignals: honeypotSignals, HoneypotCaptures: honeypotCaptures,
 	})

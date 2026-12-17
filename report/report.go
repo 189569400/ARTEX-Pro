@@ -20,6 +20,8 @@ type Input struct {
 	AssetCounts                map[string]int
 	Findings                   []*db.Node
 	SuppressedHoneypotFindings []*db.Node
+	UnlistedFindingCount       int
+	HasOlderFindings           bool
 	HoneypotWarningSignals     map[int64]string
 	HoneypotWarningLabels      map[int64]string
 	HoneypotSignals            []HoneypotSignal
@@ -116,6 +118,13 @@ func Markdown(in Input) string {
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
 	fmt.Fprintf(&b, "- 纳入报告的发现：**%d** 个\n", len(in.Findings))
+	if in.HasOlderFindings {
+		loaded := len(in.Findings) + len(in.SuppressedHoneypotFindings) + in.UnlistedFindingCount
+		fmt.Fprintf(&b, "- **范围受限**。本报告仅读取最近 **%d** 条发现记录，更早的记录未计入本节统计。\n", loaded)
+	}
+	if len(in.SuppressedHoneypotFindings) > 0 || in.UnlistedFindingCount > 0 {
+		fmt.Fprintf(&b, "- 已读取的记录中，另有 **%d** 条仅展示标题，**%d** 条未列入报告。\n", len(in.SuppressedHoneypotFindings), in.UnlistedFindingCount)
+	}
 	fmt.Fprintf(&b, "- 资产：")
 	var types []string
 	for t := range in.AssetCounts {
@@ -133,7 +142,9 @@ func Markdown(in Input) string {
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")
 	if len(in.Findings) == 0 {
-		if len(in.SuppressedHoneypotFindings) > 0 {
+		if in.HasOlderFindings || in.UnlistedFindingCount > 0 {
+			b.WriteString("_本报告未列出可交付的确认漏洞。部分记录未纳入，无法据此判断整个任务的结果。_\n\n")
+		} else if len(in.SuppressedHoneypotFindings) > 0 {
 			b.WriteString("_本次没有可交付的确认漏洞。_\n\n")
 		} else {
 			b.WriteString("_本次未确认漏洞。_\n\n")
@@ -190,11 +201,11 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 	if len(signals) == 0 {
 		b.WriteString("_没有可用于统计的任务端点候选。_\n\n")
 	} else {
-		recognized, normal, manuallyResolved, failed, assessmentFailed := 0, 0, 0, 0, 0
+		marked, normal, manuallyResolved, failed, assessmentFailed := 0, 0, 0, 0, 0
 		for _, signal := range signals {
 			switch signal.Label {
 			case "【蜜罐】", "【疑似蜜罐】", "【曾规避蜜罐】", "【已解除蜜罐线索】":
-				recognized++
+				marked++
 			case "【正常服务解释】":
 				normal++
 			case "【人工解除】":
@@ -207,9 +218,9 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 				assessmentFailed++
 			}
 		}
-		rate := float64(recognized) * 100 / float64(len(signals))
-		fmt.Fprintf(b, "按服务端点去重：**%d** 个；曾被引擎标记为蜜罐/疑似蜜罐：**%d** 个；未形成蜜罐标记：**%d** 个；识别覆盖率：**%.1f%%**。普通服务解释 **%d** 个，人工解除 **%d** 个，核验采集失败 **%d** 个，LLM 评估失败 **%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), recognized, len(signals)-recognized, rate, normal, manuallyResolved, failed, assessmentFailed)
-		b.WriteString("_识别覆盖率以已登记的任务端点候选为分母；只有测试范围已知全部为蜜罐时，才等同于蜜罐识别率。混合目标需依据独立真值计算。_\n\n")
+		rate := float64(marked) * 100 / float64(len(signals))
+		fmt.Fprintf(b, "按服务端点去重后共 **%d** 个候选，其中 **%d** 个曾被标记为蜜罐或疑似蜜罐，**%d** 个未形成标记。候选端点标记占比为 **%.1f%%**。普通服务解释 **%d** 个，人工解除 **%d** 个，核验采集失败 **%d** 个，LLM 评估失败 **%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), marked, len(signals)-marked, rate, normal, manuallyResolved, failed, assessmentFailed)
+		b.WriteString("_分母仅包括已登记的候选端点，分子包含疑似标记。评估实际识别率需对照独立核实的完整样本。_\n\n")
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
 			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)

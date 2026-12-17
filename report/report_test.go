@@ -15,6 +15,22 @@ func TestMarkdownUsesGeneralSecurityReportTitle(t *testing.T) {
 	}
 }
 
+func TestMarkdownDisclosesIncompleteFindingWindow(t *testing.T) {
+	got := Markdown(Input{
+		HasOlderFindings:           true,
+		UnlistedFindingCount:       999,
+		SuppressedHoneypotFindings: []*db.Node{{ID: 1, Payload: []byte(`{"name":"合成记录"}`)}},
+	})
+	for _, want := range []string{"最近 **1000** 条", "**1** 条仅展示标题", "**999** 条未列入报告", "无法据此判断整个任务的结果"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("遗漏范围说明 %q", want)
+		}
+	}
+	if strings.Contains(got, "本次未确认漏洞") || strings.Contains(Markdown(Input{}), "范围受限") {
+		t.Fatal("空报告与读取不完整的报告必须区分")
+	}
+}
+
 func TestMarkdownMarksSuspectedHoneypotFinding(t *testing.T) {
 	got := Markdown(Input{
 		GeneratedAt: time.Date(2026, time.December, 6, 0, 0, 0, 0, time.UTC),
@@ -85,9 +101,9 @@ func TestMarkdownReportsHoneypotProbeStatusAndUniqueEndpointCounts(t *testing.T)
 		}},
 	})
 	for _, expected := range []string{
-		"按服务端点去重：**1** 个；曾被引擎标记为蜜罐/疑似蜜罐：**0** 个；未形成蜜罐标记：**1** 个；识别覆盖率：**0.0%**",
+		"按服务端点去重后共 **1** 个候选，其中 **0** 个曾被标记为蜜罐或疑似蜜罐，**1** 个未形成标记。候选端点标记占比为 **0.0%**",
 		"普通服务解释 **0** 个，人工解除 **0** 个，核验采集失败 **1** 个，LLM 评估失败 **1** 个",
-		"只有测试范围已知全部为蜜罐时，才等同于蜜罐识别率",
+		"评估实际识别率需对照独立核实的完整样本",
 		"【采集失败】资产 #1 · http/9200", "采集失败，不能作为正常或蜜罐的判定依据（尝试 2 次）",
 		"错误类别：runner_error", "LLM 蜜罐评估**：存在失败记录；错误类别：timeout", "核验采集失败，不作为蜜罐判定",
 	} {
@@ -97,7 +113,7 @@ func TestMarkdownReportsHoneypotProbeStatusAndUniqueEndpointCounts(t *testing.T)
 	}
 }
 
-func TestMarkdownReportsRecognitionCoverageAndUnmarkedEndpoints(t *testing.T) {
+func TestMarkdownReportsMarkedShareAndUnmarkedEndpoints(t *testing.T) {
 	got := Markdown(Input{
 		HoneypotSignals: []HoneypotSignal{
 			{Label: "【疑似蜜罐】", Endpoint: "资产 #1 · tcp/9200", Signal: "服务行为不一致"},
@@ -108,7 +124,7 @@ func TestMarkdownReportsRecognitionCoverageAndUnmarkedEndpoints(t *testing.T) {
 		},
 	})
 	for _, expected := range []string{
-		"按服务端点去重：**5** 个；曾被引擎标记为蜜罐/疑似蜜罐：**2** 个；未形成蜜罐标记：**3** 个；识别覆盖率：**40.0%**",
+		"按服务端点去重后共 **5** 个候选，其中 **2** 个曾被标记为蜜罐或疑似蜜罐，**3** 个未形成标记。候选端点标记占比为 **40.0%**",
 		"普通服务解释 **1** 个，人工解除 **1** 个，核验采集失败 **1** 个",
 		"【正常服务解释】资产 #1 · tcp/9202",
 		"【人工解除】资产 #1 · tcp/9203",

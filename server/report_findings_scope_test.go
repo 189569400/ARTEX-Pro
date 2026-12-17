@@ -4,10 +4,48 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
 )
+
+func TestTaskReportDisclosesOnlyActualFindingOverflow(t *testing.T) {
+	if _, _, err := db.DSN(); err != nil {
+		t.Skip("requires a PostgreSQL fixture")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	task, err := m.CreateTaskWithOptions("报告范围", "合成记录", db.TaskCreateOptions{AntiHoneypotEnabledOverride: new(bool)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	defer func() {
+		if err := m.pg.DeleteTask(id); err != nil {
+			t.Error(err)
+		}
+	}()
+	s := &Server{m: m}
+	for _, added := range []int{1000, 1} {
+		if _, err := m.pg.Exec(`INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+			SELECT $1, $2, '{"summary":"合成记录"}', 0, 'confirmed', 'fixture' FROM generate_series(1, $3::int)`,
+			task.ExpID, db.KindFinding, added); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/report?task="+task.ID, nil)
+		res := httptest.NewRecorder()
+		s.getReport(res, req)
+		got := res.Body.String()
+		if res.Code != http.StatusOK || strings.Contains(got, "范围受限") != (added == 1) ||
+			!strings.Contains(got, "纳入报告的发现：**1000** 个") {
+			t.Fatalf("报告未正确区分恰好达到上限和超出上限，新增记录=%d HTTP %d", added, res.Code)
+		}
+	}
+}
 
 func TestTaskReportFindingsExcludeRelatedTaskContext(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
