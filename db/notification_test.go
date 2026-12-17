@@ -340,6 +340,62 @@ func testTokenPauseNotificationRecovery(t *testing.T, fault string) {
 	}
 }
 
+func TestTokenPauseFanOutRejectsPartialWrites(t *testing.T) {
+	for _, fault := range []struct {
+		name, table, op string
+	}{
+		{"delivery", "notification_deliveries", "INSERT"},
+		{"event", "notification_events", "UPDATE"},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			d := notifyTestDB(t)
+			d.SetMaxOpenConns(1)
+			ctx := t.Context()
+			// 让两次触顶通知中的第二条被数据库静默跳过，故障只作用于临时表。
+			if _, err := d.Exec(`CREATE TEMP TABLE notification_channels (LIKE public.notification_channels INCLUDING DEFAULTS);
+				CREATE TEMP TABLE notification_events (LIKE public.notification_events INCLUDING DEFAULTS);
+				CREATE TEMP TABLE notification_deliveries (LIKE public.notification_deliveries INCLUDING DEFAULTS);
+				CREATE TEMP TABLE pending_token_pause_notifications (LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS);
+				INSERT INTO notification_channels(name,kind) VALUES('本地分派','dingtalk');
+				INSERT INTO notification_events(id,kind,snapshot) SELECT i,'task_llm_error',
+					jsonb_build_object('task_id',i,'llm_error_kind','token_limit_reached') FROM generate_series(1,2) i;
+				CREATE FUNCTION pg_temp.skip_one() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF COALESCE(to_jsonb(NEW)->>'event_id',to_jsonb(NEW)->>'id')='2' THEN RETURN NULL; END IF;
+					RETURN NEW;
+				END $$;
+				CREATE TRIGGER skip_one BEFORE ` + fault.op + ` ON pg_temp.` + fault.table + `
+				FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_one()`); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want int) {
+				t.Helper()
+				var marked, deliveries, distinct int
+				if err := d.QueryRow(`SELECT (SELECT count(*) FROM notification_events WHERE fanned_out),
+					count(*),count(DISTINCT event_id) FROM notification_deliveries`).Scan(&marked, &deliveries, &distinct); err != nil {
+					t.Fatal(err)
+				}
+				if marked != want || deliveries != want || distinct != want {
+					t.Errorf("已标记 %d 条，投递 %d 条，涉及 %d 个不同事件，均应为 %d", marked, deliveries, distinct, want)
+				}
+			}
+			if events, deliveries, err := d.FanOutPendingEvents(ctx, 10); err == nil || events != 0 || deliveries != 0 {
+				t.Errorf("部分写入应整批回滚，返回事件 %d 条、投递 %d 条、错误 %v", events, deliveries, err)
+			}
+			check(0)
+			if _, err := d.Exec("ALTER TABLE pg_temp." + fault.table + " DISABLE TRIGGER skip_one"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, _, err := d.FanOutPendingEvents(ctx, 10); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(2)
+		})
+	}
+}
+
 func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()

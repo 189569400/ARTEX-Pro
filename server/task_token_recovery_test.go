@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,79 @@ func tokenRecoveryChannel(t *testing.T, pg *db.DB, taskID int64) (*fakeWebhook, 
 		}
 	})
 	return hook, id
+}
+
+func TestTaskTokenPauseDeliveryAfterIdlePolls(t *testing.T) {
+	for _, mode := range []string{db.NotifyModeRealtime, db.NotifyModeDigest} {
+		for _, rate := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/%d", mode, rate), func(t *testing.T) {
+				s, task := newTokenPauseFixture(t)
+				pg, ctx := s.m.pg, t.Context()
+				id := mustTaskID(t, task.ID)
+				// 分派时只使用本连接的事件和本机接收端，避免影响测试库中的其他任务。
+				pg.SetMaxOpenConns(1)
+				if _, err := pg.Exec(`CREATE TEMP TABLE settings (LIKE public.settings INCLUDING ALL);
+					CREATE TEMP TABLE notification_channels (LIKE public.notification_channels INCLUDING DEFAULTS);
+					CREATE TEMP TABLE notification_deliveries (LIKE public.notification_deliveries INCLUDING DEFAULTS);
+					CREATE TEMP TABLE notification_events (LIKE public.notification_events INCLUDING DEFAULTS);
+					CREATE TEMP TABLE pending_token_pause_notifications (LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS)`); err != nil {
+					t.Fatal(err)
+				}
+				hook, channel := tokenRecoveryChannel(t, pg, id)
+				if _, err := pg.Exec("UPDATE notification_channels SET mode=$1, rate_per_min=$2 WHERE id=$3", mode, rate, channel); err != nil {
+					t.Fatal(err)
+				}
+				n := newNotifier(s)
+				ch, err := pg.NotificationChannelByID(ctx, channel)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				poll := func() {
+					t.Helper()
+					if _, _, err := pg.FanOutPendingEvents(ctx, notifyFanOutPerTick); err != nil {
+						t.Fatal(err)
+					}
+					n.stepChannel(ctx, ch, "", now)
+				}
+				for range 3 {
+					poll()
+				}
+				if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 5, Status: "ok"}); err != nil {
+					t.Fatal(err)
+				}
+				s.taskTokenUsageRecorded(task.ID, nil)
+				if state := task.lifecycleSnapshot(); !state.Paused || state.TokenPauseKind != "token_limit_reached" {
+					t.Fatal("用量达到上限后应自动暂停")
+				}
+				poll()
+				if got := hook.count(); got != 1 {
+					t.Fatalf("三轮空轮询后首次触顶应在下一轮送达，实际收到 %d 条", got)
+				}
+				// 每轮只新增一条消息，未使用的额度应留给下一轮。
+				for i := 1; i <= rate; i++ {
+					if _, err := pg.Exec(`INSERT INTO notification_events(kind, snapshot)
+						SELECT kind, snapshot FROM notification_events ORDER BY id LIMIT 1`); err != nil {
+						t.Fatal(err)
+					}
+					poll()
+					if got, want := hook.count(), min(i+1, rate); got != want {
+						t.Fatalf("渠道每分钟 %d 条，第 %d 轮累计收到 %d 条，期望 %d 条", rate, i+1, got, want)
+					}
+				}
+				var waiting int
+				if err := pg.QueryRow("SELECT count(*) FROM notification_deliveries WHERE state='pending' AND attempts=0").Scan(&waiting); err != nil || waiting != 1 {
+					t.Fatalf("限流等待的通知不应消耗重试次数，待发 %d 条，错误 %v", waiting, err)
+				}
+				now = now.Add(time.Minute)
+				poll()
+				poll()
+				if got := hook.count(); got != rate+1 {
+					t.Fatalf("额度补充后应只补发一次，累计收到 %d 条", got)
+				}
+			})
+		}
+	}
 }
 
 func TestTaskTokenPauseRecoversAfterWriteFailure(t *testing.T) {

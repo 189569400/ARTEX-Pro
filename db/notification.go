@@ -259,21 +259,28 @@ func RecordTaskNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string,
 		`INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2)`, kind, string(raw))
 }
 
+// 触发器可以跳过部分写入且不报错。投递与分派标记的行数不符会造成漏发或重复发送。
+func execNotificationRows(ctx context.Context, tx *sql.Tx, want int, statement string, args ...any) error {
+	result, err := tx.ExecContext(ctx, statement, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != int64(want) {
+		return fmt.Errorf("通知写入影响了 %d 行，期望 %d 行", affected, want)
+	}
+	return nil
+}
+
 func writeTaskNotificationTx(ctx context.Context, tx *sql.Tx, taskID int64, statement string, args ...any) bool {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT task_notify_event`); err != nil {
 		log.Printf("[notify] 建立任务推送保存点失败 task=%d: %v", taskID, err)
 		return false
 	}
-	result, writeErr := tx.ExecContext(ctx, statement, args...)
-	if writeErr == nil {
-		// 触发器可以跳过写入且不返回 SQL 错误，不能据此认定通知已经保存。
-		affected, err := result.RowsAffected()
-		if err != nil {
-			writeErr = err
-		} else if affected != 1 {
-			writeErr = fmt.Errorf("任务通知写入影响了 %d 行", affected)
-		}
-	}
+	writeErr := execNotificationRows(ctx, tx, 1, statement, args...)
 	if writeErr != nil {
 		log.Printf("[notify] 写入任务推送事件失败 task=%d: %v", taskID, writeErr)
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT task_notify_event`); rbErr != nil {
@@ -637,8 +644,8 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			vals = append(vals, fmt.Sprintf("($%d,$%d)", len(args)+1, len(args)+2))
 			args = append(args, p.eventID, p.channelID)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
-			return 0, 0, err
+		if err := execNotificationRows(ctx, tx, len(toInsert), `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
+			return 0, 0, fmt.Errorf("创建通知投递失败: %w", err)
 		}
 	}
 
@@ -649,8 +656,8 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		markArgs = append(markArgs, eventID)
 		ids = append(ids, fmt.Sprintf("$%d", len(markArgs)))
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET fanned_out=true WHERE id IN (`+strings.Join(ids, ",")+`)`, markArgs...); err != nil {
-		return 0, 0, err
+	if err := execNotificationRows(ctx, tx, len(eventIDs), `UPDATE notification_events SET fanned_out=true WHERE id IN (`+strings.Join(ids, ",")+`)`, markArgs...); err != nil {
+		return 0, 0, fmt.Errorf("标记通知已分派失败: %w", err)
 	}
 	return len(eventIDs), len(toInsert), tx.Commit()
 }

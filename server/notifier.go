@@ -138,65 +138,61 @@ func (n *Notifier) step(ctx context.Context) {
 		if !ch.IsEnabled() {
 			continue
 		}
-		// 令牌桶的计量单位是**消息条数**（等价于 HTTP 请求数），不是漏洞条数。
-		// 实时模式下两者相同（一条漏洞一条消息）；汇总模式下一整批漏洞合成
-		// 一条消息，所以只消耗一个令牌。
-		//
-		// 两种模式都先问令牌桶、再按额度去领——顺序不能反，否则被限流挡下的
-		// 投递已经消耗过重试次数。
-		now := time.Now()
-		if ch.Mode == db.NotifyModeDigest {
-			priority, err := n.pg.CountReadyLLMErrorDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
-			if err != nil {
-				log.Printf("[notify] 查询 LLM 异常优先投递失败 channel=%d: %v", ch.ID, err)
-			} else if priority > 0 {
-				allow := n.takeTokens(ch.ID, ch.RatePerMin, priority, now)
-				if allow > 0 {
-					n.stepLLMErrorRealtime(ctx, ch, allow, baseURL)
-				}
-			}
-			priority, err = n.pg.CountReadyTaskHoneypotDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
-			if err != nil {
-				log.Printf("[notify] 查询蜜罐告警优先投递失败 channel=%d: %v", ch.ID, err)
-			} else if priority > 0 {
-				allow := n.takeTokens(ch.ID, ch.RatePerMin, priority, now)
-				if allow > 0 {
-					n.stepHoneypotRealtime(ctx, ch, allow, baseURL)
-				}
-			}
-			tokens, claimLimit := digestTickPlan()
-			if n.takeTokens(ch.ID, ch.RatePerMin, tokens, now) <= 0 {
-				continue
-			}
-			n.stepDigest(ctx, ch, claimLimit, baseURL)
-			continue
+		n.stepChannel(ctx, ch, baseURL, time.Now())
+	}
+}
+
+func (n *Notifier) stepChannel(ctx context.Context, ch *db.NotificationChannel, baseURL string, now time.Time) {
+	// 先预留额度再领取，避免限流消耗重试次数。空轮询和未发出的消息要退回额度。
+	realtime := func(want int, deliver func(context.Context, *db.NotificationChannel, int, string) int) {
+		allow := n.takeTokens(ch.ID, ch.RatePerMin, want, now)
+		if allow > 0 {
+			attempts := deliver(ctx, ch, allow, baseURL)
+			n.returnUnusedTokens(ch, allow-attempts)
 		}
-		allow := n.takeTokens(ch.ID, ch.RatePerMin, notifyMaxSendsPerChannelPerTick, now)
-		if allow <= 0 {
-			continue
-		}
-		n.stepRealtime(ctx, ch, allow, baseURL)
+	}
+	if ch.Mode != db.NotifyModeDigest {
+		realtime(notifyMaxSendsPerChannelPerTick, n.stepRealtime)
+		return
+	}
+	priority, err := n.pg.CountReadyLLMErrorDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
+	if err != nil {
+		log.Printf("[notify] 查询 LLM 异常优先投递失败 channel=%d: %v", ch.ID, err)
+	} else {
+		realtime(priority, n.stepLLMErrorRealtime)
+	}
+	priority, err = n.pg.CountReadyTaskHoneypotDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
+	if err != nil {
+		log.Printf("[notify] 查询蜜罐告警优先投递失败 channel=%d: %v", ch.ID, err)
+	} else {
+		realtime(priority, n.stepHoneypotRealtime)
+	}
+	// 一批汇总只发送一条消息，领取条数与发送额度分别计算。
+	tokens, claimLimit := digestTickPlan()
+	if allow := n.takeTokens(ch.ID, ch.RatePerMin, tokens, now); allow > 0 {
+		attempts := n.stepDigest(ctx, ch, claimLimit, baseURL)
+		n.returnUnusedTokens(ch, allow-attempts)
 	}
 }
 
 // stepLLMErrorRealtime gives operational task-pause alerts priority over the
 // channel's digest policy while preserving the normal durable retry pipeline.
-func (n *Notifier) stepLLMErrorRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+func (n *Notifier) stepLLMErrorRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) int {
 	deliveries, err := n.pg.ClaimLLMErrorDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取 LLM 异常投递失败 channel=%d: %v", ch.ID, err)
-		return
+		return 0
 	}
-	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
+	return n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
 }
 
-func (n *Notifier) stepHoneypotRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+func (n *Notifier) stepHoneypotRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) int {
 	deliveries, err := n.pg.ClaimTaskHoneypotDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取蜜罐告警投递失败 channel=%d: %v", ch.ID, err)
-		return
+		return 0
 	}
-	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
+	return n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
 }
 
 // digestTickPlan 返回汇总渠道本轮的令牌消耗与批次大小上界。
@@ -221,24 +217,25 @@ func digestTickPlan() (tokens, claimLimit int) {
 }
 
 // stepRealtime 领取并投递某渠道的实时任务，一条漏洞一条消息。
-func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) int {
 	deliveries, err := n.pg.ClaimRealtimeDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取实时投递失败 channel=%d: %v", ch.ID, err)
-		return
+		return 0
 	}
-	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
+	return n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
 }
 
-func (n *Notifier) sendRealtimeDeliveries(ctx context.Context, ch *db.NotificationChannel, deliveries []*db.NotificationDelivery, baseURL string) {
+func (n *Notifier) sendRealtimeDeliveries(ctx context.Context, ch *db.NotificationChannel, deliveries []*db.NotificationDelivery, baseURL string) int {
 	if len(deliveries) == 0 {
-		return
+		return 0
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
-		return
+		return 0
 	}
+	attempts := 0
 	for _, dl := range deliveries {
 		msg, err := n.renderSingle(ctx, dl, baseURL)
 		if err != nil {
@@ -252,38 +249,41 @@ func (n *Notifier) sendRealtimeDeliveries(ctx context.Context, ch *db.Notificati
 			}
 			continue
 		}
+		// 渠道返回错误时也已尝试发送，必须计入限流。
+		attempts++
 		n.send(ctx, channel, cfg, msg, []*db.NotificationDelivery{dl})
 	}
+	return attempts
 }
 
 // stepDigest 在批次到期时把某渠道的待发投递聚合成一条消息发出。
-func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) int {
 	window := n.digestInterval()
 	due, err := n.pg.DigestBatchDue(ctx, ch.ID, window)
 	if err != nil {
 		log.Printf("[notify] 判断汇总批次失败 channel=%d: %v", ch.ID, err)
-		return
+		return 0
 	}
 	if !due {
-		return
+		return 0
 	}
 	deliveries, err := n.pg.ClaimDigestBatch(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取汇总批次失败 channel=%d: %v", ch.ID, err)
-		return
+		return 0
 	}
 	if len(deliveries) == 0 {
-		return
+		return 0
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
-		return
+		return 0
 	}
 	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()))
 	if err != nil {
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
-		return
+		return 0
 	}
 	readyItems := make([]notify.Item, 0, len(msg.Items))
 	readyDeliveries := make([]*db.NotificationDelivery, 0, len(included))
@@ -312,12 +312,13 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 		log.Printf("[notify] 跳过 %d 条快照无法解析的投递 channel=%d", len(skipped), ch.ID)
 	}
 	if len(readyItems) == 0 {
-		return
+		return 0
 	}
 	msg.Items = readyItems
 	// 只把进了消息的那些交给 send：included[i] 与 msg.Items[i] 严格对应，
 	// send 依赖这个对应关系把「渠道回报装下了前 K 条」落到正确的投递行上。
 	n.send(ctx, channel, cfg, msg, readyDeliveries)
+	return 1
 }
 
 // send 投递并按结果流转状态。
@@ -580,6 +581,17 @@ func (n *Notifier) takeTokens(channelID int64, ratePerMin, want int, now time.Ti
 	}
 	b.tokens -= float64(take)
 	return take
+}
+
+func (n *Notifier) returnUnusedTokens(ch *db.NotificationChannel, unused int) {
+	if unused <= 0 || ch.RatePerMin <= 0 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if b := n.buckets[ch.ID]; b != nil {
+		b.tokens = minF(float64(ch.RatePerMin), b.tokens+float64(unused))
+	}
 }
 
 // enabled 读取总开关。

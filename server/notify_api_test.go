@@ -30,9 +30,7 @@ import (
 //
 // 清理：用例结束时删掉本用例产生的事件（级联删投递）与渠道，不给真实渠道留积压。
 //
-// 断言口径：stepRealtime/stepDigest 不返回值、内部记日志，因此这里断言的是
-// **可观测的外部行为**（假接收端收到了什么、投递行落到什么状态），而不是函数的
-// 返回值——这比对返回值打桩更接近真实调用路径。
+// stepRealtime 和 stepDigest 返回发送尝试次数，送达结果需同时核对接收端与投递记录。
 
 // notifyFixture 是本文件用例的公共装置。
 type notifyFixture struct {
@@ -321,16 +319,21 @@ func TestTokenLimitPauseRetriesUnavailableWebhookAfterRestart(t *testing.T) {
 			t.Fatalf("投递状态应为 %s，行数=%d，HTTP 请求=%d，错误=%v", state, total, attempts.Load(), err)
 		}
 	}
-	f.n.stepLLMErrorRealtime(ctx, channel, 10, "")
+	channel.RatePerMin = 1
+	now := time.Now()
+	f.n.stepChannel(ctx, channel, "", now)
 	check(db.NotifyStatePending, 1)
 	// 用数据库时钟推进这条投递，避免依赖测试机器的墙钟和真实重试等待时间。
 	if _, err := f.pg.ExecContext(ctx, `UPDATE notification_deliveries SET next_attempt_at=now()
 		WHERE channel_id=$1 AND state=$2`, channelID, db.NotifyStatePending); err != nil {
 		t.Fatal(err)
 	}
+	// 即使渠道返回 503，已发出的请求仍计入限流。重试到期也要等到有发送额度。
+	f.n.stepChannel(ctx, channel, "", now)
+	check(db.NotifyStatePending, 1)
 	restarted := newNotifier(f.s)
 	for range 2 {
-		restarted.stepLLMErrorRealtime(ctx, channel, 10, "")
+		restarted.stepChannel(ctx, channel, "", now.Add(time.Minute))
 	}
 	check(db.NotifyStateSent, 2)
 	task, err := f.pg.GetTask(f.taskID)

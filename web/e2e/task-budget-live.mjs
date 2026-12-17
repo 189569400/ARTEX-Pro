@@ -11,7 +11,7 @@ try {
   page.setDefaultTimeout(12_000);
   const channel = await page.request.post("/api/notify/channels", {
     headers: { Authorization: `Bearer ${token}` },
-    data: { name: "额度验收", kind: "dingtalk", mode: "digest", config: { webhook } },
+    data: { name: "额度验收", kind: "dingtalk", mode: "digest", rate_per_min: 1, config: { webhook } },
   });
   expect(channel.status()).toBe(200);
   await page.addInitScript((key) => localStorage.setItem("artex_token", key), token);
