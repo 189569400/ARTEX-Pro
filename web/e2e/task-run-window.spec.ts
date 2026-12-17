@@ -81,7 +81,7 @@ test("a new task sends a one-time scheduled run window", async ({ page }) => {
   await expect(page.getByText("等待定时启动 · 自动启动时间 2027/1/1 22:00", { exact: true })).toBeVisible();
 });
 
-test("a chat proposal saves one pause time and resumes without another confirmation", async ({ page }) => {
+test("window edits show whether the task resumed or remained paused", async ({ page }) => {
   const writes: { path: string; payload: unknown }[] = [];
   const editedWindow = { end: "23:00", time_zone: "Asia/Shanghai" };
   let currentTask = task;
@@ -102,8 +102,8 @@ test("a chat proposal saves one pause time and resumes without another confirmat
       const runWindowWriteCount = writes.length;
       currentTask = {
         ...currentTask,
-        status: "running",
-        paused: false,
+        status: runWindowWriteCount > 1 ? "paused" : "running",
+        paused: runWindowWriteCount > 1,
         queued: false,
         run_window: runWindowWriteCount > 1 ? { ...editedWindow, end: "08:00" } : editedWindow,
         run_window_revision: currentTask.run_window_revision + 1,
@@ -140,6 +140,7 @@ test("a chat proposal saves one pause time and resumes without another confirmat
       },
     ]);
   await expect(dialog).toBeHidden();
+  await expect(page.getByText("自动暂停时间已保存，任务已继续执行", { exact: true })).toBeVisible();
 
   await page.goto("/function/tasks/detail?id=42");
   await page.getByRole("button", { name: "运行窗口", exact: true }).click();
@@ -148,6 +149,8 @@ test("a chat proposal saves one pause time and resumes without another confirmat
   await dialog.getByLabel("旧版每日暂停时间").fill("08:00");
   await dialog.getByRole("button", { name: "确认保存" }).click();
   await expect(dialog).toBeHidden();
+  await expect(page.getByText(/定时安排已更新，任务仍处于暂停状态/)).toBeVisible();
+  await expect(page.getByText("自动暂停时间已保存，任务已继续执行", { exact: true })).toHaveCount(0);
   await expect(page).toHaveURL(/\/function\/tasks\/detail\/?\?id=42/);
   await expect(page.getByText("定时安排 旧版每日 08:00 暂停（Asia/Shanghai）", { exact: true })).toBeVisible();
   expect(writes).toEqual([

@@ -201,6 +201,13 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		task.replaceWindowPolicy(policy, revision)
 	}
 	s.m.taskStateMu.Unlock()
+	var admissionErr error
+	if err == nil {
+		s.cancelTaskChat(id, agent.AbortChatPausedWithTask)
+		if !scheduled && !keepPaused {
+			_, admissionErr = s.admitTaskLocked(task, "resume", admissionWindowChange)
+		}
+	}
 	s.concMu.Unlock()
 	if errors.Is(err, db.ErrTaskRunWindowConflict) {
 		writeErr(w, http.StatusConflict, "运行窗口已被修改或任务已结束，请刷新后重试")
@@ -211,19 +218,15 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "保存运行窗口失败")
 		return
 	}
-	s.cancelTaskChat(id, agent.AbortChatPausedWithTask)
-	if scheduled || keepPaused {
-		dto := taskDTO(task, s.resolvedTaskStatus(task))
-		writeJSON(w, http.StatusOK, dto)
-		return
-	}
-	if _, err := s.admitTaskWhen(task, "resume", admissionWindowChange); err != nil {
-		log.Printf("[run-window] task %s 更新暂停时间后继续失败: %v", id, err)
-		writeErr(w, http.StatusInternalServerError, "暂停时间已保存，但任务未能继续："+err.Error())
+	if admissionErr != nil && !errors.Is(admissionErr, errIntegrityResumeRequired) {
+		log.Printf("[run-window] task %s 更新暂停时间后继续失败: %v", id, admissionErr)
+		writeErr(w, http.StatusInternalServerError, "暂停时间已保存，但任务未能继续："+admissionErr.Error())
 		return
 	}
 	dto := taskDTO(task, s.resolvedTaskStatus(task))
-	s.fillWindowDrainState(&dto, task)
+	if !scheduled && !dto.Paused {
+		s.fillWindowDrainState(&dto, task)
+	}
 	writeJSON(w, http.StatusOK, dto)
 }
 

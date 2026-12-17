@@ -116,6 +116,8 @@ func (s *Server) runningTaskCount(excludeID string) int {
 
 type taskAdmissionSource uint8
 
+var errIntegrityResumeRequired = errors.New("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+
 const (
 	admissionDefault taskAdmissionSource = iota
 	admissionExplicitResume
@@ -137,6 +139,13 @@ func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
 }
 
 func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource) (queued bool, err error) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	return s.admitTaskLocked(t, mode, source)
+}
+
+// 保存定时安排和重新准入需共用同一次调度锁，避免覆盖期间已经完成处置的安全暂停。
+func (s *Server) admitTaskLocked(t *Task, mode string, source taskAdmissionSource) (queued bool, err error) {
 	requirePaused := source != admissionDefault
 	if t == nil {
 		return false, fmt.Errorf("task not found")
@@ -144,8 +153,6 @@ func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource)
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
@@ -167,11 +174,14 @@ func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource)
 		return false, fmt.Errorf("任务正在停止或已停止")
 	}
 	if t.integrityInProgress.Load() > 0 {
+		if source == admissionWindowChange {
+			return false, errIntegrityResumeRequired
+		}
 		return false, fmt.Errorf("安全事件导致的暂停尚未保存，请重试暂停后再继续")
 	}
 	pendingIntegrityRelease := s.engine.integrityPausePending(t.ID)
-	if pendingIntegrityRelease && !requirePaused {
-		return false, fmt.Errorf("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+	if pendingIntegrityRelease && source != admissionExplicitResume {
+		return false, errIntegrityResumeRequired
 	}
 	if t.AntiHoneypotEnabled && lifecycle.Paused {
 		taskID, err := strconv.ParseInt(t.ID, 10, 64)
@@ -185,15 +195,15 @@ func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource)
 			return false, fmt.Errorf("读取 Runner 完整性回收状态失败: %w", queryErr)
 		}
 		pendingIntegrityRelease = pendingIntegrityRelease || persistedPending
-		if persistedPending && !requirePaused {
-			return false, fmt.Errorf("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+		if persistedPending && source != admissionExplicitResume {
+			return false, errIntegrityResumeRequired
 		}
 	}
 	if t.AntiHoneypotEnabled && lifecycle.Paused && !requirePaused {
 		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
 	}
 	if lifecycle.Paused {
-		// 保存定时安排后会重新获取调度锁，期间可能刚收到计量失败的结果。
+		// 只有用户明确继续才能解除计量异常导致的暂停。
 		if source != admissionExplicitResume && lifecycle.needsTokenUsageReview() {
 			return false, errTaskTokenUsageUnavailable
 		}

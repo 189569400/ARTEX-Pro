@@ -298,15 +298,15 @@ function RunWindowDialog({
       if (updated.id === currentTaskId) {
         onCurrentTaskSaved?.(updated);
       }
-      toast.success(
-        updated.run_window_status === "scheduled"
-          ? "定时任务已保存，等待自动启动"
-          : updated.queued
-            ? "定时任务已保存，任务已加入执行队列"
-            : enabled
-              ? "自动暂停时间已保存，任务已继续执行"
-              : "定时限制已移除，任务已继续执行",
-      );
+      if (updated.paused) {
+        toast.success("定时安排已更新，任务仍处于暂停状态。请核对暂停原因后再继续。");
+      } else if (updated.run_window_status === "scheduled") {
+        toast.success("定时任务已保存，等待自动启动");
+      } else if (updated.queued) {
+        toast.success("定时任务已保存，任务已加入执行队列");
+      } else {
+        toast.success(enabled ? "自动暂停时间已保存，任务已继续执行" : "定时限制已移除，任务已继续执行");
+      }
       onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "保存运行窗口失败");

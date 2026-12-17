@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -310,6 +311,75 @@ func TestTaskRunWindowHTTPDoesNotApplyStaleEdit(t *testing.T) {
 	}
 	if window := task.windowSnapshot(); window.revision != 1 || window.policy == nil || task.lifecycleSnapshot().Paused {
 		t.Fatalf("stale edit changed runtime: %+v", window)
+	}
+}
+
+func TestTaskRunWindowKeepsIntegrityPausePostgresIntegration(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	for _, source := range []string{"memory", "database", "in_progress"} {
+		t.Run(source, func(t *testing.T) {
+			row, err := pg.CreateTaskWithOptions("隔离任务", "验证暂停", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := pg.DeleteTask(row.ID); err != nil {
+					t.Errorf("清理隔离测试任务失败: %v", err)
+				}
+			})
+			task := taskFromPG(row, pg.Exploration(row.ExplorationID), nil)
+			m := &Manager{pg: pg, tasks: map[string]*Task{task.ID: task}}
+			s := newAdmissionTestServer(t, m, nil)
+			defer s.Close()
+			closeCalls := 0
+			unconfirmed := errors.New("测试回收未确认")
+			s.engine.SetRunnerTaskCloserWithCause(func(int64, string) error {
+				closeCalls++
+				return unconfirmed
+			})
+			// 取消旧会话发生在窗口保存后、恢复前，借此确定性地模拟同时到达的安全事件。
+			s.chatCancel[task.ID] = func(error) {
+				delete(s.chatCancel, task.ID)
+				switch source {
+				case "in_progress":
+					task.integrityInProgress.Add(1)
+					return
+				case "memory":
+					s.engine.pendingIntegrityPause.Store(task.ID, true)
+					return
+				}
+				if _, err := pg.AppendTaskSecurityEventContext(t.Context(), db.TaskSecurityEventInput{
+					TaskID: row.ID, Source: "worker_runner", EventType: db.SecurityEventRunnerIntegrity,
+					Severity: "critical", Detail: "classification=fixture",
+				}); err != nil {
+					t.Errorf("写入测试事件失败: %v", err)
+				}
+			}
+			req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"revision":0,"window":null}`))
+			req.SetPathValue("id", task.ID)
+			res := httptest.NewRecorder()
+			s.updateTaskRunWindow(res, req)
+			if closeCalls != 0 {
+				t.Fatalf("修改定时安排触发了 %d 次回收确认", closeCalls)
+			}
+			var dto TaskDTO
+			if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &dto) != nil || !dto.Paused || dto.Queued {
+				t.Fatalf("窗口保存后应返回暂停状态，HTTP %d", res.Code)
+			}
+			stored, err := pg.GetTask(row.ID)
+			if err != nil || stored == nil || !stored.Paused || stored.Queued || stored.RunWindowRevision != 1 || !s.engine.IsPaused(task.ID) {
+				t.Fatalf("定时安排应保存且任务保持暂停: %v", err)
+			}
+			if source == "in_progress" {
+				if _, err := s.admitPausedTask(task); err == nil || closeCalls != 0 || !task.lifecycleSnapshot().Paused {
+					t.Fatalf("事件仍在处理时，明确继续也必须被拒绝: calls=%d err=%v", closeCalls, err)
+				}
+				return
+			}
+			if _, err := s.admitPausedTask(task); !errors.Is(err, unconfirmed) || closeCalls != 1 || !task.lifecycleSnapshot().Paused {
+				t.Fatalf("仅明确继续可尝试回收，确认失败应保留暂停: calls=%d err=%v", closeCalls, err)
+			}
+		})
 	}
 }
 
