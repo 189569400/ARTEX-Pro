@@ -31,6 +31,57 @@ func lifecycleRequest(t *testing.T, ctx context.Context, signer *runner.Signer, 
 	return httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(body))
 }
 
+type changingResumeResolver struct {
+	*lifecycleResolver
+	afterResume string
+	lookupErr   error
+}
+
+func (f *changingResumeResolver) Lookup(ctx context.Context, taskID int64) (string, bool, error) {
+	if f.state.Paused {
+		return f.fakeResolver.Lookup(ctx, taskID)
+	}
+	return f.afterResume, f.afterResume != "", f.lookupErr
+}
+
+func TestSandboxGatewayRejectsChangedEndpointAfterUnfreeze(t *testing.T) {
+	receiver := httptest.NewServer(http.NotFoundHandler())
+	defer receiver.Close()
+	for _, tc := range []struct {
+		name string
+		next string
+		err  error
+	}{
+		{"changed", receiver.URL + "/changed", nil},
+		{"missing", "", nil},
+		{"unconfirmed", "", errors.New("模拟容器身份核对失败")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			resolver := &changingResumeResolver{
+				lifecycleResolver: &lifecycleResolver{
+					fakeResolver: &fakeResolver{endpoint: receiver.URL},
+					state:        taskRunnerContainerState{Exists: true, Running: true, Paused: true},
+					events:       &events,
+				},
+				afterResume: tc.next, lookupErr: tc.err,
+			}
+			signer, gateway := newSandboxServer(t, resolver)
+			forwarded := false
+			gateway.http.Transport = artifactResponseTransport(func(*http.Request) (*http.Response, error) {
+				forwarded = true
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			})
+			response := httptest.NewRecorder()
+			gateway.ServeHTTP(response, lifecycleRequest(t, t.Context(), signer, false))
+			if forwarded || response.Code != http.StatusBadGateway || !resolver.state.Paused ||
+				len(events) != 2 || events[0] != "docker-resume" || events[1] != "docker-pause" {
+				t.Fatalf("解冻后地址失效应拒绝转发并重新冻结，转发=%v 状态码=%d 操作=%v", forwarded, response.Code, events)
+			}
+		})
+	}
+}
+
 func TestSandboxGatewayOverlappingLifecycleRequests(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

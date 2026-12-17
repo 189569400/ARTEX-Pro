@@ -53,11 +53,11 @@ func (f *taskRunnerDockerFixture) Run(ctx context.Context, name string, args ...
 		if f.runnerID == "" {
 			return []byte("No such container"), errors.New("not found")
 		}
-		if args[3] == pausedRunnerFormat {
+		if args[3] == runnerBindingFormat {
 			if f.runnerStateUnavailable || f.network.info == nil || args[4] != f.runnerName {
 				return nil, errors.New("Docker state unavailable")
 			}
-			return renderPausedRunnerInspection(f.taskID, f.runnerID, f.runnerPaused, f.network.info.Name, f.network.info.ID, f.runnerIP)
+			return renderRunnerInspection(f.taskID, f.runnerID, f.runnerPaused, f.network.info.Name, f.network.info.ID, f.runnerIP)
 		}
 		if args[3] == taskContainerOwnershipFormat {
 			if args[4] != f.runnerName {

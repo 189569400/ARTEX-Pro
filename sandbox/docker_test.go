@@ -478,8 +478,8 @@ func TestDockerSupervisorReconcilesPausedSharedNetworkRunner(t *testing.T) {
 			return []byte(runnerID + "|paused|42\n"), nil
 		case "container":
 			switch args[3] {
-			case pausedRunnerFormat:
-				return renderPausedRunnerInspection(42, runnerID, true, testConfig().Network, strings.Repeat("b", 64), "192.0.2.42")
+			case runnerBindingFormat:
+				return renderRunnerInspection(42, runnerID, true, testConfig().Network, strings.Repeat("b", 64), "192.0.2.42")
 			case taskContainerOwnershipFormat:
 				return []byte(runnerID + "|worker-runner|artex-supervisor|42"), nil
 			case `{{.State.Running}}|{{.State.Paused}}`:
@@ -734,13 +734,8 @@ func TestDockerSupervisorRegistersPrivateRunnerIPWithEgressGateway(t *testing.T)
 
 func TestDockerSupervisorReRegistersCachedRunnerAfterEgressRestart(t *testing.T) {
 	t.Parallel()
-	egress := &recordingEgressAdmin{}
-	supervisor, err := newDockerSupervisorWithEgress(testConfig(), &fakeCommandRunner{}, egress)
-	if err != nil {
-		t.Fatal(err)
-	}
+	supervisor, egress, _ := newSharedRunnerCache(t)
 	endpoint := "http://192.0.2.12:8790"
-	supervisor.endpoints[42] = endpoint
 
 	got, err := supervisor.Ensure(context.Background(), 42)
 	if err != nil {
@@ -764,13 +759,7 @@ func TestDockerSupervisorReRegistersCachedRunnerAfterEgressRestart(t *testing.T)
 
 func TestDockerSupervisorReconcilesEgressRegistrationsForActiveRunners(t *testing.T) {
 	t.Parallel()
-	egress := &recordingEgressAdmin{}
-	supervisor, err := newDockerSupervisorWithEgress(testConfig(), &fakeCommandRunner{}, egress)
-	if err != nil {
-		t.Fatal(err)
-	}
-	supervisor.endpoints[42] = "http://192.0.2.12:8790"
-	supervisor.endpoints[43] = "http://192.0.2.13:8790"
+	supervisor, egress, _ := newSharedRunnerCache(t)
 	supervisor.pendingCleanup[43] = runner.TaskDestructionCauseClosed
 
 	if err := supervisor.ReconcileEgressRegistrations(context.Background()); err != nil {

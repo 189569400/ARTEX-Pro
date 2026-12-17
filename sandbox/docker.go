@@ -278,7 +278,7 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("list orphaned task sandboxes: %w", err)
 	}
 	var orphans []string
-	var paused []pausedTaskRunner
+	var paused []taskRunnerBinding
 	for _, entry := range strings.Fields(string(output)) {
 		fields := strings.Split(entry, "|")
 		if len(fields) != 3 || !validDockerID(fields[0]) || fields[1] == "" {
@@ -306,7 +306,7 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 				if err := s.verifyNetwork(ctx, s.cfg.Network); err != nil {
 					return err
 				}
-				paused = append(paused, pausedTaskRunner{taskID: taskID, containerID: id, endpoint: endpoint})
+				paused = append(paused, taskRunnerBinding{taskID: taskID, containerID: id, endpoint: endpoint})
 				continue
 			}
 		}
@@ -692,14 +692,14 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-type pausedTaskRunner struct {
+type taskRunnerBinding struct {
 	taskID      int64
 	containerID string
 	endpoint    string
 	network     *taskNetwork
 }
 
-func pausedTaskIDs(runners []pausedTaskRunner) map[int64]struct{} {
+func pausedTaskIDs(runners []taskRunnerBinding) map[int64]struct{} {
 	ids := make(map[int64]struct{}, len(runners))
 	for _, taskRunner := range runners {
 		ids[taskRunner.taskID] = struct{}{}
@@ -707,7 +707,7 @@ func pausedTaskIDs(runners []pausedTaskRunner) map[int64]struct{} {
 	return ids
 }
 
-func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners []pausedTaskRunner) error {
+func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners []taskRunnerBinding) error {
 	// 清理遗留资源和网关登记都可能耗时，登记前和发布路由前分别核对。
 	if err := s.verifyPausedRunners(ctx, runners); err != nil {
 		return err
@@ -943,7 +943,10 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 		s.desiredProfiles[taskID] = *profile
 	}
 	if endpoint := s.endpoints[taskID]; endpoint != "" {
-		if profile != nil {
+		if err := s.verifyCachedRunnerLocked(ctx, taskID); err != nil {
+			return "", err
+		}
+		if profile != nil && s.profiles[taskID] != *profile {
 			if err := s.applySandboxProfileLocked(ctx, taskID, *profile); err != nil {
 				return "", err
 			}
@@ -1197,16 +1200,21 @@ func parseDockerBytes(value string) (uint64, bool) {
 	return uint64(number * multiplier), true
 }
 
-// Lookup returns a known in-memory task endpoint without creating a new
-// container. Revoke/close requests must never resurrect a completed task.
-func (s *DockerSupervisor) Lookup(_ context.Context, taskID int64) (string, bool, error) {
-	if s == nil {
+// 控制请求只能复用已核实的容器，不能重新创建已结束的任务。
+func (s *DockerSupervisor) Lookup(ctx context.Context, taskID int64) (string, bool, error) {
+	if s == nil || s.command == nil || s.egress == nil {
 		return "", false, fmt.Errorf("sandbox supervisor is unavailable")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	endpoint := s.endpoints[taskID]
-	return endpoint, endpoint != "", nil
+	if s.closing || endpoint == "" || s.pendingCleanup[taskID] != "" {
+		return "", false, nil
+	}
+	if err := s.verifyCachedRunnerLocked(ctx, taskID); err != nil {
+		return "", false, err
+	}
+	return endpoint, true, nil
 }
 
 func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64, profile *runner.SandboxProfile) (Sandbox, error) {
@@ -1454,13 +1462,35 @@ func (s *DockerSupervisor) ReconcileEgressRegistrations(ctx context.Context) err
 	if s.closing {
 		return nil
 	}
-	var failures []error
-	for taskID, endpoint := range s.endpoints {
+	bindings := make([]taskRunnerBinding, 0, len(s.endpoints))
+	for taskID := range s.endpoints {
 		if _, pending := s.pendingCleanup[taskID]; pending {
 			continue
 		}
-		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
-			failures = append(failures, fmt.Errorf("restore egress registration for task %d: %w", taskID, err))
+		bindings = append(bindings, s.cachedRunnerBindingLocked(taskID))
+	}
+	var failures []error
+	// 地址可能已重新分配。批量核验失败时先撤销失效登记，再登记已确认的容器。
+	if len(bindings) == 1 || s.verifyRunnerBindings(ctx, bindings, false) != nil {
+		verified := bindings[:0]
+		for _, binding := range bindings {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(failures, err)...)
+			}
+			if err := s.verifyCachedRunnerLocked(ctx, binding.taskID); err != nil {
+				failures = append(failures, fmt.Errorf("verify task %d before egress registration: %w", binding.taskID, err))
+				continue
+			}
+			verified = append(verified, binding)
+		}
+		bindings = verified
+	}
+	for _, binding := range bindings {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if err := s.registerEgressLocked(ctx, binding.taskID, binding.endpoint); err != nil {
+			failures = append(failures, fmt.Errorf("restore egress registration for task %d: %w", binding.taskID, err))
 		}
 	}
 	return errors.Join(failures...)

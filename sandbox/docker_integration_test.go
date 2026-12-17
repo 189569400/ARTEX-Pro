@@ -15,6 +15,19 @@ import (
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
+// 实际容器禁用网络。仅将控制请求的应答交给本机接收端，冻结和解冻仍走 Docker。
+type offlineFreezeResolver struct {
+	*DockerSupervisor
+	receiver string
+}
+
+func (r offlineFreezeResolver) Lookup(ctx context.Context, taskID int64) (string, bool, error) {
+	if taskID != 42 || ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	return r.receiver, true, nil
+}
+
 func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 	image := strings.TrimSpace(os.Getenv("ARTEX_TEST_DOCKER_IMAGE"))
 	if image == "" {
@@ -64,11 +77,11 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 	}
 	check(true)
 	// 无网络容器能提供真实冻结状态，但不能作为带网络的旧任务恢复。
-	inspection, err := docker.Run(ctx, "docker", "container", "inspect", "--format", pausedRunnerFormat, name)
+	inspection, err := docker.Run(ctx, "docker", "container", "inspect", "--format", runnerBindingFormat, name)
 	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(inspection)), id+"|worker-runner|"+cfg.Instance+"|42|true|true|none|") {
 		t.Fatalf("重启复查无法确认测试容器的身份和冻结状态: %v", err)
 	}
-	if err := supervisor.verifyPausedRunners(ctx, []pausedTaskRunner{{taskID: 42, containerID: id}}); err == nil {
+	if err := supervisor.verifyPausedRunners(ctx, []taskRunnerBinding{{taskID: 42, containerID: id}}); err == nil {
 		t.Fatal("不应接受缺少任务网络的旧容器")
 	}
 	// 本机接收端只负责在 Docker 已解冻后取消请求，容器始终无网络且只运行 sleep。
@@ -82,8 +95,12 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer backend.Close()
+	supervisor.knownContainers[42] = id
 	supervisor.endpoints[42] = backend.URL
-	signer, gateway := newSandboxServer(t, supervisor)
+	if got, found, err := supervisor.Lookup(ctx, 42); err == nil || found || got != "" {
+		t.Fatal("真实容器未连接任务网络，不能将本机接收端当成容器地址")
+	}
+	signer, gateway := newSandboxServer(t, offlineFreezeResolver{DockerSupervisor: supervisor, receiver: backend.URL})
 	response := httptest.NewRecorder()
 	gateway.ServeHTTP(response, lifecycleRequest(t, requestCtx, signer, false))
 	if response.Code < 400 || !sawRunning.Load() {

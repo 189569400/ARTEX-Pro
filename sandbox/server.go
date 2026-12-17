@@ -470,6 +470,14 @@ func (s *Server) controlTaskRunner(w http.ResponseWriter, r *http.Request, claim
 		}
 		return
 	}
+	// Docker 解冻期间容器或地址可能已变化，不能把恢复请求交给另一实例。
+	current, found, err := s.resolver.Lookup(r.Context(), claim.TaskID)
+	if err != nil || !found || current != endpoint {
+		if freeze() {
+			http.Error(w, "task Runner endpoint could not be confirmed after resume", http.StatusBadGateway)
+		}
+		return
+	}
 	forwarded := httptest.NewRecorder()
 	status := s.forward(forwarded, r, endpoint, body)
 	if status != http.StatusNoContent || r.Context().Err() != nil {

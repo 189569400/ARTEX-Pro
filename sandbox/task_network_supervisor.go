@@ -93,7 +93,7 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 		return fmt.Errorf("list orphan task runners: %w", err)
 	}
 	var orphans []string
-	var paused []pausedTaskRunner
+	var paused []taskRunnerBinding
 	preservedTaskIDs := make(map[int64]struct{})
 	for _, entry := range strings.Fields(string(output)) {
 		parts := strings.Split(entry, "|")
@@ -127,7 +127,7 @@ func (s *DockerSupervisor) reconcileTaskNetworks(ctx context.Context) error {
 					if err := s.verifyTaskNetworkRunner(ctx, taskID, network, id, endpoint); err != nil {
 						return fmt.Errorf("recover paused task %d sandbox: %w", taskID, err)
 					}
-					paused = append(paused, pausedTaskRunner{taskID: taskID, containerID: id, endpoint: endpoint, network: &network})
+					paused = append(paused, taskRunnerBinding{taskID: taskID, containerID: id, endpoint: endpoint, network: &network})
 					preservedTaskIDs[taskID] = struct{}{}
 					continue
 				}

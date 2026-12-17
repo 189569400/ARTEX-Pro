@@ -11,8 +11,8 @@ import (
 	"text/template"
 )
 
-func renderPausedRunnerInspection(taskID int64, id string, paused bool, network, networkID, ip string) ([]byte, error) {
-	format, err := template.New("inspect").Option("missingkey=error").Parse(pausedRunnerFormat)
+func renderRunnerInspection(taskID int64, id string, paused bool, network, networkID, ip string) ([]byte, error) {
+	format, err := template.New("inspect").Option("missingkey=error").Parse(runnerBindingFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -65,18 +65,18 @@ func (g *recoveryGateway) UnregisterAndClose(ctx context.Context, taskID int64) 
 	return nil
 }
 
-func pausedRecoveryBatch(t *testing.T) ([]pausedTaskRunner, []string) {
+func pausedRecoveryBatch(t *testing.T) ([]taskRunnerBinding, []string) {
 	t.Helper()
-	var runners []pausedTaskRunner
+	var runners []taskRunnerBinding
 	var rows []string
 	for _, taskID := range []int64{42, 43, 44} {
 		containerID := fmt.Sprintf("%064x", taskID)
 		ip := "192.0.2." + strconv.FormatInt(taskID, 10)
-		row, err := renderPausedRunnerInspection(taskID, containerID, true, testConfig().Network, strings.Repeat("e", 64), ip)
+		row, err := renderRunnerInspection(taskID, containerID, true, testConfig().Network, strings.Repeat("e", 64), ip)
 		if err != nil {
 			t.Fatal(err)
 		}
-		runners = append(runners, pausedTaskRunner{taskID: taskID, containerID: containerID, endpoint: "http://" + ip + ":" + runnerPort})
+		runners = append(runners, taskRunnerBinding{taskID: taskID, containerID: containerID, endpoint: "http://" + ip + ":" + runnerPort})
 		rows = append(rows, string(row))
 	}
 	return runners, rows
