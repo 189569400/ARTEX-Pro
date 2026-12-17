@@ -569,6 +569,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_limit BIGINT NOT NULL DEFAULT 0
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_pause_kind TEXT NOT NULL DEFAULT '';
 -- 用量记录和暂停通知分两次提交，重启时仍要识别前一次未完成的核量。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_usage_review_pending BOOLEAN NOT NULL DEFAULT false;
+-- 仅在通知和补发表同时不可写时暂存快照。调额后再次触顶不能覆盖旧记录。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_pause_notices JSONB;
+CREATE INDEX IF NOT EXISTS idx_tasks_token_pause_notices ON tasks(id) WHERE token_pause_notices IS NOT NULL;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、

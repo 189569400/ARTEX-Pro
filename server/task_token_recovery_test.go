@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,6 +110,102 @@ func TestTaskTokenPauseRecoversAfterWriteFailure(t *testing.T) {
 				t.Fatalf("本地接收端应收到一条补发通知，实际 %d 条", got)
 			}
 		})
+	}
+}
+
+func TestTaskTokenPauseNotificationAfterConcurrentCallbacks(t *testing.T) {
+	for _, when := range []string{"direct", "while_archived", "after_restore"} {
+		t.Run(when, func(t *testing.T) {
+			testConcurrentTokenPauseDelivery(t, when)
+		})
+	}
+}
+
+func testConcurrentTokenPauseDelivery(t *testing.T, when string) {
+	s, task := newTokenPauseFixture(t)
+	pg := s.m.pg
+	id := mustTaskID(t, task.ID)
+	hook, channel := tokenRecoveryChannel(t, pg, id)
+	if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: task.ID, ExplorationID: task.ExpID,
+		InputTokens: 3, OutputTokens: 2, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	// 故障只作用于当前连接。任务和用量仍写入测试库，通知的两个写入路径均被拒绝。
+	poolSize := pg.Stats().MaxOpenConnections
+	pg.SetMaxOpenConns(1)
+	if _, err := pg.Exec(`CREATE TEMP TABLE notification_events
+		(LIKE public.notification_events INCLUDING DEFAULTS, CHECK (false));
+		CREATE TEMP TABLE pending_token_pause_notifications
+		(LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS, CHECK (false))`); err != nil {
+		t.Fatal(err)
+	}
+	var callbacks sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		callbacks.Go(func() {
+			<-start
+			s.taskTokenUsageRecorded(task.ID, nil)
+		})
+	}
+	close(start)
+	callbacks.Wait()
+	checkPaused := func() {
+		t.Helper()
+		state := task.lifecycleSnapshot()
+		stored, err := pg.GetTask(id)
+		if err != nil || stored == nil || !stored.Paused || stored.Queued || stored.TokenPauseKind != "token_limit_reached" ||
+			!state.Paused || state.Queued || state.TokenPauseKind != stored.TokenPauseKind {
+			t.Fatalf("触顶后内存和数据库均应保持暂停且不排队: %v", err)
+		}
+	}
+	checkPaused()
+	fixture := &notifyFixture{pg: pg, n: newNotifier(s)}
+	fixture.deliver(t, channel, "")
+	if hook.count() != 0 {
+		t.Fatal("通知表仍不可写时不应绕过持久化直接发送")
+	}
+	// 归档还原在证据事务中另取连接更新进度，故障注入结束后须恢复原连接池。
+	pg.SetMaxIdleConns(0)
+	pg.SetMaxOpenConns(poolSize)
+	pg.SetMaxIdleConns(poolSize)
+	if when != "direct" {
+		job, err := pg.QueueTaskArchive(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if when == "while_archived" {
+			fixture.n = newNotifier(s)
+			fixture.deliver(t, channel, "")
+			if hook.count() != 1 {
+				t.Fatal("任务归档期间也应补发一次暂停通知")
+			}
+		}
+		if _, err := pg.QueueTaskArchiveRestore(job.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		loaded, ok := s.m.Task(task.ID)
+		if !ok {
+			t.Fatal("归档还原没有恢复原任务")
+		}
+		task = loaded
+	}
+	for range 3 {
+		fixture.n = newNotifier(s)
+		fixture.deliver(t, channel, "")
+	}
+	checkPaused()
+	if got := hook.count(); got != 1 {
+		t.Fatalf("同一次触顶的多个回调应只发送一条通知，实际 %d 条", got)
+	}
+	body, err := json.Marshal(hook.last(t))
+	if err != nil || !strings.Contains(string(body), "达到设置上限 0.000005M") {
+		t.Fatalf("接收端没有收到本轮触顶额度: %v", err)
 	}
 }
 

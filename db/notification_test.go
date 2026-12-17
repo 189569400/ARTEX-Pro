@@ -206,6 +206,14 @@ func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
 }
 
 func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
+	for _, fault := range []string{"event", "event_and_pending", "ignored_insert", "ignored_replay"} {
+		t.Run(fault, func(t *testing.T) {
+			testTokenPauseNotificationRecovery(t, fault)
+		})
+	}
+}
+
+func testTokenPauseNotificationRecovery(t *testing.T, fault string) {
 	d := notifyTestDB(t)
 	ctx := t.Context()
 	task, err := d.CreateTaskWithOptions("暂停通知故障", "验证补发", TaskCreateOptions{TokenLimit: 5})
@@ -213,7 +221,7 @@ func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := d.Exec(`DELETE FROM pending_token_pause_notifications WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
+		if _, err := d.Exec(`DELETE FROM public.pending_token_pause_notifications WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
 			t.Errorf("清理测试补发记录失败: %v", err)
 		}
 		if _, err := d.Exec(`DELETE FROM public.notification_events WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
@@ -234,6 +242,23 @@ func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
 		(LIKE public.notification_events INCLUDING DEFAULTS, CHECK (false))`); err != nil {
 		t.Fatal(err)
 	}
+	taskFallback := fault == "event_and_pending" || fault == "ignored_insert"
+	if taskFallback {
+		if _, err := d.Exec(`CREATE TEMP TABLE pending_token_pause_notifications
+			(LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS, CHECK (false))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fault == "ignored_insert" {
+		if _, err := d.Exec(`CREATE FUNCTION pg_temp.skip_notice() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RETURN NULL; END $$;
+			CREATE TRIGGER skip_event BEFORE INSERT ON pg_temp.notification_events
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_notice();
+			CREATE TRIGGER skip_pending BEFORE INSERT ON pg_temp.pending_token_pause_notifications
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_notice()`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, limit := range []int64{5, 8} {
 		if limit > 5 {
 			if changed, err := d.RaisePausedTaskTokenLimit(ctx, task.ID, 5, limit); err != nil || !changed {
@@ -250,6 +275,14 @@ func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
 	if err != nil || stored == nil || !stored.Paused || stored.TokenPauseKind != "token_limit_reached" {
 		t.Fatalf("通知故障不能影响暂停: %v", err)
 	}
+	if fault == "ignored_replay" {
+		if _, err := d.Exec(`CREATE FUNCTION pg_temp.skip_replay() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RETURN NULL; END $$;
+			CREATE TRIGGER skip_replay BEFORE INSERT ON pg_temp.notification_events
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_replay()`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 10); err != nil {
 		t.Fatalf("补发仍失败时不应阻止正常分派: %v", err)
 	}
@@ -261,7 +294,21 @@ func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
 			t.Fatalf("待补发条数=%d，期望 %d，错误=%v", got, want, err)
 		}
 	}
-	checkPending(d, 2)
+	checkTaskNotices := func(conn *DB, want int) {
+		t.Helper()
+		var got int
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(jsonb_array_length(token_pause_notices), 0)
+			FROM tasks WHERE id=$1`, task.ID).Scan(&got); err != nil || got != want {
+			t.Fatalf("任务暂存通知=%d，期望 %d，错误=%v", got, want, err)
+		}
+	}
+	if taskFallback {
+		checkPending(d, 0)
+		checkTaskNotices(d, 2)
+	} else {
+		checkPending(d, 2)
+		checkTaskNotices(d, 0)
+	}
 	// 使用新连接模拟重启，重放不能依赖进程内队列或当前额度。
 	restarted := notifyTestDB(t)
 	results := make(chan error, 4)
@@ -280,6 +327,7 @@ func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPending(restarted, 0)
+	checkTaskNotices(restarted, 0)
 	var events, deliveries, summaries int
 	if err := restarted.QueryRowContext(ctx, `SELECT count(DISTINCT e.id), count(d.id), count(DISTINCT e.snapshot->>'summary')
 		FROM notification_events e LEFT JOIN notification_deliveries d ON d.event_id=e.id AND d.channel_id=$1

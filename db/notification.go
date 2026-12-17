@@ -264,7 +264,16 @@ func writeTaskNotificationTx(ctx context.Context, tx *sql.Tx, taskID int64, stat
 		log.Printf("[notify] 建立任务推送保存点失败 task=%d: %v", taskID, err)
 		return false
 	}
-	_, writeErr := tx.ExecContext(ctx, statement, args...)
+	result, writeErr := tx.ExecContext(ctx, statement, args...)
+	if writeErr == nil {
+		// 触发器可以跳过写入且不返回 SQL 错误，不能据此认定通知已经保存。
+		affected, err := result.RowsAffected()
+		if err != nil {
+			writeErr = err
+		} else if affected != 1 {
+			writeErr = fmt.Errorf("任务通知写入影响了 %d 行", affected)
+		}
+	}
 	if writeErr != nil {
 		log.Printf("[notify] 写入任务推送事件失败 task=%d: %v", taskID, writeErr)
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT task_notify_event`); rbErr != nil {
@@ -443,13 +452,76 @@ func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int
 			log.Printf("[notify] 序列化 Token 暂停补发记录失败 task=%d: %v", taskID, err)
 		} else if !writeTaskNotificationTx(ctx, tx, taskID,
 			`INSERT INTO pending_token_pause_notifications(snapshot) VALUES($1)`, string(raw)) {
-			log.Printf("[notify] Token 暂停通知及补发记录均未保存 task=%d", taskID)
+			// 暂停行已经锁定。通知表故障时仍随本次暂停提交，避免重启后丢失原额度。
+			if !writeTaskNotificationTx(ctx, tx, taskID, `UPDATE tasks
+				SET token_pause_notices=COALESCE(token_pause_notices, '[]'::jsonb) ||
+					jsonb_build_array(jsonb_build_object('snapshot', $2::jsonb, 'created_at', now()))
+				WHERE id=$1`, taskID, string(raw)) {
+				log.Printf("[notify] Token 暂停通知无法暂存 task=%d", taskID)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, err
 	}
 	return queueMode, true, nil
+}
+
+// 每次只取同一任务最早的快照，避免一次恢复占满所有分派名额。
+const takeTaskPauseNotices = `WITH batch AS (
+	SELECT id, token_pause_notices->0 AS notice FROM tasks
+	WHERE token_pause_notices IS NOT NULL ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1
+)
+UPDATE tasks t SET token_pause_notices=NULLIF(t.token_pause_notices - 0, '[]'::jsonb)
+FROM batch WHERE t.id=batch.id
+RETURNING t.id, batch.notice->'snapshot' AS snapshot, (batch.notice->>'created_at')::timestamptz AS created_at`
+
+const takePendingPauseNotices = `WITH batch AS (
+	SELECT id FROM pending_token_pause_notifications ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1
+)
+DELETE FROM pending_token_pause_notifications p USING batch
+WHERE p.id=batch.id RETURNING p.id, p.snapshot, p.created_at`
+
+// 两个来源独立提交。任一表仍不可用时，另一来源和普通分派都能继续工作。
+func (d *DB) replayTokenPauseNotices(ctx context.Context, limit int, takeSQL string) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // 提交成功后是 no-op
+	var taken, inserted int
+	err = tx.QueryRowContext(ctx, `WITH moved AS (`+takeSQL+`), saved AS (
+		INSERT INTO notification_events(kind, snapshot, created_at)
+		SELECT $2, snapshot, created_at FROM moved ORDER BY id RETURNING id
+	) SELECT (SELECT count(*) FROM moved), (SELECT count(*) FROM saved)`,
+		limit, notify.EventTaskLLMError).Scan(&taken, &inserted)
+	if err != nil {
+		return err
+	}
+	if taken != inserted {
+		return fmt.Errorf("领取 %d 条 Token 暂停通知，只写入 %d 条", taken, inserted)
+	}
+	return tx.Commit()
+}
+
+func (d *DB) retryTokenPauseNotices(ctx context.Context, limit int) {
+	// 大部分轮询没有故障积压。一次索引查询即可跳过两个恢复事务。
+	var pending, onTask bool
+	if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_token_pause_notifications),
+		EXISTS(SELECT 1 FROM tasks WHERE token_pause_notices IS NOT NULL)`).Scan(&pending, &onTask); err != nil {
+		log.Printf("[notify] 查询 Token 暂停通知积压失败，分别检查两个来源: %v", err)
+		pending, onTask = true, true
+	}
+	if pending {
+		if err := d.replayTokenPauseNotices(ctx, limit, takePendingPauseNotices); err != nil {
+			log.Printf("[notify] 补发 Token 暂停通知失败，下轮重试: %v", err)
+		}
+	}
+	if onTask {
+		if err := d.replayTokenPauseNotices(ctx, limit, takeTaskPauseNotices); err != nil {
+			log.Printf("[notify] 恢复任务暂存的 Token 暂停通知失败，下轮重试: %v", err)
+		}
+	}
 }
 
 // FanOutPendingEvents 把尚未分派的漏洞事件按当前启用的渠道展开成投递任务，
@@ -469,17 +541,7 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	if limit <= 0 {
 		limit = 200
 	}
-	// 原子移交避免并发重复。补发失败时单独回滚，已有通知仍能正常分派。
-	if _, err := d.ExecContext(ctx, `WITH batch AS (
-		SELECT id FROM pending_token_pause_notifications ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1
-	), moved AS (
-		DELETE FROM pending_token_pause_notifications p USING batch
-		WHERE p.id=batch.id RETURNING p.id, p.snapshot, p.created_at
-	)
-	INSERT INTO notification_events(kind, snapshot, created_at)
-	SELECT $2, snapshot, created_at FROM moved ORDER BY id`, limit, notify.EventTaskLLMError); err != nil {
-		log.Printf("[notify] 补发 Token 暂停通知失败，下轮重试: %v", err)
-	}
+	d.retryTokenPauseNotices(ctx, limit)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
