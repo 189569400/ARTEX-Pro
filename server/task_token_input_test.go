@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -73,6 +74,12 @@ func TestTaskTokenLimitSchemaUpgradePostgresIntegration(t *testing.T) {
 	}
 }
 
+type budgetQueueRunner struct {
+	*dedicatedTaskRunnerLifecycleFake
+}
+
+func (*budgetQueueRunner) CheckDedicatedRunner(ctx context.Context) error { return ctx.Err() }
+
 func TestTaskTokenLimitCreationPaths(t *testing.T) {
 	if _, _, err := db.DSN(); err != nil {
 		t.Skip("requires a PostgreSQL fixture")
@@ -89,6 +96,10 @@ func TestTaskTokenLimitCreationPaths(t *testing.T) {
 	// 没有模型的合成任务只进入等待队列，避免在测试中启动实际工作。
 	s := newAdmissionTestServer(t, m, func(*Task) bool { return false })
 	defer s.Close()
+	isolated := m.AntiHoneypotEnabled()
+	if isolated {
+		s.workerCommandRunner = &budgetQueueRunner{&dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}}
+	}
 	for _, path := range []string{"api", "tool"} {
 		for _, tc := range []struct {
 			name   string
@@ -160,6 +171,9 @@ func TestTaskTokenLimitCreationPaths(t *testing.T) {
 				row, err := m.pg.GetTask(n)
 				if !ok || err != nil || row == nil || task.currentTokenLimit() != tc.want || row.TokenLimit != tc.want {
 					t.Fatalf("首次调用前应已保存 %d 个 Token 的上限，错误 %v", tc.want, err)
+				}
+				if task.AntiHoneypotEnabled != isolated || row.AntiHoneypotEnabled != isolated {
+					t.Fatal("创建任务时未保留测试库的隔离设置")
 				}
 				if tc.want == 0 {
 					return

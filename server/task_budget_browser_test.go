@@ -50,11 +50,24 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 	t.Setenv("ARTEX_PG_DSN", dsn)
 	t.Setenv("ARTEX_BUNDLED_MCP_DEFAULTS", "false")
 	t.Setenv(notify.AllowLocalTargetsEnv, "1")
+	var options ServerOptions
+	var sandboxRunner *budgetDockerRunner
+	if *budgetDockerImage != "" {
+		sandboxRunner = newBudgetDockerRunner(t, *budgetDockerImage)
+		options.WorkerCommandRunner = sandboxRunner
+	}
 	var calls atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/chat/completions") || calls.Add(1) != 1 {
 			http.Error(w, "unexpected inference request", http.StatusBadRequest)
 			return
+		}
+		if sandboxRunner != nil {
+			if err := sandboxRunner.startBeforeUsage(t, r.Context()); err != nil {
+				t.Errorf("首笔计量前启动验收容器失败: %v", err)
+				http.Error(w, "fixture unavailable", http.StatusBadRequest)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]string{
@@ -78,12 +91,6 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 	}
 	if err := m.pg.SetActiveProfile(profile); err != nil {
 		t.Fatal(err)
-	}
-	var options ServerOptions
-	var sandboxRunner *budgetDockerRunner
-	if *budgetDockerImage != "" {
-		sandboxRunner = newBudgetDockerRunner(t, *budgetDockerImage)
-		options.WorkerCommandRunner = sandboxRunner
 	}
 	s := NewWithOptions(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir(), options)
 	defer s.Close()

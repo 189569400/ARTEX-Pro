@@ -1019,9 +1019,15 @@ func TestRecordFactPreservesEvidenceWithoutRequeuingLegacyAssessment(t *testing.
 			t.Errorf("close manager: %v", err)
 		}
 	})
+	previous := m.AntiHoneypotEnabled()
 	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := m.PG().SetBool(settingAntiHoneypotEnabled, previous); err != nil {
+			t.Errorf("恢复隔离设置失败: %v", err)
+		}
+	})
 	task, err := m.CreateTask("蜜罐事实时序测试", "验证已记录证据与旧裁定保留", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

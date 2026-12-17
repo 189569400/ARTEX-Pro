@@ -54,17 +54,6 @@ func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		id := r.taskID.Load()
-		if id == 0 {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := exec.CommandContext(cleanup, "docker", "stop", "--timeout=1", r.name(id)).Run(); err != nil {
-			t.Errorf("结束验收容器失败: %v", err)
-		}
-	})
 	return r
 }
 
@@ -79,10 +68,20 @@ func (r *budgetDockerRunner) name(id int64) string {
 }
 
 func (r *budgetDockerRunner) ResumeTask(ctx context.Context, id int64) error {
-	if r.taskID.Load() != 0 {
-		return r.supervisor.Resume(ctx, id)
+	if !r.taskID.CompareAndSwap(0, id) && r.taskID.Load() != id {
+		return errors.New("验收容器只允许绑定一个任务")
 	}
-	// 首次准入时先启动容器，确保首笔计量触发的暂停不能因容器不存在而通过。
+	return r.supervisor.Resume(ctx, id)
+}
+
+func (r *budgetDockerRunner) startBeforeUsage(t *testing.T, parent context.Context) error {
+	// 冷启动耗时独立于恢复操作的 5 秒期限。模型必须等容器实际运行后才能返回用量。
+	id := r.taskID.Load()
+	if id <= 0 {
+		return errors.New("合成任务尚未通过首次准入")
+	}
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+	defer cancel()
 	task := strconv.FormatInt(id, 10)
 	if err := exec.CommandContext(ctx, "docker", "run", "--detach", "--rm", "--pull=never", "--network=none",
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
@@ -91,7 +90,13 @@ func (r *budgetDockerRunner) ResumeTask(ctx context.Context, id int64) error {
 		"--entrypoint=sleep", r.image, "120").Run(); err != nil {
 		return err
 	}
-	r.taskID.Store(id)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(cleanup, "docker", "stop", "--timeout=1", r.name(id)).Run(); err != nil {
+			t.Errorf("结束验收容器失败: %v", err)
+		}
+	})
 	state, err := r.supervisor.TaskRunnerState(ctx, id)
 	if err != nil || !state.Exists || !state.Running || state.Paused {
 		return fmt.Errorf("验收容器初始状态异常: %+v, %v", state, err)
