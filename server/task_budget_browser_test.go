@@ -104,6 +104,11 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 		}) {
 			return
 		}
+		if !t.Run("RunnerIntegrityReleaseUnconfirmed", func(t *testing.T) {
+			sandboxRunner.checkIntegrityReleaseFailure(t, s)
+		}) {
+			return
+		}
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/api/", s.Handler())

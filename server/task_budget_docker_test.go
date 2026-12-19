@@ -28,12 +28,14 @@ var budgetDockerImage = flag.String("budget-docker-image", "", "指定本地已�
 // 只接入生命周期操作，不给合成任务提供宿主机命令或文件工具。
 type budgetDockerRunner struct {
 	agent.WorkerCommandRunner
-	supervisor      *sandbox.DockerSupervisor
-	instance        string
-	image           string
-	taskID          atomic.Int64
-	closeRequestFor atomic.Int64
-	reportIntegrity func(agent.RunnerIntegritySignal)
+	supervisor        *sandbox.DockerSupervisor
+	instance          string
+	image             string
+	taskID            atomic.Int64
+	closeAttemptedFor atomic.Int64
+	closeRequestFor   atomic.Int64
+	failEgressClose   atomic.Bool
+	reportIntegrity   func(agent.RunnerIntegritySignal)
 }
 
 func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
@@ -60,6 +62,11 @@ func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
 		if id := r.taskID.Load(); id > 0 && req.Method == http.MethodDelete &&
 			req.URL.Path == "/v1/registrations/"+strconv.FormatInt(id, 10) &&
 			req.URL.Query().Get("supervisor") == r.instance && req.URL.Query().Get("close_active") == "true" {
+			r.closeAttemptedFor.Store(id)
+			if r.failEgressClose.Load() {
+				http.Error(w, "synthetic egress close failure", http.StatusServiceUnavailable)
+				return
+			}
 			r.closeRequestFor.Store(id)
 		}
 		handler.ServeHTTP(w, req)
@@ -127,6 +134,7 @@ func (r *budgetDockerRunner) startContainer(t *testing.T, parent context.Context
 		return err
 	}
 	t.Cleanup(func() {
+		defer r.taskID.CompareAndSwap(id, 0)
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		state, err := r.supervisor.TaskRunnerState(cleanup, id)
@@ -212,6 +220,69 @@ func (r *budgetDockerRunner) checkIntegrityRelease(t *testing.T, s *Server) {
 	if err != nil || len(events) != 2 || events[0].EventType != "runner_integrity_released" ||
 		events[1].EventType != "runner_rootfs_invalid" || events[1].Severity != "critical" || events[0].ID <= events[1].ID {
 		t.Fatalf("应先记录完整性异常，再确认释放，事件数 %d，错误 %v", len(events), err)
+	}
+}
+
+func (r *budgetDockerRunner) checkIntegrityReleaseFailure(t *testing.T, s *Server) {
+	t.Helper()
+	if r.reportIntegrity == nil {
+		t.Fatal("控制面未绑定 Runner 完整性事件回调")
+	}
+	task, err := s.m.CreateTask("回收失败验收", "核对暂停保护", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	if err := r.ResumeTask(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.startContainer(t, t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	work := s.engine.execContextFor(t.Context(), task.ID)
+	if !task.AntiHoneypotEnabled || task.lifecycleSnapshot().Paused || work.Err() != nil {
+		t.Fatal("异常上报前应有可执行的隔离任务")
+	}
+
+	r.failEgressClose.Store(true)
+	defer r.failEgressClose.Store(false)
+	r.reportIntegrity(agent.RunnerIntegritySignal{
+		TaskID: id, EventType: "runner_rootfs_invalid", Detail: "classification=rootfs_writable",
+	})
+	if work.Err() == nil || !s.engine.IsPaused(task.ID) {
+		t.Fatal("回收失败后任务执行上下文仍未取消")
+	}
+	stored, err := s.m.pg.GetTask(id)
+	if err != nil || stored == nil || !stored.Paused || stored.Queued {
+		t.Fatalf("回收失败后任务应保持数据库暂停状态: %v", err)
+	}
+	if r.closeAttemptedFor.Load() != id || r.closeRequestFor.Load() == id {
+		t.Fatal("未确认该任务的出口关闭请求已失败")
+	}
+	state, err := r.supervisor.TaskRunnerState(t.Context(), id)
+	if err != nil || !state.Exists || !state.Running || state.Paused {
+		t.Fatalf("模拟出口回收故障后应能观察到仍运行的测试容器: %+v, %v", state, err)
+	}
+	if released, err := s.m.pg.TaskSandboxRunnerReleased(id); err != nil || released {
+		t.Fatalf("回收未确认时数据库不能标为已释放: %v", err)
+	}
+	if pending, err := s.m.pg.TaskRunnerIntegrityReleasePending(t.Context(), id); err != nil || !pending ||
+		!s.engine.integrityPausePending(task.ID) {
+		t.Fatalf("回收未确认状态应留在数据库和控制面: %v", err)
+	}
+	if _, err := s.admitTaskWhen(task, "resume", admissionWindowChange); !errors.Is(err, errIntegrityResumeRequired) {
+		t.Fatalf("定时安排不得恢复待回收任务: %v", err)
+	}
+	if _, err := s.admitPausedTask(task); err == nil {
+		t.Fatal("手动继续应重试回收并报告故障")
+	}
+	if !s.engine.IsPaused(task.ID) || task.lifecycleSnapshot().Status == "running" {
+		t.Fatal("回收仍失败时任务不能恢复执行")
+	}
+	events, err := s.m.pg.ListTaskSecurityEvents(id, 10)
+	if err != nil || len(events) != 1 || events[0].EventType != "runner_rootfs_invalid" ||
+		events[0].Severity != "critical" {
+		t.Fatalf("回收失败时应保留异常记录而不生成回收确认: events=%+v err=%v", events, err)
 	}
 }
 
