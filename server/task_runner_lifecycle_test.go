@@ -705,6 +705,58 @@ func TestCloseTaskRunnerPreservesUserStopCause(t *testing.T) {
 	}
 }
 
+func TestRunnerIntegrityUnconfirmedReleaseKeepsTaskPaused(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	row, err := pg.CreateTaskWithOptions("完整性检查", "核对暂停和回收", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 上一个执行环境的回收记录不能证明本次回收成功。
+	if err := pg.SetTaskSandboxRunnerReleased(row.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	task := taskFromPG(row, nil, nil)
+	m := &Manager{pg: pg, tasks: map[string]*Task{task.ID: task}}
+	s := newAdmissionTestServer(t, m, nil)
+	defer s.Close()
+	work := s.engine.execContextFor(t.Context(), task.ID)
+	chat, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	s.chatCancel[task.ID] = cancel
+
+	unconfirmed := errors.New("测试回收未确认")
+	closer := &taskRunnerLifecycleFake{err: unconfirmed}
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{closer}
+	s.engine.SetRunnerTaskCloserWithCause(func(id int64, cause string) error {
+		return s.closeTaskRunner(t.Context(), id, cause)
+	})
+	s.handleRunnerIntegritySignal(agent.RunnerIntegritySignal{
+		TaskID: row.ID, EventType: "runner_rootfs_invalid", Detail: "classification=rootfs_writable",
+	})
+	if work.Err() == nil || !errors.Is(context.Cause(chat), agent.AbortChatPausedWithTask) {
+		t.Fatal("完整性异常后仍有执行或对话未取消")
+	}
+	if closer.closedTaskID != row.ID || closer.cause != runner.TaskDestructionCauseHoneypotDetected {
+		t.Fatal("未按完整性异常原因请求关闭该任务沙箱")
+	}
+	if _, err := s.admitTaskWhen(task, "resume", admissionWindowChange); !errors.Is(err, errIntegrityResumeRequired) {
+		t.Fatalf("回收未确认时定时安排不得恢复任务，实际错误 %v", err)
+	}
+	if _, err := s.admitPausedTask(task); !errors.Is(err, unconfirmed) {
+		t.Fatalf("手动继续应重试回收并报告失败，实际错误 %v", err)
+	}
+	stored, err := pg.GetTask(row.ID)
+	if err != nil || stored == nil || !stored.Paused || stored.Queued || !s.engine.IsPaused(task.ID) || !s.engine.integrityPausePending(task.ID) {
+		t.Fatalf("回收重试失败后应继续暂停并保留待确认状态，错误 %v", err)
+	}
+	if pending, err := pg.TaskRunnerIntegrityReleasePending(t.Context(), row.ID); err != nil || !pending {
+		t.Fatalf("数据库未保留待确认事件，错误 %v", err)
+	}
+	if released, err := pg.TaskSandboxRunnerReleased(row.ID); err != nil || released {
+		t.Fatalf("未确认关闭时不应标记为已释放，错误 %v", err)
+	}
+}
+
 func TestCloseTaskRunnerRejectsDedicatedRunnerWithoutReleaseSupport(t *testing.T) {
 	s := &Server{workerCommandRunner: dedicatedRunnerWithoutCloser{}}
 	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); err == nil {
