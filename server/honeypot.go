@@ -118,7 +118,8 @@ func (e *Engine) finishIntegrityPause(t *Task, event pgdb.TaskSecurityEventInput
 		closeErr = fmt.Errorf("释放任务执行环境未确认: %w", closeErr)
 	}
 	var releaseEventErr error
-	if event.Source == "worker_runner" && eventErr == nil && closeErr == nil && releaseStateErr == nil {
+	// 暂停状态未落库时，必须保留重启后的安全恢复标记。
+	if event.Source == "worker_runner" && pauseErr == nil && eventErr == nil && closeErr == nil && releaseStateErr == nil {
 		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
 		_, releaseEventErr = e.m.pg.AppendTaskSecurityEventContext(releaseCtx, pgdb.TaskSecurityEventInput{
 			TaskID: event.TaskID, Source: "worker_runner", EventType: "runner_integrity_released",

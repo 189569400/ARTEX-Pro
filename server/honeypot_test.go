@@ -586,3 +586,67 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 		t.Fatalf("unrelated task audit events=%d, err=%v", len(events), err)
 	}
 }
+
+func TestRunnerIntegrityPausePersistenceFailureSurvivesRestart(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	row, err := pg.CreateTaskWithOptions("持久化恢复检查", "验证完整性异常暂停", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskFromPG(row, nil, nil)
+	m := &Manager{pg: pg, tasks: map[string]*Task{task.ID: task}}
+	engine := NewEngine(m)
+	engine.SetRunnerTaskCloserWithCause(func(int64, string) error { return nil })
+
+	functionName := fmt.Sprintf("test_integrity_pause_%d", row.ID)
+	if _, err := pg.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+	IF NEW.id = %d AND NEW.paused THEN
+		RAISE EXCEPTION 'synthetic integrity pause failure';
+	END IF;
+	RETURN NEW;
+END $body$`, functionName, row.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE UPDATE OF paused ON tasks
+FOR EACH ROW EXECUTE FUNCTION %s()`, functionName, functionName)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := pg.Exec(fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON tasks", functionName)); err != nil {
+			t.Error(err)
+		}
+		if _, err := pg.Exec(fmt.Sprintf("DROP FUNCTION IF EXISTS %s()", functionName)); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if err := engine.TripHoneypot(task, 0, "worker_runner", "runner_rootfs_invalid", "classification=rootfs_writable"); err == nil {
+		t.Fatal("暂停写入失败时应向调用方报告处置未完成")
+	}
+	if !engine.IsPaused(task.ID) || !engine.integrityPausePending(task.ID) {
+		t.Fatal("暂停写入失败后控制面应保留内存暂停和待处置标记")
+	}
+	if pending, err := pg.TaskRunnerIntegrityReleasePending(t.Context(), row.ID); err != nil || !pending {
+		t.Fatalf("回收成功不能抹去未持久化暂停对应的待处置记录: pending=%v err=%v", pending, err)
+	}
+	if released, err := pg.TaskSandboxRunnerReleased(row.ID); err != nil || !released {
+		t.Fatalf("测试要求确认 Runner 回收成功，released=%v err=%v", released, err)
+	}
+
+	if _, err := pg.Exec(fmt.Sprintf("DROP TRIGGER %s ON tasks", functionName)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	restartedManager := &Manager{pg: pg, tasks: make(map[string]*Task)}
+	restarted := &Server{m: restartedManager, engine: NewEngine(restartedManager), ctx: ctx}
+	defer restarted.Close()
+	restarted.restoreTaskRuntimes()
+	restored, found := restartedManager.Task(task.ID)
+	stored, err := pg.GetTask(row.ID)
+	if !found || err != nil || stored == nil || !stored.Paused || !restored.lifecycleSnapshot().Paused ||
+		!restarted.engine.IsPaused(task.ID) || !restarted.engine.integrityPausePending(task.ID) {
+		t.Fatalf("重启后应先恢复持久化暂停，found=%v stored=%+v err=%v", found, stored, err)
+	}
+}
