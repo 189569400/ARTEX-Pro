@@ -23,16 +23,17 @@ import (
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
-var budgetDockerImage = flag.String("budget-docker-image", "", "指定本地已有的镜像，同时验收沙箱冻结")
+var budgetDockerImage = flag.String("budget-docker-image", "", "指定本地已有的镜像，同时验收沙箱冻结和完整性异常回收")
 
 // 只接入生命周期操作，不给合成任务提供宿主机命令或文件工具。
 type budgetDockerRunner struct {
 	agent.WorkerCommandRunner
-	supervisor     *sandbox.DockerSupervisor
-	instance       string
-	image          string
-	taskID         atomic.Int64
-	closeRequested atomic.Bool
+	supervisor      *sandbox.DockerSupervisor
+	instance        string
+	image           string
+	taskID          atomic.Int64
+	closeRequestFor atomic.Int64
+	reportIntegrity func(agent.RunnerIntegritySignal)
 }
 
 func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
@@ -59,7 +60,7 @@ func newBudgetDockerRunner(t *testing.T, image string) *budgetDockerRunner {
 		if id := r.taskID.Load(); id > 0 && req.Method == http.MethodDelete &&
 			req.URL.Path == "/v1/registrations/"+strconv.FormatInt(id, 10) &&
 			req.URL.Query().Get("supervisor") == r.instance && req.URL.Query().Get("close_active") == "true" {
-			r.closeRequested.Store(true)
+			r.closeRequestFor.Store(id)
 		}
 		handler.ServeHTTP(w, req)
 	}))
@@ -94,8 +95,23 @@ func (r *budgetDockerRunner) ResumeTask(ctx context.Context, id int64) error {
 	return r.supervisor.Resume(ctx, id)
 }
 
-func (r *budgetDockerRunner) startBeforeUsage(t *testing.T, parent context.Context) error {
-	// 冷启动耗时独立于恢复操作的 5 秒期限。模型必须等容器实际运行后才能返回用量。
+func (r *budgetDockerRunner) SetRunnerIntegritySignalHandler(handler func(agent.RunnerIntegritySignal)) {
+	r.reportIntegrity = handler
+}
+
+func (r *budgetDockerRunner) CloseTaskWithCause(ctx context.Context, id int64, cause string) error {
+	if id <= 0 || r.taskID.Load() != id || cause != runner.TaskDestructionCauseHoneypotDetected {
+		return errors.New("验收容器仅接受当前任务的完整性异常回收请求")
+	}
+	if err := r.supervisor.Stop(ctx, id, cause); err != nil {
+		return err
+	}
+	r.taskID.CompareAndSwap(id, 0)
+	return nil
+}
+
+func (r *budgetDockerRunner) startContainer(t *testing.T, parent context.Context) error {
+	// 冷启动耗时独立于恢复操作的 5 秒期限。
 	id := r.taskID.Load()
 	if id <= 0 {
 		return errors.New("合成任务尚未通过首次准入")
@@ -113,6 +129,14 @@ func (r *budgetDockerRunner) startBeforeUsage(t *testing.T, parent context.Conte
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		state, err := r.supervisor.TaskRunnerState(cleanup, id)
+		if err != nil {
+			t.Errorf("核对验收容器归属和状态失败: %v", err)
+			return
+		}
+		if !state.Exists {
+			return
+		}
 		if err := exec.CommandContext(cleanup, "docker", "stop", "--timeout=1", r.name(id)).Run(); err != nil {
 			t.Errorf("结束验收容器失败: %v", err)
 		}
@@ -145,6 +169,52 @@ func (r *budgetDockerRunner) SandboxMetrics(ctx context.Context) (runner.Sandbox
 	return metrics, nil
 }
 
+func (r *budgetDockerRunner) checkIntegrityRelease(t *testing.T, s *Server) {
+	t.Helper()
+	if r.reportIntegrity == nil {
+		t.Fatal("控制面未绑定 Runner 完整性事件回调")
+	}
+	task, err := s.m.CreateTask("完整性验收", "核对暂停与回收", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	if err := r.ResumeTask(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.startContainer(t, t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	work := s.engine.execContextFor(t.Context(), task.ID)
+	if !task.AntiHoneypotEnabled || task.lifecycleSnapshot().Paused || work.Err() != nil {
+		t.Fatal("上报前应为可执行的隔离任务")
+	}
+	r.reportIntegrity(agent.RunnerIntegritySignal{
+		TaskID: id, EventType: "runner_rootfs_invalid", Detail: "classification=rootfs_writable",
+	})
+	if work.Err() == nil || !s.engine.IsPaused(task.ID) || !task.lifecycleSnapshot().Paused {
+		t.Fatal("完整性事件未中断并暂停任务")
+	}
+	stored, err := s.m.pg.GetTask(id)
+	if err != nil || stored == nil || !stored.Paused || stored.Queued {
+		t.Fatalf("完整性暂停未持久化或任务仍在队列中: %v", err)
+	}
+	if r.closeRequestFor.Load() != id {
+		t.Fatal("出口网关未收到异常任务的连接关闭请求")
+	}
+	if state, err := r.supervisor.TaskRunnerState(t.Context(), id); err != nil || state.Exists {
+		t.Fatalf("完整性事件后容器仍存在或无法确认: %+v, %v", state, err)
+	}
+	if released, err := s.m.pg.TaskSandboxRunnerReleased(id); err != nil || !released || s.engine.integrityPausePending(task.ID) {
+		t.Fatalf("实际回收后仍未确认释放: %v", err)
+	}
+	events, err := s.m.pg.ListTaskSecurityEvents(id, 10)
+	if err != nil || len(events) != 2 || events[0].EventType != "runner_integrity_released" ||
+		events[1].EventType != "runner_rootfs_invalid" || events[1].Severity != "critical" || events[0].ID <= events[1].ID {
+		t.Fatalf("应先记录完整性异常，再确认释放，事件数 %d，错误 %v", len(events), err)
+	}
+}
+
 func (r *budgetDockerRunner) checkFrozen(t *testing.T, s *Server, id int64) {
 	t.Helper()
 	task, ok := s.m.Task(strconv.FormatInt(id, 10))
@@ -154,7 +224,7 @@ func (r *budgetDockerRunner) checkFrozen(t *testing.T, s *Server, id int64) {
 	if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, errTaskTokenLimitReached) {
 		t.Fatalf("额度耗尽时应拦截恢复请求: %v", err)
 	}
-	if !r.closeRequested.Load() {
+	if r.closeRequestFor.Load() != id {
 		t.Fatal("额度耗尽后出口网关未收到该任务的连接关闭请求")
 	}
 	state, err := r.supervisor.TaskRunnerState(t.Context(), id)

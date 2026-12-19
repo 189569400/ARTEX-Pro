@@ -63,7 +63,7 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 			return
 		}
 		if sandboxRunner != nil {
-			if err := sandboxRunner.startBeforeUsage(t, r.Context()); err != nil {
+			if err := sandboxRunner.startContainer(t, r.Context()); err != nil {
 				t.Errorf("首笔计量前启动验收容器失败: %v", err)
 				http.Error(w, "fixture unavailable", http.StatusBadRequest)
 				return
@@ -97,6 +97,12 @@ func TestTaskTokenLimitBrowser(t *testing.T) {
 	if sandboxRunner != nil {
 		if err := s.setAntiHoneypotEnabled(t.Context(), true); err != nil {
 			t.Fatal(err)
+		}
+		// 使用独立的运行中任务，避免把额度触顶导致的暂停误判为完整性处置成功。
+		if !t.Run("RunnerIntegrityRelease", func(t *testing.T) {
+			sandboxRunner.checkIntegrityRelease(t, s)
+		}) {
+			return
 		}
 	}
 	mux := http.NewServeMux()
