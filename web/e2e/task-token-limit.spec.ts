@@ -34,11 +34,11 @@ test("任务额度使用精确的 Token 数，错误输入禁止提交，新任�
   const limit = sheet.locator("#token-limit-m");
   const preview = sheet.locator("#token-limit-preview");
   const create = sheet.getByRole("button", { name: "创建", exact: true });
+  const advanced = sheet.getByRole("button", { name: /高级设置/ });
   async function openDraft() {
     await page.getByRole("button", { name: "新建任务" }).click();
     await sheet.locator("#description").fill("额度测试");
     await sheet.locator("#goal").fill("验证表单");
-    const advanced = sheet.getByRole("button", { name: /高级设置/ });
     if ((await advanced.getAttribute("aria-expanded")) !== "true") await advanced.click();
     await expect(limit).toHaveValue("");
     await expect(preview).toHaveText("不限 Token");
@@ -52,6 +52,9 @@ test("任务额度使用精确的 Token 数，错误输入禁止提交，新任�
 
   await limit.fill("0.000123");
   await expect(preview).toHaveText("上限 123 个 Token");
+  await advanced.click();
+  await expect(advanced).toHaveAttribute("aria-expanded", "false");
+  await expect(advanced).toContainText("上限 123 个 Token");
   await create.click();
   await expect(sheet).toBeHidden();
   expect(creations[0]).toMatchObject({ token_limit: 123 });

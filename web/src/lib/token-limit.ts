@@ -10,7 +10,9 @@ export function tokensFromMillions(value: string | number): number | null {
   const [, whole, fraction = "", exponent = "0"] = match;
   const digits = (whole + fraction).replace(/^0+/, "");
   if (!digits) return 0;
-  const places = digits.length - fraction.length + MILLION_DECIMAL_PLACES + Number(exponent);
+  const shift = Number(exponent);
+  if (!Number.isSafeInteger(shift)) return null;
+  const places = digits.length - fraction.length + MILLION_DECIMAL_PLACES + shift;
   if (!Number.isSafeInteger(places) || places > String(Number.MAX_SAFE_INTEGER).length) return null;
   if (places <= 0) return 1;
   const integer = Number(digits.slice(0, places).padEnd(places, "0"));

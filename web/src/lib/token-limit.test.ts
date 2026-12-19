@@ -15,6 +15,8 @@ test("positive fractional token budgets round up and never become unlimited", ()
   assert.equal(tokensFromMillions(1.25), 1_250_000);
   assert.equal(tokensFromMillions(".5"), 500_000);
   assert.equal(tokensFromMillions("1e-999"), 1);
+  assert.equal(tokensFromMillions("1e-9007199254740991"), 1);
+  assert.equal(tokensFromMillions("1e-9007199254740992"), null);
   assert.equal(tokensFromMillions("1.00000000000000001"), 1_000_001);
 });
 

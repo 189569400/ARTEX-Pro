@@ -3795,6 +3795,8 @@ function CreateTaskSheet({
                 <span className="text-muted-foreground ml-auto text-xs font-normal">
                   {tokenLimit === null ? (
                     <span className="text-destructive">Token 上限无效</span>
+                  ) : tokenLimit > 0 ? (
+                    `上限 ${tokenLimit.toLocaleString("zh-CN")} 个 Token`
                   ) : (
                     "Token 上限 · 超时 · 心跳 · 首个意图"
                   )}
@@ -3827,8 +3829,8 @@ function CreateTaskSheet({
                     </span>
                   </div>
                   <p className="text-muted-foreground text-xs">
-                    1 M 等于 1,000,000 个输入与输出
-                    Token。达到上限或余额不足以发起下次请求时自动暂停，并通知已启用且匹配本任务的渠道。实际用量以模型回报为准，最后一次请求可能超出上限。
+                    1 M 等于 1,000,000 个 Token，输入和输出合计。模型返回用量后，累计达到或超过上限时自动暂停，
+                    并通知已启用且匹配本任务的渠道。最后一次请求可能超出上限。
                   </p>
                 </div>
                 <div className="grid gap-2">

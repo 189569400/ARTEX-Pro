@@ -23,6 +23,7 @@ func TestTaskTokenLimitMillions(t *testing.T) {
 		{"0", 0}, {"0.000000", 0}, {"1.25", 1_250_000},
 		{"0.000123", 123}, {"1.23e-4", 123}, {"0.0000001", 1},
 		{"1e-999", 1}, {"1E+2", 100_000_000}, {"1.00000000000000001", 1_000_001},
+		{"1e-9007199254740991", 1}, {"1e-9007199254740992", -1},
 		{"9007199254.740991", maxExactTaskTokens}, {"9007199254.7409911", -1},
 		{"1e99999999999999999999999", -1}, {"1e99", -1}, {"true", -1},
 		{"null", -1}, {`"0.1"`, -1}, {"-1", -1}, {"{}", -1}, {"1.", -1},
@@ -107,6 +108,7 @@ func TestTaskTokenLimitCreationPaths(t *testing.T) {
 			want   int64
 		}{
 			{"M单位", `,"token_limit_m":0.0000041`, 5},
+			{"首笔用量超过限额", `,"token_limit_m":0.000004`, 4},
 			{"整数额度", `,"token_limit":5`, 5},
 			{"未设置", "", 0},
 			{"明确不限额", `,"token_limit_m":0`, 0},
@@ -117,6 +119,10 @@ func TestTaskTokenLimitCreationPaths(t *testing.T) {
 			{"非整数", `,"token_limit":0.5`, -1},
 			{"超出精度", `,"token_limit":9007199254740992`, -1},
 			{"单位冲突", `,"token_limit_m":1,"token_limit":0`, -1},
+			{"重复M额度", `,"token_limit_m":1,"token_limit_m":0`, -1},
+			{"重复整数额度", `,"token_limit":5,"token_limit":0`, -1},
+			{"大小写重复", `,"token_limit_m":1,"TOKEN_LIMIT_M":0`, -1},
+			{"转义后重复", `,"token_limit":5,"token_\u006cimit":0`, -1},
 		} {
 			t.Run(path+"/"+tc.name, func(t *testing.T) {
 				before := len(m.List())

@@ -7,24 +7,37 @@ import (
 	"strings"
 )
 
+// encoding/json 默认用后值覆盖同名字段，重复的 0 会让已设置的限额失效。
+type taskTokenValue struct {
+	json.RawMessage
+}
+
+func (v *taskTokenValue) UnmarshalJSON(data []byte) error {
+	if v.RawMessage != nil {
+		return errors.New("Token 上限字段不能重复")
+	}
+	return v.RawMessage.UnmarshalJSON(data)
+}
+
 // 区分省略、显式 0 和无效输入，避免解析失败时意外创建不限额任务。
 type taskTokenLimitInput struct {
-	TokenLimit  json.RawMessage `json:"token_limit,omitempty"`
-	TokenLimitM json.RawMessage `json:"token_limit_m,omitempty"`
+	TokenLimit  taskTokenValue `json:"token_limit,omitzero"`
+	TokenLimitM taskTokenValue `json:"token_limit_m,omitzero"`
 }
 
 func (in taskTokenLimitInput) tokens() (int64, error) {
-	if len(in.TokenLimitM) > 0 {
-		if len(in.TokenLimit) > 0 {
+	limit, millions := in.TokenLimit.RawMessage, in.TokenLimitM.RawMessage
+	if millions != nil {
+		if limit != nil {
 			return 0, errors.New("token_limit 和 token_limit_m 只能填写一个")
 		}
-		return tokensFromMillions(in.TokenLimitM)
+		return tokensFromMillions(millions)
 	}
-	if len(in.TokenLimit) == 0 {
+	if limit == nil {
 		return 0, nil
 	}
 	var tokens int64
-	if string(in.TokenLimit) == "null" || json.Unmarshal(in.TokenLimit, &tokens) != nil || !validTaskTokenLimit(tokens) {
+	if string(limit) == "null" || json.Unmarshal(limit, &tokens) != nil || !validTaskTokenLimit(tokens) {
 		return 0, errors.New("Token 上限须为 0 到 9007199254740991 之间的整数")
 	}
 	return tokens, nil
