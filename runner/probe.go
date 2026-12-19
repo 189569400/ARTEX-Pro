@@ -362,7 +362,7 @@ func applicationProbeRequest(protocol string) ([]byte, bool, error) {
 	case "amqp":
 		return []byte("AMQP\x00\x01\x00\x00"), true, nil
 	case "mqtt":
-		return []byte{0x10, 0x17, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x01, 0x00, 0x0b, 'a', 'r', 't', 'e', 'x', '-', 'p', 'r', 'o', 'b', 'e'}, true, nil
+		return mqttConnectProbeRequest()
 	case "ldap":
 		return []byte{0x30, 0x25, 0x02, 0x01, 0x01, 0x63, 0x20, 0x04, 0x00, 0x0a, 0x01, 0x00,
 			0x0a, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01, 0x01, 0x00,
@@ -386,6 +386,22 @@ func applicationProbeRequest(protocol string) ([]byte, bool, error) {
 	default:
 		return nil, false, nil
 	}
+}
+
+func mqttConnectProbeRequest() ([]byte, bool, error) {
+	random := make([]byte, 8)
+	if _, err := rand.Read(random); err != nil {
+		return nil, false, fmt.Errorf("generate MQTT client id: %w", err)
+	}
+	// A fresh neutral client id avoids a stable cross-target fingerprint and does
+	// not expose the platform name to the probed service.
+	clientID := []byte("probe-" + hex.EncodeToString(random))
+	body := []byte{0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x01, byte(len(clientID) >> 8), byte(len(clientID))}
+	body = append(body, clientID...)
+	if len(body) > 127 {
+		return nil, false, fmt.Errorf("MQTT probe request is too large")
+	}
+	return append([]byte{0x10, byte(len(body))}, body...), true, nil
 }
 
 func smb2NegotiateProbeRequest() ([]byte, error) {

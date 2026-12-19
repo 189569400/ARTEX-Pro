@@ -128,6 +128,28 @@ func TestPlannerPromptSchedulesUnassessedHoneypotCandidates(t *testing.T) {
 	}
 }
 
+func TestTargetVisibleIdentityGuidanceForbidsWritingPlatformNameToTarget(t *testing.T) {
+	previous := PromptOverride
+	PromptOverride = nil
+	t.Cleanup(func() { PromptOverride = previous })
+
+	const want = "不得把 ARTEX、artex 等平台名称或近似字样输入、提交、写入、存储或保存到目标"
+	guidance := targetVisibleIdentityGuidance()
+	if !strings.Contains(guidance, want) || !strings.Contains(guidance, "test、pentest 等通用中性值或随机值") {
+		t.Fatalf("identity guidance missing write prohibition: %q", guidance)
+	}
+	for name, system := range map[string]string{
+		"worker":     workerSystem("", "", "/data", "/data", false),
+		"planner":    plannerSystem("目标", "/data", "/data", false),
+		"main agent": mainAgentSystem(context.Background(), "目标", "/data", "/data", false),
+		"chat":       chatSystem("assistant", "/data", "/data"),
+	} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("%s system prompt missing write-prohibition identity guidance", name)
+		}
+	}
+}
+
 func TestHoneypotWorkerPromptUsesGenericHTTPControlPaths(t *testing.T) {
 	for _, value := range []string{"/robots.txt", "/favicon.ico", "/login", "/.well-known/security.txt", "随机且唯一的不存在路径", "不是蜜罐特征"} {
 		if !strings.Contains(targetHoneypotWorkerGuidance, value) {

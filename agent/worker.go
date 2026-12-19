@@ -374,7 +374,7 @@ func isolatedTaskArtifactSpec() string {
 // targetVisibleIdentityGuidance is code-owned so a prompt customization cannot
 // accidentally reintroduce platform details into target-facing requests.
 func targetVisibleIdentityGuidance() string {
-	return "\n\n**外部交互标识最小化**：对授权目标发送 HTTP 请求、上传文件、生成回连标识或执行网络命令时，不要主动加入本平台名称、内部任务/会话标识、本地路径、数据目录或调试标记。仅传递协议、目标和任务所必需的信息。不要伪造第三方客户端身份、绕过认证或安全控制；操作员明确要求披露的内容除外。"
+	return "\n\n**外部交互标识最小化**：对授权目标发送 HTTP 请求、上传文件、生成回连标识或执行网络命令时，不要主动加入本平台名称、内部任务/会话标识、本地路径、数据目录或调试标记。不得把 ARTEX、artex 等平台名称或近似字样输入、提交、写入、存储或保存到目标，包括搜索框、表单、请求参数与正文、上传文件、目标文件与数据库、账号/用户名、Cookie/会话、payload 或文件名；需要占位或测试值时使用 test、pentest 等通用中性值或随机值。仅传递协议、目标和任务所必需的信息。不要伪造第三方客户端身份、绕过认证或安全控制；操作员明确要求披露的内容除外。"
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:

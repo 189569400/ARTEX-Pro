@@ -197,6 +197,9 @@ func normalizeApprovedServiceRequest(input approvedServiceRequestInput) (string,
 		}
 		headers.Set(name, value)
 	}
+	// The HTTPS profile path tunnels straight to the target without a proxy
+	// rewrite step, so hop-by-hop proxy headers must be removed here.
+	stripProxyHeaders(headers)
 	seconds := input.TimeoutSeconds
 	if seconds == 0 {
 		seconds = 20

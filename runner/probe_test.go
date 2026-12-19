@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -93,6 +94,9 @@ func TestApplicationProbeRequestsHaveValidFraming(t *testing.T) {
 		if err != nil || !ok || len(request) == 0 || len(request) > maxTCPProbeResponseBytes {
 			t.Fatalf("protocol %q has no bounded probe request", protocol)
 		}
+		if bytes.Contains(bytes.ToLower(request), []byte("artex")) {
+			t.Fatalf("protocol %q probe request exposes product identity: %x", protocol, request)
+		}
 		switch protocol {
 		case "mssql":
 			if int(binary.BigEndian.Uint16(request[2:4])) != len(request) {
@@ -109,6 +113,22 @@ func TestApplicationProbeRequestsHaveValidFraming(t *testing.T) {
 			bson := request[21:]
 			if int(binary.LittleEndian.Uint32(bson[:4])) != len(bson) {
 				t.Fatalf("MongoDB BSON length=%d document=%d", binary.LittleEndian.Uint32(bson[:4]), len(bson))
+			}
+		case "mqtt":
+			if request[0] != 0x10 || int(request[1]) != len(request)-2 {
+				t.Fatalf("MQTT CONNECT frame is invalid: %x", request)
+			}
+			body := request[2:]
+			if !bytes.Equal(body[:10], []byte{0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x01}) {
+				t.Fatalf("MQTT CONNECT header is invalid: %x", request)
+			}
+			clientIDLen := int(binary.BigEndian.Uint16(body[10:12]))
+			if clientIDLen == 0 || clientIDLen != len(body)-12 {
+				t.Fatalf("MQTT client id length=%d body=%d", clientIDLen, len(body))
+			}
+			clientID := bytes.ToLower(body[12:])
+			if !bytes.HasPrefix(clientID, []byte("probe-")) || bytes.Contains(clientID, []byte("artex")) {
+				t.Fatalf("MQTT client id exposes product identity: %q", clientID)
 			}
 		case "rdp":
 			want := []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -422,19 +442,38 @@ func TestProtocolHandshakeProbesSendOnlyPreAuthenticationNegotiation(t *testing.
 	}
 }
 
+func readMQTTConnectRequest(reader io.Reader) ([]byte, error) {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(reader, header); err != nil {
+		return nil, err
+	}
+	if header[0] != 0x10 || header[1] > 127 {
+		return nil, fmt.Errorf("unexpected MQTT CONNECT header %x", header)
+	}
+	body := make([]byte, int(header[1]))
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return nil, err
+	}
+	return append(header, body...), nil
+}
+
 func TestProbeApplicationProtocolDisconnectsMQTTCleanSession(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	serverDone := make(chan error, 1)
 	go func() {
 		defer server.Close()
-		request := make([]byte, 25)
-		if _, err := io.ReadFull(server, request); err != nil {
+		request, err := readMQTTConnectRequest(server)
+		if err != nil {
 			serverDone <- err
 			return
 		}
-		if request[0] != 0x10 || request[9] != 0x02 {
-			serverDone <- io.ErrUnexpectedEOF
+		if request[9] != 0x02 {
+			serverDone <- fmt.Errorf("MQTT connect flags=%#x, want clean session", request[9])
+			return
+		}
+		if bytes.Contains(bytes.ToLower(request), []byte("artex")) {
+			serverDone <- fmt.Errorf("MQTT probe exposes product identity: %x", request)
 			return
 		}
 		if _, err := server.Write([]byte{0x20, 0x02, 0x00, 0x00}); err != nil {
@@ -463,14 +502,35 @@ func TestProbeApplicationProtocolDisconnectsMQTTCleanSession(t *testing.T) {
 	}
 }
 
+func TestMQTTProbeClientIDIsRandomAndNeutral(t *testing.T) {
+	first, ok, err := applicationProbeRequest("mqtt")
+	if err != nil || !ok {
+		t.Fatalf("first MQTT probe request: ok=%v err=%v", ok, err)
+	}
+	second, ok, err := applicationProbeRequest("mqtt")
+	if err != nil || !ok {
+		t.Fatalf("second MQTT probe request: ok=%v err=%v", ok, err)
+	}
+	if bytes.Equal(first, second) {
+		t.Fatalf("MQTT probe reuses a stable client id: %x", first)
+	}
+	for _, request := range [][]byte{first, second} {
+		if bytes.Contains(bytes.ToLower(request), []byte("artex")) {
+			t.Fatalf("MQTT probe exposes product identity: %x", request)
+		}
+		if !bytes.Contains(bytes.ToLower(request), []byte("probe-")) {
+			t.Fatalf("MQTT probe lacks a neutral client id: %x", request)
+		}
+	}
+}
+
 func TestProbeApplicationProtocolRetainsPartialMQTTFrame(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	serverDone := make(chan error, 1)
 	go func() {
 		defer server.Close()
-		request := make([]byte, 25)
-		if _, err := io.ReadFull(server, request); err != nil {
+		if _, err := readMQTTConnectRequest(server); err != nil {
 			serverDone <- err
 			return
 		}

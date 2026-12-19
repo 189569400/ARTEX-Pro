@@ -53,8 +53,10 @@ func TestRunnerOnlyForwardsEgressCapabilityToConfiguredSandboxProxy(t *testing.T
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := ""
+			var headers http.Header
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = r.Header.Get(EgressCapabilityHeader)
+				headers = r.Header.Clone()
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			defer proxy.Close()
@@ -67,6 +69,22 @@ func TestRunnerOnlyForwardsEgressCapabilityToConfiguredSandboxProxy(t *testing.T
 			}
 			if got != test.want {
 				t.Fatalf("proxy egress capability = %q, want %q", got, test.want)
+			}
+			for name, values := range headers {
+				if strings.EqualFold(name, EgressCapabilityHeader) {
+					if !test.enabled {
+						t.Fatalf("ordinary proxy received egress capability header: %q", values)
+					}
+					continue
+				}
+				if strings.Contains(strings.ToLower(name), "artex") {
+					t.Fatalf("internal header reached proxy: %s", name)
+				}
+				for _, value := range values {
+					if strings.Contains(strings.ToLower(value), "artex") {
+						t.Fatalf("product identity reached proxy: %s=%q", name, value)
+					}
+				}
 			}
 		})
 	}

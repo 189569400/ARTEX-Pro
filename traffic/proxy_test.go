@@ -122,8 +122,10 @@ func TestSinkRequestheadersCorrelatesMarkedPlainHTTP(t *testing.T) {
 		Request: &mproxy.Request{
 			Method: http.MethodGet,
 			Header: http.Header{
-				"Proxy-Authorization":          []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability))},
-				"X-Sandbox-Honeypot-Detection": []string{"enabled"},
+				"Proxy-Authorization":            []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability))},
+				"Proxy-Connection":               []string{"keep-alive"},
+				"X-Sandbox-Honeypot-Detection":   []string{"enabled"},
+				"X-Sandbox-Egress-Rule-Blocking": []string{"blocked"},
 			},
 		},
 		ConnContext: &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}},
@@ -139,6 +141,21 @@ func TestSinkRequestheadersCorrelatesMarkedPlainHTTP(t *testing.T) {
 	}
 	if got := flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"); got != "" {
 		t.Fatalf("honeypot marker leaked after capture: %q", got)
+	}
+	for _, header := range []string{"Proxy-Connection", "X-Sandbox-Egress-Rule-Blocking"} {
+		if got := flow.Request.Header.Get(header); got != "" {
+			t.Fatalf("%s leaked after capture: %q", header, got)
+		}
+	}
+	for name, values := range flow.Request.Header {
+		if strings.Contains(strings.ToLower(name), "artex") {
+			t.Fatalf("internal header remained after sanitize: %s", name)
+		}
+		for _, value := range values {
+			if strings.Contains(strings.ToLower(value), "artex") {
+				t.Fatalf("product identity remained after sanitize: %s=%q", name, value)
+			}
+		}
 	}
 }
 
@@ -302,9 +319,14 @@ func TestSinkRequestheadersLeavesUnmarkedHTTPSAlone(t *testing.T) {
 func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.T) {
 	targetHost := make(chan string, 4)
 	targetProxyAuthorization := make(chan string, 4)
+	targetHeaders := make(chan http.Header, 4)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case targetHost <- r.Host:
+		default:
+		}
+		select {
+		case targetHeaders <- r.Header.Clone():
 		default:
 		}
 		targetProxyAuthorization <- r.Header.Get("Proxy-Authorization")
@@ -418,6 +440,17 @@ func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.
 	}
 	if got := <-targetProxyAuthorization; got != "" {
 		t.Fatalf("proxy capability leaked to target: %q", got)
+	}
+	receivedHeaders := <-targetHeaders
+	for name, values := range receivedHeaders {
+		if strings.Contains(strings.ToLower(name), "artex") {
+			t.Fatalf("internal header reached target: %s", name)
+		}
+		for _, value := range values {
+			if strings.Contains(strings.ToLower(value), "artex") {
+				t.Fatalf("product identity reached target: %s=%q", name, value)
+			}
+		}
 	}
 	wantAuthorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability))
 	select {

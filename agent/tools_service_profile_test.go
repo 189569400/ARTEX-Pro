@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -122,6 +123,64 @@ func TestNormalizeApprovedServiceRequestRejectsHostOverride(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Host override unexpectedly accepted")
+	}
+}
+
+func TestApprovedServiceRequestStripsProxyHeadersBeforeTarget(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case headersCh <- r.Header.Clone():
+		default:
+		}
+		_, _ = fmt.Fprint(w, "profile-sanitized")
+	}))
+	defer backend.Close()
+	address := backend.Listener.Addr().(*net.TCPAddr)
+
+	service := approvedTaskService{
+		Host:             "legacy.example.test",
+		Port:             address.Port,
+		Scheme:           "https",
+		ConnectAddress:   address.IP.String(),
+		TLSMode:          "none",
+		AllowInsecureTLS: true,
+	}
+	proxy := startProfileTestProxy(t, service)
+	defer proxy.Close()
+	ctx := WithRunInfo(context.Background(), RunInfo{NetworkRestricted: true, EgressProxy: proxy.URL()})
+	response, err := executeApprovedServiceRequest(ctx, service, approvedServiceRequestInput{
+		Method: "GET", Path: "/",
+		Headers: map[string]string{
+			"Proxy-Authorization": "Basic dGVzdDp0ZXN0",
+			"Proxy-Connection":    "keep-alive",
+			"X-Test":              "test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("execute approved service request: %v", err)
+	}
+	if response.StatusCode != http.StatusOK || response.Body != "profile-sanitized" {
+		t.Fatalf("response = %+v", response)
+	}
+	received := <-headersCh
+	for _, header := range []string{"Proxy-Authorization", "Proxy-Connection"} {
+		if got := received.Get(header); got != "" {
+			t.Fatalf("%s reached target: %q", header, got)
+		}
+	}
+	if got := received.Get("X-Test"); got != "test" {
+		t.Fatalf("custom header = %q, want test", got)
+	}
+	for name, values := range received {
+		if strings.Contains(strings.ToLower(name), "artex") {
+			t.Fatalf("internal header reached target: %s", name)
+		}
+		for _, value := range values {
+			if strings.Contains(strings.ToLower(value), "artex") {
+				t.Fatalf("product identity reached target: %s=%q", name, value)
+			}
+		}
 	}
 }
 

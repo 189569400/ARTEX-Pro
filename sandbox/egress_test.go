@@ -559,6 +559,16 @@ func TestEgressProxyForwardsOnlySignedIntentCapability(t *testing.T) {
 		if got := request.Header.Get(runner.EgressCapabilityHeader); got != "" {
 			t.Errorf("egress capability reached upstream: %q", got)
 		}
+		for name, values := range request.Header {
+			if strings.Contains(strings.ToLower(name), "artex") {
+				t.Errorf("internal header reached upstream: %s", name)
+			}
+			for _, value := range values {
+				if strings.Contains(strings.ToLower(value), "artex") {
+					t.Errorf("product identity reached upstream: %s=%q", name, value)
+				}
+			}
+		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
 	}}
 	destination, err := runner.NewEgressRequest("allowed.example.test", 80, "http")
@@ -722,6 +732,23 @@ func TestEgressProxyTunnelsConnectThroughFixedTrafficProxy(t *testing.T) {
 	proxy.mu.Lock()
 	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
 	proxy.mu.Unlock()
+	base := t.TempDir()
+	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "private", "runner.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.egressVerifier, err = runner.LoadVerifier(filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := runner.NewEgressRequest("allowed.example.test", 443, "https")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, err := signer.IssueEgress(42, 77, destination, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	egress := httptest.NewServer(proxy.DataHandler())
 	t.Cleanup(egress.Close)
 	client, err := net.Dial("tcp", strings.TrimPrefix(egress.URL, "http://"))
@@ -729,7 +756,7 @@ func TestEgressProxyTunnelsConnectThroughFixedTrafficProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if _, err := fmt.Fprint(client, "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\n\r\n"); err != nil {
+	if _, err := fmt.Fprintf(client, "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\n%s: %s\r\nProxy-Connection: keep-alive\r\n\r\n", runner.EgressCapabilityHeader, capability); err != nil {
 		t.Fatal(err)
 	}
 	reader := bufio.NewReader(client)
@@ -759,6 +786,22 @@ func TestEgressProxyTunnelsConnectThroughFixedTrafficProxy(t *testing.T) {
 	}
 	if _, ok := sandboxProxyTokenFromAuthorization(request.Header.Get("Proxy-Authorization")); !ok {
 		t.Fatal("traffic proxy CONNECT is missing its signed Sandbox capability")
+	}
+	if got := request.Header.Get(runner.EgressCapabilityHeader); got != "" {
+		t.Fatalf("egress capability reached traffic proxy: %q", got)
+	}
+	if got := request.Header.Get("Proxy-Connection"); got != "" {
+		t.Fatalf("Proxy-Connection reached traffic proxy: %q", got)
+	}
+	for name, values := range request.Header {
+		if strings.Contains(strings.ToLower(name), "artex") {
+			t.Fatalf("internal header reached traffic proxy: %s", name)
+		}
+		for _, value := range values {
+			if strings.Contains(strings.ToLower(value), "artex") {
+				t.Fatalf("product identity reached traffic proxy: %s=%q", name, value)
+			}
+		}
 	}
 	if err := <-trafficErr; err != nil {
 		t.Fatal(err)
