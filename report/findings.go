@@ -88,8 +88,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if s := strings.TrimSpace(f.Summary); s != "" {
 			fmt.Fprintf(&b, "%s\n\n", s)
 		}
-		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
+		if strings.TrimSpace(f.Evidence) != "" {
+			b.WriteString("**证据：**\n\n")
+			writeEvidenceBlock(&b, f.Evidence)
 		}
 		b.WriteString(findingEvidenceCheckMarkdown(f))
 		if rep := strings.TrimSpace(f.Report); rep != "" {
@@ -120,8 +121,9 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	if s := strings.TrimSpace(f.Summary); s != "" {
 		fmt.Fprintf(&b, "## 概述\n\n%s\n\n", s)
 	}
-	if e := strings.TrimSpace(f.Evidence); e != "" {
-		fmt.Fprintf(&b, "## 证据\n\n```\n%s\n```\n\n", e)
+	if strings.TrimSpace(f.Evidence) != "" {
+		b.WriteString("## 证据\n\n")
+		writeEvidenceBlock(&b, f.Evidence)
 	}
 	b.WriteString(findingEvidenceCheckMarkdown(f))
 	if rep := strings.TrimSpace(f.Report); rep != "" {
@@ -133,8 +135,13 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	return b.String()
 }
 
+// 尚未匹配的引用可能来自未校验的输入，换行和反引号不能改变引用标签的边界。
+var evidenceRefEscaper = strings.NewReplacer("`", "%60", "\r", "%0D", "\n", "%0A")
+
 func findingEvidenceCheckMarkdown(f *db.DBFinding) string {
-	if len(f.EvidenceQuotes) == 0 && f.Counterevidence == "" &&
+	hasNote := strings.TrimSpace(f.EvidenceCheckNote) != ""
+	hasCounter := strings.TrimSpace(f.Counterevidence) != ""
+	if len(f.EvidenceQuotes) == 0 && !hasCounter && !hasNote &&
 		(f.EvidenceCheckStatus == "" || f.EvidenceCheckStatus == db.EvidenceCheckNotAssessed) {
 		return ""
 	}
@@ -149,22 +156,23 @@ func findingEvidenceCheckMarkdown(f *db.DBFinding) string {
 	}
 	out.WriteString("## 证据原文引用\n\n")
 	fmt.Fprintf(&out, "匹配状态：%s。原文匹配仅用于定位证据，不代表漏洞已确认。\n\n", label)
-	if note := strings.TrimSpace(f.EvidenceCheckNote); note != "" {
-		fmt.Fprintf(&out, "%s\n\n", note)
+	if hasNote {
+		writeEvidenceBlock(&out, f.EvidenceCheckNote)
 	}
 	for i, quote := range f.EvidenceQuotes {
-		ref := quote.TrafficID
-		if ref == "" {
-			ref = quote.SnapshotID
+		source := "未提供流量或快照编号"
+		if strings.TrimSpace(quote.TrafficID) != "" {
+			source = "流量 `" + evidenceRefEscaper.Replace(quote.TrafficID) + "`"
+		} else if strings.TrimSpace(quote.SnapshotID) != "" {
+			source = "快照 `" + evidenceRefEscaper.Replace(quote.SnapshotID) + "`"
 		}
-		fmt.Fprintf(&out, "%d. 流量 `%s` 的%s原文：\n\n", i+1, strings.ReplaceAll(ref, "`", "%60"), map[string]string{"request": "请求", "response": "响应"}[quote.Side])
-		for _, line := range strings.Split(quote.Quote, "\n") {
-			fmt.Fprintf(&out, "> %s\n", line)
-		}
-		out.WriteString("\n")
+		side := map[string]string{"request": "请求", "response": "响应"}[quote.Side]
+		fmt.Fprintf(&out, "%d. %s · %s原文\n\n", i+1, source, side)
+		writeEvidenceBlock(&out, quote.Quote)
 	}
-	if counter := strings.TrimSpace(f.Counterevidence); counter != "" {
-		fmt.Fprintf(&out, "### 反证与未成立路径\n\n%s\n\n", counter)
+	if hasCounter {
+		out.WriteString("### 反证与未成立路径\n\n")
+		writeEvidenceBlock(&out, f.Counterevidence)
 	}
 	return out.String()
 }

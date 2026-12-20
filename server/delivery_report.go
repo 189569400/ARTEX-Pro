@@ -20,6 +20,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/evidence"
+	"github.com/wpsec/ARTEX-local/report"
 )
 
 const (
@@ -2087,21 +2088,7 @@ func stripDeliveryTrafficEvidence(report string) string {
 }
 
 func markdownPacketBlock(packet string) string {
-	longest := 2
-	for i := 0; i < len(packet); {
-		if packet[i] != '`' {
-			i++
-			continue
-		}
-		start := i
-		for i < len(packet) && packet[i] == '`' {
-			i++
-		}
-		if run := i - start; run > longest {
-			longest = run
-		}
-	}
-	fence := strings.Repeat("`", longest+1)
+	fence := report.EvidenceFence(packet)
 	return fence + "http\n" + packet + "\n" + fence
 }
 

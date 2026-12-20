@@ -174,7 +174,8 @@ func Markdown(in Input) string {
 			}
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
 			if f.PoC != "" {
-				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
+				b.WriteString("**PoC / 证据：**\n\n")
+				writeEvidenceBlock(&b, f.PoC)
 			}
 		}
 	}
