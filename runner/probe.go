@@ -261,7 +261,9 @@ func runTCPProbeConnection(ctx context.Context, conn net.Conn, request ProbeRequ
 	applicationRequestSent := boolPointer(false)
 	if request.ApplicationProtocol != "" {
 		response := probeApplicationProtocol(ctx, conn, request.Host, request.ApplicationProtocol, probeTimeout(request.TimeoutMS))
-		applicationRequestSent = response.ApplicationRequestSent
+		if response.ApplicationRequestSent != nil {
+			applicationRequestSent = response.ApplicationRequestSent
+		}
 		if len(response.Data) > 0 || response.TLS != nil || response.IsError {
 			return response
 		}

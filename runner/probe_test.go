@@ -296,6 +296,21 @@ func TestRunTCPProbeCapturesResponseTermination(t *testing.T) {
 		}
 	})
 
+	t.Run("application protocol without request template keeps banner phase attribution", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		response := runTCPProbeConnection(ctx, client, ProbeRequest{
+			Host: "fixture.invalid", Port: 3306, ApplicationProtocol: "mysql", Kind: "auto", TimeoutMS: 600,
+		})
+		if response.ResponsePhase != "banner" || response.ResponseTermination != "timeout" ||
+			response.ApplicationRequestSent == nil || *response.ApplicationRequestSent {
+			t.Fatalf("protocol without request template lost banner attribution: %+v", response)
+		}
+	})
+
 	t.Run("application protocol timeout stays attributed after TLS fallback", func(t *testing.T) {
 		client, server := net.Pipe()
 		defer client.Close()

@@ -992,8 +992,12 @@ func targetHoneypotTCPResponsePhaseConsistent(value string, requestSent *bool) b
 	if value == "" {
 		return true
 	}
-	if !validTargetHoneypotTCPResponsePhase(value) || requestSent == nil {
+	if !validTargetHoneypotTCPResponsePhase(value) {
 		return false
+	}
+	if requestSent == nil {
+		// 旧 Runner 在协议无请求模板时省略该字段；这类观测只经历了 banner 读取。
+		return value == "banner"
 	}
 	return value == "application_protocol" && *requestSent || value == "banner" && !*requestSent
 }
