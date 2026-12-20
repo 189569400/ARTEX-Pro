@@ -16,6 +16,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/intercept"
+	"github.com/wpsec/ARTEX-local/llmrec"
 )
 
 const (
@@ -1073,6 +1074,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		return
 	}
 	defer finish()
+	ctx = triggeredRunContext(ctx, item)
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	pg := s.m.pg
 	var c *db.Conversation
@@ -1108,6 +1110,19 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
 	s.runConversationSync(ctx, c, msg, busyKey)
+}
+
+// triggeredRunContext attributes LLM usage of a task-triggered conversation to
+// the owning task and agent lane. The conv-<id> session id alone carries neither,
+// so without this context the calls bypass the task token limit.
+func triggeredRunContext(ctx context.Context, item triggeredRun) context.Context {
+	if item.taskID > 0 {
+		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(item.taskID, 10))
+	}
+	if key := strings.TrimSpace(item.agentKey); key != "" {
+		ctx = llmrec.WithWorker(ctx, key)
+	}
+	return ctx
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

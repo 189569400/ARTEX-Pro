@@ -42,6 +42,37 @@ func TestRunnerProxyServerNameForIPTargets(t *testing.T) {
 	}
 }
 
+func TestRunnerHTTPRejectsEgressSyntheticResponses(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		marker string
+		status int
+		want   string
+	}{
+		{name: "denied", marker: EgressSyntheticDenied, status: http.StatusForbidden, want: "沙箱出口拒绝"},
+		{name: "isolated", marker: EgressSyntheticIsolated, status: http.StatusUnavailableForLegalReasons, want: "反蜜罐隔离"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(EgressSyntheticHeader, test.marker)
+				http.Error(w, "sandbox egress denied", test.status)
+			}))
+			defer proxy.Close()
+			server := &Server{proxyAddr: proxy.URL}
+			response := server.runHTTP(context.Background(), HTTPRequest{Method: "GET", URL: "http://target.example.test/"})
+			if !response.IsError || response.Status != 0 || response.Body != "" {
+				t.Fatalf("synthetic egress response was recorded as target observation: %+v", response)
+			}
+			if !strings.Contains(response.Error, test.want) {
+				t.Fatalf("error=%q, want %q", response.Error, test.want)
+			}
+			if response.HoneypotSignal != nil || len(response.HoneypotSignals) != 0 || response.HoneypotEvidence != nil {
+				t.Fatalf("synthetic egress response carried honeypot evidence: %+v", response)
+			}
+		})
+	}
+}
+
 func TestRunnerOnlyForwardsEgressCapabilityToConfiguredSandboxProxy(t *testing.T) {
 	for _, test := range []struct {
 		name    string

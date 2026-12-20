@@ -491,6 +491,9 @@ func TestEgressProxyRejectsUnregisteredAndProtectedDestinationsBeforePolicy(t *t
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("unregistered source status = %d", response.Code)
 	}
+	if got := response.Header().Get(runner.EgressSyntheticHeader); got != runner.EgressSyntheticDenied {
+		t.Fatalf("unregistered source synthetic marker = %q", got)
+	}
 	proxy.mu.Lock()
 	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
 	proxy.mu.Unlock()
@@ -524,6 +527,9 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 	proxy.DataHandler().ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("policy denial status = %d", response.Code)
+	}
+	if got := response.Header().Get(runner.EgressSyntheticHeader); got != runner.EgressSyntheticDenied {
+		t.Fatalf("policy denial synthetic marker = %q", got)
 	}
 	policy.mu.Lock()
 	defer policy.mu.Unlock()

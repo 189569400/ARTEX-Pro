@@ -931,6 +931,7 @@ func (p *EgressProxy) removeTaskRegistrationLocked(taskID int64, supervisor stri
 }
 
 func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticDenied)
 	ip, registration, err := p.registrationForRemote(r.RemoteAddr)
 	if err != nil {
 		http.Error(w, "sandbox egress source is not registered", http.StatusForbidden)
@@ -1043,6 +1044,7 @@ func (p *EgressProxy) serveTCPConnectOnly(w http.ResponseWriter, ctx context.Con
 		http.Error(w, "sandbox egress registration was revoked", http.StatusForbidden)
 		return
 	}
+	w.Header().Del(runner.EgressSyntheticHeader)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -1447,6 +1449,7 @@ func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request, token st
 		response.Body.Close()
 	}
 	defer response.Body.Close()
+	w.Header().Del(runner.EgressSyntheticHeader)
 	for key, values := range response.Header {
 		for _, value := range values {
 			w.Header().Add(key, value)
@@ -1585,6 +1588,7 @@ func (p *EgressProxy) dialTrafficProxyTunnel(ctx context.Context, target, token 
 }
 
 func (p *EgressProxy) serveUpstream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticDenied)
 	token, ok := sandboxProxyTokenFromAuthorization(r.Header.Get("Proxy-Authorization"))
 	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="sandbox-egress"`)
@@ -1661,6 +1665,7 @@ func (p *EgressProxy) verifyProxyEgressRuleReportToken(token string) (sandboxPro
 }
 
 func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request, claims sandboxProxyTokenClaims, markEstablished func() bool) {
+	w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticDenied)
 	if r.Method != claims.Method || claims.Scheme != "http" {
 		http.Error(w, "sandbox egress request does not match its authorization", http.StatusForbidden)
 		return
@@ -1736,6 +1741,7 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 			reportErr := p.reportHoneypot(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme,
 				signal, redirects, targetURL, r.Method, evidence)
 			if signal.Confidence == "high" {
+				w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticIsolated)
 				if reportErr != nil {
 					log.Printf("[sandbox-egress] task %d high-confidence target honeypot report failed: %v", claims.TaskID, reportErr)
 					http.Error(w, "target asset isolated by anti-honeypot", http.StatusServiceUnavailable)
@@ -1750,7 +1756,11 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 		}
 		response.Body = io.NopCloser(io.MultiReader(bytes.NewReader(bodyPrefix), response.Body))
 	}
+	w.Header().Del(runner.EgressSyntheticHeader)
 	for key, values := range response.Header {
+		if strings.EqualFold(key, runner.EgressSyntheticHeader) {
+			continue
+		}
 		for _, value := range values {
 			w.Header().Add(key, value)
 		}

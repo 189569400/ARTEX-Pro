@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/wpsec/ARTEX-local/llmrec"
 )
 
 // A long task goal repeated per event was the dominant bloat. These tests pin the
@@ -99,6 +102,16 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 	item := triggeredRun{message: "定时触发正文"}
 	if finalTriggerMessage(item) != "定时触发正文" {
 		t.Fatalf("interval fire message must pass through unchanged")
+	}
+}
+
+func TestTriggeredRunContextCarriesTaskAndAgent(t *testing.T) {
+	ctx := triggeredRunContext(context.Background(), triggeredRun{taskID: 72, agentKey: "reporter"})
+	if got := llmrec.TaskIDFrom(ctx); got != "72" {
+		t.Fatalf("triggered run task id = %q, want 72", got)
+	}
+	if got := llmrec.TaskIDFrom(triggeredRunContext(context.Background(), triggeredRun{agentKey: "reporter"})); got != "" {
+		t.Fatalf("trigger without task must stay unattributed, got %q", got)
 	}
 }
 

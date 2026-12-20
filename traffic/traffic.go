@@ -545,8 +545,11 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 			}
 			flow.Response = &mproxy.Response{
 				StatusCode: http.StatusUnavailableForLegalReasons,
-				Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
-				Body:       []byte(reason),
+				Header: http.Header{
+					"Content-Type":               []string{"text/plain; charset=utf-8"},
+					runner.EgressSyntheticHeader: []string{runner.EgressSyntheticDenied},
+				},
+				Body: []byte(reason),
 			}
 			return
 		}
@@ -660,6 +663,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		f.Response.StatusCode = http.StatusUnavailableForLegalReasons
 		f.Response.Header = make(http.Header)
 		f.Response.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		f.Response.Header.Set(runner.EgressSyntheticHeader, runner.EgressSyntheticIsolated)
 		f.Response.Body = []byte("target asset isolated by anti-honeypot")
 	}
 }

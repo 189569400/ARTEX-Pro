@@ -16,6 +16,7 @@ import (
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestValidateProxyURL(t *testing.T) {
@@ -210,6 +211,9 @@ func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
 	sink.Requestheaders(inner)
 	if inner.Response == nil || inner.Response.StatusCode != http.StatusUnavailableForLegalReasons {
 		t.Fatalf("HTTPS request response=%+v, want path-policy denial", inner.Response)
+	}
+	if got := inner.Response.Header.Get(runner.EgressSyntheticHeader); got != runner.EgressSyntheticDenied {
+		t.Fatalf("path-policy denial synthetic marker=%q", got)
 	}
 }
 
