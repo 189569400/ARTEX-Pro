@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,81 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/traffic"
 )
+
+func TestTaskReportScopesAssetCounts(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil || !validSandboxTestDSN(dsn) {
+		t.Skip("需要独立的本地 PostgreSQL 测试库")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	create := func(sources ...int64) *Task {
+		t.Helper()
+		task, err := m.CreateTaskWithOptions("统计归属", "合成记录", db.TaskCreateOptions{SourceTaskIDs: sources})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := mustTaskID(t, task.ID)
+		t.Cleanup(func() {
+			if _, err := m.pg.DeleteTaskCascade(id, true, true); err != nil {
+				t.Error(err)
+			}
+		})
+		return task
+	}
+	source := create()
+	current := create(mustTaskID(t, source.ID))
+	add := func(task *Task, label string) {
+		t.Helper()
+		_, err := m.Assets().UpsertApp(db.UpsertAppReq{
+			TaskID: mustTaskID(t, task.ID), Name: label, BundleID: t.Name() + "-" + source.ID + "-" + label,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(task *Task, want string) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		s := &Server{m: m}
+		s.getReport(res, httptest.NewRequest(http.MethodGet, "/report?task="+task.ID, nil))
+		body := res.Body.String()
+		if want == "暂无关联记录" && strings.Contains(body, "app ") {
+			t.Error("尚未关联任何资产的任务报告包含其他任务的应用统计")
+		}
+		if res.Code != http.StatusOK || !strings.Contains(body, "\n- **本任务关联资产** "+want+"\n") {
+			t.Errorf("任务 %s 的关联资产统计不符，期望 %s，HTTP %d", task.ID, want, res.Code)
+		}
+		if !strings.Contains(body, "任务编号 #"+task.ID+"\n") || !strings.Contains(body, "缺少首次运行记录") ||
+			strings.Contains(body, "本次未确认漏洞") || strings.Contains(body, "纳入报告的发现：**0**") {
+			t.Error("无首次运行记录的任务不能作为已完成的测试")
+		}
+	}
+	add(source, "private")
+	check(current, "暂无关联记录")
+	add(source, "shared")
+	add(current, "shared")
+	check(source, "app 2")
+	check(current, "app 1")
+
+	// 只让资产查询失败，其他报告数据仍可用。
+	closed, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.assets = (&db.DB{DB: closed}).Assets()
+	check(current, "统计不可用")
+}
 
 func TestTaskReportPreservesEvidenceAcrossIsolationModes(t *testing.T) {
 	if dsn, _, err := db.DSN(); err != nil || !validSandboxTestDSN(dsn) {
@@ -101,6 +177,13 @@ func TestTaskReportPreservesEvidenceAcrossIsolationModes(t *testing.T) {
 			res := httptest.NewRecorder()
 			s.getReport(res, httptest.NewRequest(http.MethodGet, "/report?task="+task.ID, nil))
 			body := res.Body.String()
+			mode := "关闭"
+			if tc.enabled {
+				mode = "开启"
+			}
+			if !strings.Contains(body, "任务隔离配置为"+mode) {
+				t.Error("报告没有保留任务创建时的隔离开关")
+			}
 			if res.Code != http.StatusOK || !strings.Contains(body, "纳入报告的发现：**1** 个") ||
 				strings.Count(body, "\n\n````\n"+raw+"\n````\n\n") != 1 {
 				t.Fatalf("Markdown 证据边界或原文不符，HTTP %d", res.Code)

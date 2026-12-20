@@ -59,6 +59,7 @@ SUITES = {
         "TestFindingExportsLeaveNormalTitlesUnchanged",
         "TestFindingExportsMarkSuspectedHoneypotTitles",
         "TestMarkdownDisclosesIncompleteFindingWindow",
+        "TestMarkdownDistinguishesMissingTaskEvidence",
         "TestMarkdownKeepsEvidenceInsideLiteralBlocks",
         "TestMarkdownKeepsUnassessedReasonWithoutQuotes",
         "TestMarkdownListsSuppressedHoneypotTitleWithoutDetails",

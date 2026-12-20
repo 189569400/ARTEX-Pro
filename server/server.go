@@ -4864,15 +4864,15 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		}
 		suppressedHoneypotFindings = append(suppressedHoneypotFindings, finding)
 	}
-	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
-		}
+	counts, err := s.m.Assets().CountsByTypeForTask(taskID)
+	if err != nil {
+		// 聚合读取中断时可能已有部分结果，不能将它们当作完整统计。
+		log.Printf("[report] task=%d 关联资产统计不可用", taskID)
+		counts = nil
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
+		TaskID: taskID, FirstRunAt: t.lifecycleSnapshot().FirstRunAt, IsolationEnabled: t.AntiHoneypotEnabled,
 		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
 		UnlistedFindingCount:   len(allFindings) - len(findings) - len(suppressedHoneypotFindings),
 		HasOlderFindings:       hasOlderFindings,

@@ -15,6 +15,33 @@ func TestMarkdownUsesGeneralSecurityReportTitle(t *testing.T) {
 	}
 }
 
+func TestMarkdownDistinguishesMissingTaskEvidence(t *testing.T) {
+	in := Input{TaskID: 17, IsolationEnabled: true}
+	got := Markdown(in)
+	for _, want := range []string{"任务编号 #17", "任务隔离配置为开启", "缺少首次运行记录", "统计不可用", "无法据此判断测试覆盖范围或漏洞数量"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("缺失信息未说明 %q", want)
+		}
+	}
+	for _, unwanted := range []string{"纳入报告的发现：**0**", "本次未确认漏洞", "暂无关联记录", "1970-01-01"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("缺失记录不应显示 %q", unwanted)
+		}
+	}
+	in.FirstRunAt = time.Date(2026, 12, 20, 9, 30, 0, 0, time.FixedZone("UTC+8", 8*60*60)).Unix()
+	in.AssetCounts = map[string]int{}
+	got = Markdown(in)
+	if !strings.Contains(got, "首次运行时间 2026-12-20T01:30:00Z") || strings.Contains(got, "缺少首次运行记录") ||
+		!strings.Contains(got, "暂无关联记录") || strings.Contains(got, "统计不可用") {
+		t.Fatal("应区分首次运行时间、空资产和不可用的统计")
+	}
+	in.AssetCounts = map[string]int{"service": 100001, "app": 1}
+	got = Markdown(in)
+	if !strings.Contains(got, "app 1、service 100001") || !strings.Contains(got, "资产关联记录不能证明已访问") {
+		t.Fatal("关联计数必须完整，并与实际访问分开")
+	}
+}
+
 func TestMarkdownDisclosesIncompleteFindingWindow(t *testing.T) {
 	got := Markdown(Input{
 		HasOlderFindings:           true,

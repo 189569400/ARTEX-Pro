@@ -35,6 +35,7 @@ SUITES = {
         "TestTaskReportDisclosesOnlyActualFindingOverflow",
         "TestTaskReportFindingsExcludeRelatedTaskContext",
         "TestTaskReportPreservesEvidenceAcrossIsolationModes",
+        "TestTaskReportScopesAssetCounts",
     ),
     "evidence": (
         "TestEvidenceAtomicFailuresAndLegacy",

@@ -17,6 +17,9 @@ type Input struct {
 	Title                      string
 	Goal                       string
 	GeneratedAt                time.Time
+	TaskID                     int64
+	FirstRunAt                 int64
+	IsolationEnabled           bool
 	AssetCounts                map[string]int
 	Findings                   []*db.Node
 	SuppressedHoneypotFindings []*db.Node
@@ -112,12 +115,27 @@ var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, ""
 func Markdown(in Input) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 安全测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
+	if in.TaskID > 0 {
+		fmt.Fprintf(&b, "- 任务编号 #%d\n", in.TaskID)
+		mode := "关闭"
+		if in.IsolationEnabled {
+			mode = "开启"
+		}
+		fmt.Fprintf(&b, "- 任务隔离配置为%s。实际隔离状态须核对运行记录。\n", mode)
+		if in.FirstRunAt > 0 {
+			fmt.Fprintf(&b, "- 首次运行时间 %s\n", time.Unix(in.FirstRunAt, 0).UTC().Format(time.RFC3339))
+		} else {
+			b.WriteString("- 缺少首次运行记录，无法确认任务是否已执行。\n")
+		}
+	}
 	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 纳入报告的发现：**%d** 个\n", len(in.Findings))
+	if len(in.Findings) > 0 {
+		fmt.Fprintf(&b, "- 纳入报告的发现：**%d** 个\n", len(in.Findings))
+	}
 	if in.HasOlderFindings {
 		loaded := len(in.Findings) + len(in.SuppressedHoneypotFindings) + in.UnlistedFindingCount
 		fmt.Fprintf(&b, "- **范围受限**。本报告仅读取最近 **%d** 条发现记录，更早的记录未计入本节统计。\n", loaded)
@@ -125,19 +143,26 @@ func Markdown(in Input) string {
 	if len(in.SuppressedHoneypotFindings) > 0 || in.UnlistedFindingCount > 0 {
 		fmt.Fprintf(&b, "- 已读取的记录中，另有 **%d** 条仅展示标题，**%d** 条未列入报告。\n", len(in.SuppressedHoneypotFindings), in.UnlistedFindingCount)
 	}
-	fmt.Fprintf(&b, "- 资产：")
-	var types []string
-	for t := range in.AssetCounts {
-		types = append(types, t)
-	}
-	sort.Strings(types)
-	for i, t := range types {
-		if i > 0 {
-			b.WriteString("、")
+	b.WriteString("- **本任务关联资产** ")
+	switch {
+	case in.AssetCounts == nil:
+		b.WriteString("统计不可用")
+	case len(in.AssetCounts) == 0:
+		b.WriteString("暂无关联记录")
+	default:
+		var types []string
+		for t := range in.AssetCounts {
+			types = append(types, t)
 		}
-		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		sort.Strings(types)
+		for i, t := range types {
+			if i > 0 {
+				b.WriteString("、")
+			}
+			fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		}
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n- 资产关联记录不能证明已访问或验证这些资产。\n\n")
 
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")
@@ -145,9 +170,9 @@ func Markdown(in Input) string {
 		if in.HasOlderFindings || in.UnlistedFindingCount > 0 {
 			b.WriteString("_本报告未列出可交付的确认漏洞。部分记录未纳入，无法据此判断整个任务的结果。_\n\n")
 		} else if len(in.SuppressedHoneypotFindings) > 0 {
-			b.WriteString("_本次没有可交付的确认漏洞。_\n\n")
+			b.WriteString("_当前记录仅展示标题，无法据此判断验证结果。_\n\n")
 		} else {
-			b.WriteString("_本次未确认漏洞。_\n\n")
+			b.WriteString("_当前报告没有发现记录，无法据此判断测试覆盖范围或漏洞数量。_\n\n")
 		}
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
