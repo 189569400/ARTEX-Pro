@@ -287,11 +287,14 @@ func TestTargetHoneypotReporterKeepsClueSuspectedUntilParentReview(t *testing.T)
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	task.AntiHoneypotEnabled = true
 	taskID, err := parseTaskID(task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.pg.Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
 	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL: "https://127.0.0.1:9445", TaskID: taskID,
 	})
@@ -503,11 +506,14 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	task.AntiHoneypotEnabled = true
 	taskID, err := parseTaskID(task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.pg.Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
 	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL: "https://127.0.0.1:9448", TaskID: taskID,
 	})
@@ -591,11 +597,14 @@ func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	task.AntiHoneypotEnabled = true
 	taskID, err := parseTaskID(task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.pg.Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
 	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL: "https://127.0.0.1:9447", TaskID: taskID,
 	})
