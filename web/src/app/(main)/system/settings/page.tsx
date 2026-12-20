@@ -2,7 +2,20 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { useSearchParams } from "next/navigation";
+
+import {
+  CableIcon,
+  ChevronRight,
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  Link2Icon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  SquareTerminalIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -14,11 +27,14 @@ import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { HoneypotAvoidanceMetrics, SandboxProfile, Settings } from "@/lib/types";
+import { type SettingsSection, settingsSections } from "@/navigation/settings";
 
+import CyberspaceSearchSettings from "./_components/cyberspace-search";
+import { SettingsNavigation } from "./_components/settings-navigation";
 import { UpdateCard } from "./_components/update-card";
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? React.useEffect : React.useLayoutEffect;
-const settingsSkeletonCards = ["settings-1", "settings-2", "settings-3", "settings-4", "settings-5", "settings-6"];
+const settingsSkeletonCards = ["settings-1", "settings-2"];
 const defaultSandboxProfile: SandboxProfile = {
   cpu_cores: 1,
   memory_gib: 1,
@@ -29,17 +45,9 @@ const defaultSandboxProfile: SandboxProfile = {
 
 function SettingsLoading() {
   return (
-    <div
-      role="status"
-      aria-label="正在读取系统配置"
-      aria-busy="true"
-      className="columns-1 gap-4 md:gap-6 lg:columns-2"
-    >
+    <div role="status" aria-label="正在读取系统配置" aria-busy="true" className="space-y-4">
       {settingsSkeletonCards.map((id) => (
-        <div
-          key={id}
-          className="mb-4 break-inside-avoid space-y-4 rounded-xl border p-6 md:mb-6"
-        >
+        <div key={id} className="space-y-4 rounded-xl border p-5">
           <div className="h-5 w-36 animate-pulse rounded bg-muted" />
           <div className="h-4 w-full animate-pulse rounded bg-muted" />
           <div className="h-4 w-4/5 animate-pulse rounded bg-muted" />
@@ -51,6 +59,47 @@ function SettingsLoading() {
 }
 
 export default function SystemSettingsPage() {
+  return (
+    <React.Suspense fallback={<SettingsLoading />}>
+      <SettingsContent />
+    </React.Suspense>
+  );
+}
+
+function SettingsContent() {
+  const section = useSearchParams().get("section");
+  const active = settingsSections.find((item) => item.id === section) ?? settingsSections[0];
+
+  return (
+    <div className="@container mx-auto max-w-6xl space-y-5">
+      <div className="flex items-center gap-2 border-b pb-4">
+        <h1 className="font-semibold text-xl tracking-tight">系统配置</h1>
+        <div className="@3xl:flex hidden items-center gap-2 text-muted-foreground text-sm">
+          <ChevronRight aria-hidden="true" className="size-3.5" />
+          {active.group}
+          <ChevronRight aria-hidden="true" className="size-3.5" />
+          <span className="font-medium text-foreground">{active.title}</span>
+        </div>
+      </div>
+      <div className="grid @3xl:grid-cols-[14rem_minmax(0,1fr)] items-start @3xl:gap-6 gap-4">
+        <SettingsNavigation active={active} />
+        <section
+          aria-label={active.title}
+          className="min-w-0 space-y-4 [overflow-wrap:anywhere] [&_[data-slot=card-description]]:leading-relaxed"
+        >
+          {active.id === "cyberspace-search" && <CyberspaceSearchSettings />}
+          {/* 保持更新状态与表单草稿，切换分类时不中断正在进行的操作。 */}
+          <div hidden={active.id !== "updates"}>
+            <UpdateCard />
+          </div>
+          <RuntimeSettings section={active.id} />
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function RuntimeSettings({ section }: { section: SettingsSection["id"] }) {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
@@ -60,64 +109,77 @@ export default function SystemSettingsPage() {
   const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
-  const [proxyInput, setProxyInput] = React.useState("");
+  const [proxyDraft, setProxyDraft] = React.useState<string>();
   const [savingProxy, setSavingProxy] = React.useState(false);
-  const [globalProxyInput, setGlobalProxyInput] = React.useState("");
+  const [globalProxyDraft, setGlobalProxyDraft] = React.useState<string>();
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [hasSettingsSnapshot, setHasSettingsSnapshot] = React.useState(false);
+  const [snapshot, setSnapshot] = React.useState<Settings>();
   const [settingsError, setSettingsError] = React.useState("");
   const settingsLoadSequence = React.useRef(0);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
-  const [pyInterp, setPyInterp] = React.useState("");
-  const [workers, setWorkers] = React.useState("3");
+  const [pythonDraft, setPythonDraft] = React.useState<string>();
+  const [workersDraft, setWorkersDraft] = React.useState<string>();
   const [savingWorkers, setSavingWorkers] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
-  // 实验功能:noa 上下文压缩(默认关)。
-  const [noaCompaction, setNoaCompaction] = React.useState(false);
+  const [noaCompaction, setNoaCompaction] = React.useState(true);
   const [honeypotAvoidance, setHoneypotAvoidance] = React.useState(false);
   const [honeypotAvoidanceRunnerAvailable, setHoneypotAvoidanceRunnerAvailable] = React.useState(false);
   const [honeypotAvoidanceMetrics, setHoneypotAvoidanceMetrics] = React.useState<HoneypotAvoidanceMetrics | null>(null);
-  const [sandboxProfile, setSandboxProfile] = React.useState<SandboxProfile>(defaultSandboxProfile);
+  const [sandboxDraft, setSandboxDraft] = React.useState<SandboxProfile>();
+
+  // 保存任一项都会返回完整配置，其他分类尚未提交的输入要优先于这份快照。
+  const proxyInput = proxyDraft ?? snapshot?.web_search_proxy ?? "";
+  const globalProxyInput = globalProxyDraft ?? snapshot?.global_proxy ?? "";
+  const pyInterp = pythonDraft ?? snapshot?.python_interpreter ?? "";
+  const workers = workersDraft ?? String(snapshot?.workers ?? 3);
+  const sandboxProfile = sandboxDraft ?? snapshot?.sandbox_profile ?? defaultSandboxProfile;
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
   const honeypotAvoidanceStatusLabel = (() => {
+    if (honeypotAvoidance && !honeypotAvoidanceRunnerAvailable) return "已开启 · 未配置专用 Runner，无法创建隔离任务";
     if (honeypotAvoidance) return "已开启 · 仅之后新建的任务生效";
     if (honeypotAvoidanceRunnerAvailable) return "已关闭 · 可随时开启";
     return "不可开启 · 未配置专用 Sandbox Runner";
   })();
 
   const apply = React.useCallback((s: Settings) => {
+    setSnapshot(s);
     setTrafficCapture(!!s.traffic_capture);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
-    setProxyInput(s.web_search_proxy ?? "");
-    setGlobalProxyInput(s.global_proxy ?? "");
-    setPyInterp(s.python_interpreter ?? "");
-    setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
-    setNoaCompaction(!!s.noa_compaction);
-    setHoneypotAvoidance(!!(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled));
+    setNoaCompaction(s.noa_compaction ?? true);
+    setHoneypotAvoidance(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled ?? true);
     setHoneypotAvoidanceRunnerAvailable(!!(s.honeypot_avoidance_runner_available ?? s.anti_honeypot_runner_available));
     setHoneypotAvoidanceMetrics(s.honeypot_avoidance_metrics ?? null);
-    setSandboxProfile(s.sandbox_profile ?? defaultSandboxProfile);
   }, []);
 
   const saveSandboxProfile = (profile = sandboxProfile) => {
     const valid =
-      Number.isInteger(profile.cpu_cores) && profile.cpu_cores >= 1 && profile.cpu_cores <= 8 &&
-      Number.isInteger(profile.memory_gib) && profile.memory_gib >= 1 && profile.memory_gib <= 16 &&
-      Number.isInteger(profile.pids) && profile.pids >= 128 && profile.pids <= 4096 &&
-      Number.isInteger(profile.artifact_total_gib) && profile.artifact_total_gib >= 1 && profile.artifact_total_gib <= 16 &&
-      Number.isInteger(profile.artifact_max_files) && profile.artifact_max_files >= 1 && profile.artifact_max_files <= 4096;
+      Number.isInteger(profile.cpu_cores) &&
+      profile.cpu_cores >= 1 &&
+      profile.cpu_cores <= 8 &&
+      Number.isInteger(profile.memory_gib) &&
+      profile.memory_gib >= 1 &&
+      profile.memory_gib <= 16 &&
+      Number.isInteger(profile.pids) &&
+      profile.pids >= 128 &&
+      profile.pids <= 4096 &&
+      Number.isInteger(profile.artifact_total_gib) &&
+      profile.artifact_total_gib >= 1 &&
+      profile.artifact_total_gib <= 16 &&
+      Number.isInteger(profile.artifact_max_files) &&
+      profile.artifact_max_files >= 1 &&
+      profile.artifact_max_files <= 4096;
     if (!valid) {
       toast.error("请检查沙箱资源和产物配额范围");
       return;
@@ -127,18 +189,27 @@ export default function SystemSettingsPage() {
       .setSettings({ sandbox_profile: profile })
       .then((s) => {
         apply(s);
+        setSandboxDraft(undefined);
         const result = s.sandbox_profile_apply;
         const failed = result?.failed_tasks ?? [];
         const applied = result?.applied_task_ids ?? [];
         const pending = result?.pending_task_ids ?? [];
         if (failed.length > 0 || result?.discovery_error) {
-          const taskIDs = failed.map((item) => item.task_id).filter((id) => id > 0).join("、");
-          const failures = failed.length > 0
-            ? `${failed.length} 个 Runner 更新失败${taskIDs ? `（任务 ${taskIDs}）` : ""}；失败任务的新工具请求会在限额更新成功前被阻止。`
-            : "";
-          toast.error(`配置已保存；即时更新 ${applied.length} 个 Runner，${pending.length} 个等待 Runner 启动。${failures}${result?.discovery_error ?? ""}`);
+          const taskIDs = failed
+            .map((item) => item.task_id)
+            .filter((id) => id > 0)
+            .join("、");
+          const failures =
+            failed.length > 0
+              ? `${failed.length} 个 Runner 更新失败${taskIDs ? `（任务 ${taskIDs}）` : ""}；失败任务的新工具请求会在限额更新成功前被阻止。`
+              : "";
+          toast.error(
+            `配置已保存；即时更新 ${applied.length} 个 Runner，${pending.length} 个等待 Runner 启动。${failures}${result?.discovery_error ?? ""}`,
+          );
         } else if (applied.length > 0 || pending.length > 0) {
-          toast.success(`沙箱配置已保存；即时更新 ${applied.length} 个活动 Runner，${pending.length} 个任务会在 Runner 启动前应用`);
+          toast.success(
+            `沙箱配置已保存；即时更新 ${applied.length} 个活动 Runner，${pending.length} 个任务会在 Runner 启动前应用`,
+          );
         } else {
           toast.success("沙箱配置已保存；当前没有活动 Runner，新配置会用于随后启动的任务");
         }
@@ -148,14 +219,13 @@ export default function SystemSettingsPage() {
   };
 
   const updateSandboxProfile = (key: keyof SandboxProfile, value: string) => {
-    setSandboxProfile((current) => ({ ...current, [key]: value === "" ? 0 : Number(value) }));
+    setSandboxDraft({ ...sandboxProfile, [key]: value === "" ? 0 : Number(value) });
   };
 
   useIsomorphicLayoutEffect(() => {
     const cached = api.cachedSettings();
     if (!cached) return;
     apply(cached);
-    setHasSettingsSnapshot(true);
     if (api.settingsCacheIsFresh()) setLoaded(true);
   }, [apply]);
 
@@ -170,6 +240,7 @@ export default function SystemSettingsPage() {
       .setSettings({ workers: n })
       .then((s) => {
         apply(s);
+        setWorkersDraft(undefined);
         toast.success("已保存并发工作 agent 数（对之后启动的任务生效）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -182,6 +253,7 @@ export default function SystemSettingsPage() {
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((s) => {
         apply(s);
+        setPythonDraft(undefined);
         toast.success("已保存 Python 解释器配置");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -192,8 +264,8 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .detectPython()
-      .then((r) => setPyInterp(r.python_interpreter))
-      .catch(() => undefined)
+      .then((r) => setPythonDraft(r.python_interpreter))
+      .catch((error) => toast.error(`检测 Python 解释器失败：${(error as Error).message}`))
       .finally(() => setSaving(false));
   };
 
@@ -205,7 +277,6 @@ export default function SystemSettingsPage() {
       const settings = await api.settings();
       if (sequence !== settingsLoadSequence.current) return;
       apply(settings);
-      setHasSettingsSnapshot(true);
       setLoaded(true);
     } catch (error: unknown) {
       if (sequence === settingsLoadSequence.current) {
@@ -288,7 +359,9 @@ export default function SystemSettingsPage() {
       .setSettings({ honeypot_avoidance_enabled: v })
       .then((s) => {
         apply(s);
-        toast.success(v ? "已开启沙箱隔离与蜜罐捕获对抗（仅影响之后新建的任务）" : "已关闭沙箱隔离与蜜罐捕获对抗默认策略");
+        toast.success(
+          v ? "已开启沙箱隔离与蜜罐捕获对抗（仅影响之后新建的任务）" : "已关闭沙箱隔离与蜜罐捕获对抗默认策略",
+        );
       })
       .catch((e) => {
         setHoneypotAvoidance(!v);
@@ -311,7 +384,7 @@ export default function SystemSettingsPage() {
         api
           .settings()
           .then(apply)
-          .catch(() => undefined);
+          .catch(() => toast.error("无法重新读取网络搜索配置，请刷新页面"));
       })
       .finally(() => setSaving(false));
   };
@@ -348,6 +421,7 @@ export default function SystemSettingsPage() {
       .setSettings({ web_search_proxy: proxyInput.trim() })
       .then((s) => {
         apply(s);
+        setProxyDraft(undefined);
         toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -360,6 +434,7 @@ export default function SystemSettingsPage() {
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
         apply(s);
+        setGlobalProxyDraft(undefined);
         toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -388,70 +463,75 @@ export default function SystemSettingsPage() {
   // brave-free selected but no key stored and none being entered → tool stays off.
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
 
-  return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">系统配置</h1>
-        <p className="text-muted-foreground text-sm">全局运行时开关</p>
-      </div>
+  if (section === "cyberspace-search" || section === "updates") return null;
 
-      {!hasSettingsSnapshot && !settingsError ? <SettingsLoading /> : null}
-      {!hasSettingsSnapshot && settingsError ? (
-        <Card>
-          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-5">
-            <p role="alert" className="text-sm text-destructive">
-              读取系统配置失败：{settingsError}
-            </p>
-            <Button
-              variant="outline"
-              onClick={() => void loadSettings()}
-            >
-              重试
-            </Button>
-          </CardContent>
-        </Card>
-      ) : null}
-      {hasSettingsSnapshot && !loaded ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-3"
-          role={settingsError ? "alert" : "status"}
-        >
-          <p className={settingsError ? "text-sm text-destructive" : "text-muted-foreground text-sm"}>
-            {settingsError
-              ? `读取最新配置失败：${settingsError}。当前缓存配置暂不可编辑。`
-              : "正在同步最新配置…"}
+  if (section === "chat") {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+            <KeyboardIcon className="size-4" />
+            会话输入框发送键位
+          </CardTitle>
+          <CardDescription>
+            对话页与任务详情的主 Agent 会话输入框共用此设置，选择后立即生效、无需保存。
+            <br />
+            该偏好<b>只存在本浏览器</b>，不随账号同步，换浏览器或清理站点数据后需重新设置。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3">
+          <Label htmlFor="chat-send-mode" className="font-normal text-muted-foreground text-sm">
+            发送方式
+          </Label>
+          <Select value={sendMode} onValueChange={(v) => setChatSendMode(v as ChatSendMode)}>
+            <SelectTrigger id="chat-send-mode" className="w-full sm:w-72">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {CHAT_SEND_MODE_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!snapshot) {
+    if (!settingsError) return <SettingsLoading />;
+    return (
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 py-5">
+          <p role="alert" className="text-destructive text-sm">
+            读取系统配置失败：{settingsError}
           </p>
-          {settingsError ? (
-            <Button variant="outline" onClick={() => void loadSettings()}>
-              重试
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
+          <Button variant="outline" onClick={() => void loadSettings()}>
+            重试
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
 
-      {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（brave/tavily
-          的 key 输入是条件渲染）。grid 会按最高的一张撑满整行、在旁边留下大片空白，
-          多列则自动按内容高度平衡填充。卡片间距靠 mb 而非 gap——多列布局下
-          column-gap 只管列间距，行间距要由子元素自己给。 */}
-      <div hidden={!hasSettingsSnapshot} className="columns-1 gap-4 md:gap-6 lg:columns-2">
-        <UpdateCard />
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
+  let cards: React.ReactNode;
+  if (section === "traffic") {
+    cards = (
+      <>
+        <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
               <RadioTowerIcon className="size-4" />
               流量捕获
             </CardTitle>
             <CardDescription>
-              开启后，所有 Agent 的 HTTP 流量经记录代理全量落库，并向 Agent 注入 traffic_search / traffic_get
-              工具与代理配置（提示词含代理说明）。
-              <br />
-              关闭（默认）时不记录任何流量：Agent
-              <b>不会</b>拿到代理配置与流量工具，提示词也<b>不含</b>代理相关内容。切换后会即时重建 Agent 生效。
+              记录所有 Agent 的 HTTP 流量，并提供流量查询工具和代理配置。新部署默认开启，切换时立即重建 Agent。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
+            <Label htmlFor="traffic-capture" className="font-normal text-muted-foreground text-sm">
               {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
             </Label>
             <Switch
@@ -463,116 +543,266 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
 
-        {honeypotAvoidance || honeypotAvoidanceRunnerAvailable ? (
-          <Card className="mb-4 break-inside-avoid md:mb-6">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <CpuIcon className="size-4" />
-                沙箱资源与任务产物
-              </CardTitle>
-              <CardDescription>
-                保存后立即更新活动 Runner 的 CPU、内存和进程上限；任务产物配额也会按新值校验。更新失败的任务会显示出来，且新的工具请求不会按旧限额继续执行。
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-5">
-              <div className="grid gap-4 sm:grid-cols-3">
-                <div className="space-y-2">
-                  <Label htmlFor="sandbox-cpu">逻辑 CPU 核数</Label>
-                  <Input
-                    id="sandbox-cpu"
-                    type="number"
-                    min={1}
-                    max={8}
-                    step={1}
-                    value={sandboxProfile.cpu_cores}
-                    disabled={!loaded || saving}
-                    onChange={(event) => updateSandboxProfile("cpu_cores", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="sandbox-memory">内存上限（GiB）</Label>
-                  <Input
-                    id="sandbox-memory"
-                    type="number"
-                    min={1}
-                    max={16}
-                    step={1}
-                    value={sandboxProfile.memory_gib}
-                    disabled={!loaded || saving}
-                    onChange={(event) => updateSandboxProfile("memory_gib", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="sandbox-pids">最大进程/线程数</Label>
-                  <Input
-                    id="sandbox-pids"
-                    type="number"
-                    min={128}
-                    max={4096}
-                    step={1}
-                    value={sandboxProfile.pids}
-                    disabled={!loaded || saving}
-                    onChange={(event) => updateSandboxProfile("pids", event.target.value)}
-                  />
-                </div>
-              </div>
-              <p className="text-muted-foreground text-xs">
-                进程/线程共享此上限，默认 256；浏览器自动化或高并发扫描可调高。Runner 根文件系统保持只读。
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <Link2Icon className="size-4" />
+              Agent 自动绑定流量
+            </CardTitle>
+            <CardDescription id="agent-traffic-binding-description">
+              报告 Agent 会在漏洞入库时核对并关联已有的 HTTP 流量。没有匹配流量时仍可上报，也可手动绑定。
+              <b>开启后从下一轮生效，会增加 Token 消耗。</b>关闭后立即停止新的自动绑定。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex items-center justify-between gap-4">
+            <Label htmlFor="agent-traffic-binding" className="font-normal text-muted-foreground text-sm">
+              {agentTrafficBinding ? "已开启 · 会增加 Token 消耗" : "已关闭 · 可继续人工绑定"}
+            </Label>
+            <Switch
+              id="agent-traffic-binding"
+              aria-describedby="agent-traffic-binding-description"
+              checked={agentTrafficBinding}
+              disabled={!loaded || saving}
+              onCheckedChange={toggleAgentTrafficBinding}
+            />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <CableIcon className="size-4" />
+              全局代理
+            </CardTitle>
+            <CardDescription>
+              设置 Agent 目标流量的出口，支持 HTTP、HTTPS 和 SOCKS5。留空时直连。网络搜索和 LLM 代理单独配置。
+              开启流量捕获后，此代理作为记录代理的上游。关闭捕获后，部分命令行工具可能不支持 SOCKS5。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            <Label htmlFor="global-proxy" className="font-normal text-muted-foreground text-sm">
+              代理地址
+            </Label>
+            <div className="flex items-center gap-2">
+              <Input
+                id="global-proxy"
+                autoComplete="off"
+                placeholder="http://host:port 或 socks5://host:port"
+                value={globalProxyInput}
+                disabled={!loaded || savingGlobalProxy}
+                onChange={(e) => setGlobalProxyDraft(e.target.value)}
+              />
+              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
+                保存
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-xs">
+              {globalProxyInput !== (snapshot.global_proxy ?? "") && "有未保存的更改 · "}
+              {snapshot.global_proxy?.trim() ? "已配置全局代理" : "当前未配置全局代理"}
+            </p>
+          </CardContent>
+        </Card>
+      </>
+    );
+  } else if (section === "web-search") {
+    cards = (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+            <SearchIcon className="size-4" />
+            网络搜索
+          </CardTitle>
+          <CardDescription>
+            启用后，可在各 Agent 中单独开启 web_search，获取标题、链接和摘要。网页正文由 WebFetch 获取。
+            网络搜索独立于流量捕获，使用单独的出口代理。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-4">
+            <Label htmlFor="web-search" className="font-normal text-muted-foreground text-sm">
+              {webSearch ? "总开关已开启 · 可在各 Agent 配置里单独启用" : "已关闭 · 各 Agent 无法启用网络搜索"}
+            </Label>
+            <Switch
+              id="web-search"
+              checked={webSearch}
+              disabled={!loaded || saving}
+              onCheckedChange={(v) => {
+                setWebSearch(v); // optimistic
+                saveWebSearch({ web_search_enabled: v });
+              }}
+            />
+          </div>
+
+          {webSearch && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Label className="font-normal text-muted-foreground text-sm">搜索来源</Label>
+              <Select
+                value={backend}
+                disabled={!loaded || saving}
+                onValueChange={(v) => {
+                  setBackend(v); // optimistic
+                  saveWebSearch({ web_search_backend: v });
+                }}
+              >
+                <SelectTrigger className="w-56 max-w-full" aria-label="搜索来源">
+                  <SelectValue placeholder="选择来源" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
+                  <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
+                  <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
+                  <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
+          {webSearch && backend === "deepseek" && (
+            <div className="flex flex-col gap-2 rounded-md border border-border/60 bg-muted/30 p-3">
+              <p className="font-medium text-sm">DeepSeek 官方联网搜索</p>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                该来源直接复用<b>当前激活的 LLM 配置</b>。因此它
+                <b>仅支持 DeepSeek 官方模型</b>，且该配置<b>必须使用 anthropic 协议</b>
+                ——DeepSeek 的 OpenAI 协议端点不支持服务端搜索。切换 LLM 配置后此来源可能失效。
               </p>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="sandbox-artifact-total">单任务证据总量（GiB）</Label>
-                  <Input
-                    id="sandbox-artifact-total"
-                    type="number"
-                    min={1}
-                    max={16}
-                    step={1}
-                    value={sandboxProfile.artifact_total_gib}
-                    disabled={!loaded || saving}
-                    onChange={(event) => updateSandboxProfile("artifact_total_gib", event.target.value)}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="sandbox-artifact-count">单任务最多证据文件数</Label>
-                  <Input
-                    id="sandbox-artifact-count"
-                    type="number"
-                    min={1}
-                    max={4096}
-                    step={1}
-                    value={sandboxProfile.artifact_max_files}
-                    disabled={!loaded || saving}
-                    onChange={(event) => updateSandboxProfile("artifact_max_files", event.target.value)}
-                  />
-                </div>
-              </div>
-              <p className="text-muted-foreground text-xs">保存的文件可以在任务中下载，并随任务归档保存。</p>
-              <div className="flex flex-wrap justify-end gap-2">
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
+                费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
+                （无摘要），需要正文时由 WebFetch 抓取。
+              </p>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。
+              </p>
+            </div>
+          )}
+
+          {webSearch && backend === "brave-free" && (
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="brave-key" className="font-normal text-muted-foreground text-sm">
+                Brave Search API Key
+                {braveKeySet && <span className="ml-2 text-emerald-500 text-xs">已配置</span>}
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="brave-key"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
+                  value={braveKeyInput}
+                  disabled={!loaded || savingKey}
+                  onChange={(e) => setBraveKeyInput(e.target.value)}
+                />
                 <Button
                   type="button"
-                  variant="outline"
-                  disabled={!loaded || saving}
-                  onClick={() => saveSandboxProfile(defaultSandboxProfile)}
+                  onClick={saveBraveKey}
+                  disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
                 >
-                  恢复默认值
-                </Button>
-                <Button type="button" disabled={!loaded || saving} onClick={() => saveSandboxProfile()}>
-                  保存沙箱配置
+                  保存
                 </Button>
               </div>
-            </CardContent>
-          </Card>
-        ) : null}
+              {braveNeedsKey && (
+                <p className="text-amber-500 text-xs">
+                  已选择 Brave 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
+                </p>
+              )}
+              <p className="text-muted-foreground text-xs">
+                免费版额度约 2,000 次/月。前往 https://brave.com/search/api/ 获取 Key。
+              </p>
+            </div>
+          )}
 
-        <Card className="mb-4 break-inside-avoid md:mb-6">
+          {webSearch && backend === "tavily" && (
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="tavily-key" className="font-normal text-muted-foreground text-sm">
+                Tavily Search API Key
+                {tavilyKeySet && <span className="ml-2 text-emerald-500 text-xs">已配置</span>}
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="tavily-key"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
+                  value={tavilyKeyInput}
+                  disabled={!loaded || savingTavilyKey}
+                  onChange={(e) => setTavilyKeyInput(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  onClick={saveTavilyKey}
+                  disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
+                >
+                  保存
+                </Button>
+              </div>
+              {webSearch && backend === "tavily" && !tavilyKeySet && (
+                <p className="text-amber-500 text-xs">
+                  已选择 Tavily 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
+                </p>
+              )}
+              <p className="text-muted-foreground text-xs">前往 https://tavily.com 注册并获取 API Key。</p>
+            </div>
+          )}
+
+          {webSearch && (
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="ws-proxy" className="font-normal text-muted-foreground text-sm">
+                出口代理（可选）
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="ws-proxy"
+                  autoComplete="off"
+                  placeholder="http://host:port 或 socks5://host:port（留空=直连）"
+                  value={proxyInput}
+                  disabled={!loaded || savingProxy}
+                  onChange={(e) => setProxyDraft(e.target.value)}
+                />
+                <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                  保存
+                </Button>
+              </div>
+              <p className="text-muted-foreground text-xs">
+                独立出口代理，仅用于访问搜索端点（VPN/SOCKS 等）。与记录流量的 MITM 代理无关；网络不通时经此代理访问。
+              </p>
+            </div>
+          )}
+
+          {webSearch && (
+            <div className="flex items-center justify-between gap-4 border-t pt-4">
+              <p className="text-muted-foreground text-xs">
+                用当前配置（来源 + 代理 + Key）实际搜索一次「test」，验证是否可用。
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={runTest}
+                disabled={!loaded || testing}
+                className="shrink-0"
+              >
+                {testing ? "测试中…" : "测试搜索"}
+              </Button>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  } else if (section === "sandbox") {
+    cards = (
+      <>
+        <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
               <ShieldAlertIcon className="size-4" />
               沙箱隔离与蜜罐捕获对抗
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
-              对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。疑似风险会调用任务当前已激活的 LLM 辅助识别与评估，并提供裁定建议。任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
+              默认开启，仅影响新建任务。专用 Runner 未就绪时，系统会拒绝创建需要隔离的任务。
+              对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。疑似风险会调用任务当前已激活的
+              LLM 辅助识别与评估，并提供裁定建议。任务的命令、文件操作和目标访问放到每任务独立的非 root
+              Runner；目标流量强制经过 Supervisor、egress
+              策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其
+              CPU、内存、网络资源，性能将会降低。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
@@ -607,360 +837,119 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
 
-        <Card className="mb-4 break-inside-avoid md:mb-6">
+        <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              Agent 自动绑定流量
-            </CardTitle>
-            <CardDescription id="agent-traffic-binding-description">
-              默认关闭。开启后，漏洞入库时触发的报告 Agent 会核对已有 HTTP 请求/响应，关联对应流量后再编写报告。
-              <b>查阅数据包及额外的工具调用会增加 Token 消耗。</b>
-              <br />
-              TCP、未抓包或没有匹配流量时仍可正常上报。此开关不影响流量捕获、人工绑定及已保存证据的查看。 对下一轮 Agent
-              生效；关闭后会立即拒绝新的自动绑定。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="agent-traffic-binding" className="text-sm font-normal text-muted-foreground">
-              {agentTrafficBinding ? "已开启 · 会增加 Token 消耗" : "已关闭 · 可继续人工绑定"}
-            </Label>
-            <Switch
-              id="agent-traffic-binding"
-              aria-describedby="agent-traffic-binding-description"
-              checked={agentTrafficBinding}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleAgentTrafficBinding}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              全局代理
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <CpuIcon className="size-4" />
+              沙箱资源与任务产物
             </CardTitle>
             <CardDescription>
-              所有 Agent 的<b>目标流量</b>经此代理出网（隐藏源 IP / 走跳板）。支持 <b>http / https / socks5</b>，可带{" "}
-              <code>user:pass</code> 认证。留空=直连。
-              <br />
-              开启<b>流量捕获</b>时，它作为记录代理的<b>上游</b>（流量仍全量落库，再经此代理出网）；关闭捕获时，直接注入
-              Agent 的 bash / WebFetch 出网。与网络搜索代理、LLM 代理相互独立。
-              <br />
-              <b>提示</b>：socks5 在<b>关闭捕获</b>时依赖各命令行工具对 <code>ALL_PROXY</code> 的支持（curl
-              可用，部分工具可能忽略）； 若主要用 socks5，建议开启流量捕获——此路径由 MITM
-              亲自拨号，工具无感知、稳定生效。
+              沙箱 Runner 启动时自动应用配额。保存后立即更新活动 Runner 的资源限制和任务产物配额。
+              若更新失败，相关任务的新工具请求会暂停，直到限额更新成功。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
-              代理地址
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="global-proxy"
-                autoComplete="off"
-                placeholder="socks5://user:pass@host:1080 或 http://host:port（留空=直连）"
-                value={globalProxyInput}
-                disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => setGlobalProxyInput(e.target.value)}
-              />
-              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
-                保存
-              </Button>
+          <CardContent className="space-y-5">
+            {!honeypotAvoidanceRunnerAvailable && (
+              <p className="rounded-lg bg-muted px-3 py-2 text-muted-foreground text-sm">
+                当前未配置专用 Runner。可先保存配额，配置完成后随沙箱任务自动生效。
+              </p>
+            )}
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label htmlFor="sandbox-cpu">逻辑 CPU 核数</Label>
+                <Input
+                  id="sandbox-cpu"
+                  type="number"
+                  min={1}
+                  max={8}
+                  step={1}
+                  value={sandboxProfile.cpu_cores}
+                  disabled={!loaded || saving}
+                  onChange={(event) => updateSandboxProfile("cpu_cores", event.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="sandbox-memory">内存上限（GiB）</Label>
+                <Input
+                  id="sandbox-memory"
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={1}
+                  value={sandboxProfile.memory_gib}
+                  disabled={!loaded || saving}
+                  onChange={(event) => updateSandboxProfile("memory_gib", event.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="sandbox-pids">最大进程/线程数</Label>
+                <Input
+                  id="sandbox-pids"
+                  type="number"
+                  min={128}
+                  max={4096}
+                  step={1}
+                  value={sandboxProfile.pids}
+                  disabled={!loaded || saving}
+                  onChange={(event) => updateSandboxProfile("pids", event.target.value)}
+                />
+              </div>
             </div>
             <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim() ? "已配置 · 所有目标流量经此代理出网" : "未配置 · 目标流量直连出网"}
+              进程/线程共享此上限，默认 256；浏览器自动化或高并发扫描可调高。Runner 根文件系统保持只读。
             </p>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldAlertIcon className="size-4" />
-              操作约束注入
-            </CardTitle>
-            <CardDescription>
-              将任务总览中的 AI 约束与目标端口范围写入对应 Agent 的系统提示，下一轮生效。
-              关闭提示注入后，沙箱仍会校验目标端口和资产规则。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="inject-planner" className="text-sm font-normal text-muted-foreground">
-                注入规划者（planner）{injectPlanner ? " · 已开启" : " · 已关闭"}
-              </Label>
-              <Switch
-                id="inject-planner"
-                checked={injectPlanner}
-                disabled={!loaded}
-                onCheckedChange={toggleInjectPlanner}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="inject-worker" className="text-sm font-normal text-muted-foreground">
-                注入执行者（worker）{injectWorker ? " · 已开启" : " · 已关闭"}
-              </Label>
-              <Switch
-                id="inject-worker"
-                checked={injectWorker}
-                disabled={!loaded}
-                onCheckedChange={toggleInjectWorker}
-              />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <FlaskConicalIcon className="size-4" />
-              noa 上下文压缩
-            </CardTitle>
-            <CardDescription>
-              尚在验证中的机制，默认关闭。可能改变 Agent 行为或影响稳定性，请在了解影响后启用。
-              <br />
-              作者在 norma v0.4.0 引入的模型驱动压缩机制（当前依赖 v0.4.3）。开启后平台接入的四类
-              Agent（
-              <b>规划者 / 执行者 / 主 Agent / 对话</b>）改用 noa 接管上下文，取代内置压缩，原始对话按 Agent Session ID
-              持久归档到 ARTEX-Pro 数据目录的 noa 子目录，便于回溯。切换即时生效（对之后启动的运行生效），无需重建 Agent；
-              关闭后立即恢复内置压缩。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              {noaCompaction ? "已开启" : "已关闭"}
-            </Label>
-            <Switch
-              id="noa-compaction"
-              checked={noaCompaction}
-              disabled={!loaded}
-              onCheckedChange={toggleNoaCompaction}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <SearchIcon className="size-4" />
-              网络搜索
-            </CardTitle>
-            <CardDescription>
-              这是网络搜索的<b>总开关 + 来源配置</b>。开启后，才能在<b>每个 Agent 的配置</b>里单独选择是否启用
-              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。网络搜索<b>不走</b>
-              记录代理，独立于流量捕获。
-              <br />
-              来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="web-search" className="text-sm font-normal text-muted-foreground">
-                {webSearch ? "总开关已开启 · 可在各 Agent 配置里单独启用" : "已关闭 · 各 Agent 无法启用网络搜索"}
-              </Label>
-              <Switch
-                id="web-search"
-                checked={webSearch}
-                disabled={!loaded || saving}
-                onCheckedChange={(v) => {
-                  setWebSearch(v); // optimistic
-                  saveWebSearch({ web_search_enabled: v });
-                }}
-              />
-            </div>
-
-            {webSearch && (
-              <div className="flex items-center justify-between gap-4">
-                <Label className="text-sm font-normal text-muted-foreground">搜索来源</Label>
-                <Select
-                  value={backend}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="sandbox-artifact-total">单任务证据总量（GiB）</Label>
+                <Input
+                  id="sandbox-artifact-total"
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={1}
+                  value={sandboxProfile.artifact_total_gib}
                   disabled={!loaded || saving}
-                  onValueChange={(v) => {
-                    setBackend(v); // optimistic
-                    saveWebSearch({ web_search_backend: v });
-                  }}
-                >
-                  <SelectTrigger className="w-48 shrink-0">
-                    <SelectValue placeholder="选择来源" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
-                    <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
-                    <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
-                    <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
-                  </SelectContent>
-                </Select>
+                  onChange={(event) => updateSandboxProfile("artifact_total_gib", event.target.value)}
+                />
               </div>
-            )}
-
-            {webSearch && backend === "deepseek" && (
-              <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
-                <p className="text-sm font-medium">DeepSeek 官方联网搜索</p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  该来源直接复用<b>当前激活的 LLM 配置</b>。因此它
-                  <b>仅支持 DeepSeek 官方模型</b>，且该配置<b>必须使用 anthropic 协议</b>
-                  ——DeepSeek 的 OpenAI 协议端点不支持服务端搜索。切换 LLM 配置后此来源可能失效。
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
-                  费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
-                  （无摘要），需要正文时由 WebFetch 抓取。
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。
-                </p>
+              <div className="space-y-2">
+                <Label htmlFor="sandbox-artifact-count">单任务最多证据文件数</Label>
+                <Input
+                  id="sandbox-artifact-count"
+                  type="number"
+                  min={1}
+                  max={4096}
+                  step={1}
+                  value={sandboxProfile.artifact_max_files}
+                  disabled={!loaded || saving}
+                  onChange={(event) => updateSandboxProfile("artifact_max_files", event.target.value)}
+                />
               </div>
-            )}
-
-            {webSearch && backend === "brave-free" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
-                  Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="brave-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
-                    value={braveKeyInput}
-                    disabled={!loaded || savingKey}
-                    onChange={(e) => setBraveKeyInput(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveBraveKey}
-                    disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
-                  >
-                    保存
-                  </Button>
-                </div>
-                {braveNeedsKey && (
-                  <p className="text-xs text-amber-500">
-                    已选择 Brave 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
-                  </p>
-                )}
-                <p className="text-muted-foreground text-xs">
-                  免费版额度约 2,000 次/月。前往 https://brave.com/search/api/ 获取 Key。
-                </p>
-              </div>
-            )}
-
-            {webSearch && backend === "tavily" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
-                  Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="tavily-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
-                    value={tavilyKeyInput}
-                    disabled={!loaded || savingTavilyKey}
-                    onChange={(e) => setTavilyKeyInput(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveTavilyKey}
-                    disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
-                  >
-                    保存
-                  </Button>
-                </div>
-                {webSearch && backend === "tavily" && !tavilyKeySet && (
-                  <p className="text-xs text-amber-500">
-                    已选择 Tavily 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
-                  </p>
-                )}
-                <p className="text-muted-foreground text-xs">前往 https://tavily.com 注册并获取 API Key。</p>
-              </div>
-            )}
-
-            {webSearch && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="ws-proxy" className="text-sm font-normal text-muted-foreground">
-                  出口代理（可选）
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="ws-proxy"
-                    autoComplete="off"
-                    placeholder="http://host:port 或 socks5://host:port（留空=直连）"
-                    value={proxyInput}
-                    disabled={!loaded || savingProxy}
-                    onChange={(e) => setProxyInput(e.target.value)}
-                  />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
-                    保存
-                  </Button>
-                </div>
-                <p className="text-muted-foreground text-xs">
-                  独立出口代理，仅用于访问搜索端点（VPN/SOCKS 等）。与记录流量的 MITM 代理无关；网络不通时经此代理访问。
-                </p>
-              </div>
-            )}
-
-            {webSearch && (
-              <div className="flex items-center justify-between gap-4 border-t pt-4">
-                <p className="text-muted-foreground text-xs">
-                  用当前配置（来源 + 代理 + Key）实际搜索一次「test」，验证是否可用。
-                </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={runTest}
-                  disabled={!loaded || testing}
-                  className="shrink-0"
-                >
-                  {testing ? "测试中…" : "测试搜索"}
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              自定义脚本 · Python 解释器
-            </CardTitle>
-            <CardDescription>
-              自定义 <b>script</b> 类型工具用它跑 Python。开机会自动检测（python3 优先）；此处可手填 venv /
-              特定版本的绝对路径，留空则运行时自动检测。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-center gap-2">
-              <Input
-                className="font-mono text-sm"
-                placeholder="/usr/bin/python3（留空=自动检测）"
-                value={pyInterp}
+            </div>
+            <p className="text-muted-foreground text-xs">保存的文件可以在任务中下载，并随任务归档保存。</p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
                 disabled={!loaded || saving}
-                onChange={(e) => setPyInterp(e.target.value)}
-              />
-              <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
-                重新检测
+                onClick={() => saveSandboxProfile(defaultSandboxProfile)}
+              >
+                恢复默认值
               </Button>
-              <Button onClick={savePython} disabled={!loaded || saving}>
-                保存
+              <Button type="button" disabled={!loaded || saving} onClick={() => saveSandboxProfile()}>
+                保存沙箱配置
               </Button>
             </div>
           </CardContent>
         </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
+      </>
+    );
+  } else if (section === "agent") {
+    cards = (
+      <>
+        <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
               <CpuIcon className="size-4" />
               工作并发 · Work Agent 数
             </CardTitle>
@@ -974,11 +963,12 @@ export default function SystemSettingsPage() {
               <Input
                 type="number"
                 min={1}
+                aria-label="工作 Agent 并发数"
                 className="w-32 font-mono text-sm"
                 placeholder="3"
                 value={workers}
                 disabled={!loaded || savingWorkers}
-                onChange={(e) => setWorkers(e.target.value)}
+                onChange={(e) => setWorkersDraft(e.target.value)}
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
                 保存
@@ -987,37 +977,120 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
 
-        <Card className="mb-4 break-inside-avoid md:mb-6">
+        <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <KeyboardIcon className="size-4" />
-              会话输入框发送键位
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <ShieldAlertIcon className="size-4" />
+              操作约束注入
             </CardTitle>
             <CardDescription>
-              对话页与任务详情的主 Agent 会话输入框共用此设置，选择后立即生效、无需保存。
-              <br />
-              该偏好<b>只存在本浏览器</b>，不随账号同步，换浏览器或清理站点数据后需重新设置。
+              将任务总览中的 AI 约束与目标端口范围写入对应 Agent 的系统提示，下一轮生效。
+              关闭提示注入后，沙箱仍会校验目标端口和资产规则。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="inject-planner" className="font-normal text-muted-foreground text-sm">
+                注入规划者（planner）{injectPlanner ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="inject-planner"
+                checked={injectPlanner}
+                disabled={!loaded}
+                onCheckedChange={toggleInjectPlanner}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="inject-worker" className="font-normal text-muted-foreground text-sm">
+                注入执行者（worker）{injectWorker ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="inject-worker"
+                checked={injectWorker}
+                disabled={!loaded}
+                onCheckedChange={toggleInjectWorker}
+              />
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <FlaskConicalIcon className="size-4" />
+              noa 上下文压缩
+            </CardTitle>
+            <CardDescription>
+              实验功能，默认开启。新启动的规划者、执行者、主 Agent 和对话会使用 noa 压缩上下文。
+              原始对话和工具结果按会话归档到数据目录的 noa 子目录。此功能可能影响 Agent
+              行为和稳定性，关闭后恢复内置压缩。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="chat-send-mode" className="text-sm font-normal text-muted-foreground">
-              发送方式
+            <Label htmlFor="noa-compaction" className="font-normal text-muted-foreground text-sm">
+              {noaCompaction ? "已开启" : "已关闭"}
             </Label>
-            <Select value={sendMode} onValueChange={(v) => setChatSendMode(v as ChatSendMode)}>
-              <SelectTrigger id="chat-send-mode" className="w-72">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {CHAT_SEND_MODE_OPTIONS.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <Switch
+              id="noa-compaction"
+              aria-label="noa 上下文压缩"
+              checked={noaCompaction}
+              disabled={!loaded}
+              onCheckedChange={toggleNoaCompaction}
+            />
           </CardContent>
         </Card>
-      </div>
-    </div>
+      </>
+    );
+  } else if (section === "scripts") {
+    cards = (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+            <SquareTerminalIcon className="size-4" />
+            自定义脚本 · Python 解释器
+          </CardTitle>
+          <CardDescription>
+            自定义 <b>script</b> 类型工具用它跑 Python。开机会自动检测（python3 优先）；此处可手填 venv /
+            特定版本的绝对路径，留空则运行时自动检测。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              aria-label="Python 解释器路径"
+              className="min-w-0 flex-auto font-mono text-sm sm:w-auto"
+              placeholder="/usr/bin/python3（留空=自动检测）"
+              value={pyInterp}
+              disabled={!loaded || saving}
+              onChange={(e) => setPythonDraft(e.target.value)}
+            />
+            <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
+              重新检测
+            </Button>
+            <Button onClick={savePython} disabled={!loaded || saving}>
+              保存
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <>
+      {!loaded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3" role={settingsError ? "alert" : "status"}>
+          <p className={settingsError ? "text-destructive text-sm" : "text-muted-foreground text-sm"}>
+            {settingsError ? `读取最新配置失败：${settingsError}。当前缓存配置暂不可编辑。` : "正在同步最新配置…"}
+          </p>
+          {settingsError ? (
+            <Button variant="outline" onClick={() => void loadSettings()}>
+              重试
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {cards}
+    </>
   );
 }

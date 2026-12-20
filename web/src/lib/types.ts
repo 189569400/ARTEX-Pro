@@ -1432,11 +1432,9 @@ export interface Settings {
   // 操作约束注入范围(默认都开):把任务的 allow/deny 约束拼进对应 agent 的系统提示。
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
-  // 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent(planner/
-  // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
-  // 之后启动的 run 生效。
+  // 默认开启，服务端保留已保存的选择。切换只影响之后启动的运行。
   noa_compaction?: boolean;
-  // 蜜罐识别与规避是新建任务的默认执行策略；每个任务创建时会固化为独立快照。
+  // 总开关默认开启，显式关闭会保留。已有任务继续使用创建时保存的快照。
   honeypot_avoidance_enabled?: boolean;
   honeypot_avoidance_runner_available?: boolean;
   // 兼容旧客户端的字段；新代码应使用 honeypot_avoidance_*。

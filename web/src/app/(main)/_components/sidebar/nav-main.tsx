@@ -101,7 +101,7 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 }
 
 export function NavMain({ items }: NavMainProps) {
-  const rawPath = usePathname();
+  const rawPath = usePathname().replace(/\/+$/, "") || "/";
   // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
   const path = (() => {
     try {
@@ -187,10 +187,13 @@ function InterceptPendingBadge() {
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);
-      } catch { /* ignore */ }
+      } catch {
+        // 临时请求失败时保留上一次计数，下一轮继续刷新。
+        return;
+      }
     }
-    poll();
-    const t = setInterval(poll, 5000);
+    void poll();
+    const t = setInterval(() => void poll(), 5000);
     return () => { live = false; clearInterval(t); };
   }, []);
   if (count === 0) return null;

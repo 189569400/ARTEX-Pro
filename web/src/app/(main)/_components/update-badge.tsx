@@ -7,6 +7,7 @@ import Link from "next/link";
 import { ArrowUpCircleIcon } from "lucide-react";
 
 import { api } from "@/lib/api";
+import { settingsHref } from "@/navigation/settings";
 
 /**
  * 顶栏的"有新版本"提示：整页加载时查一次，有更新就在版本号旁边亮出来，
@@ -41,7 +42,7 @@ export function UpdateBadge() {
 
   return (
     <Link
-      href="/system/settings"
+      href={settingsHref("updates")}
       title={`发现新版本 ${latest}，点击前往更新`}
       className="inline-flex items-center gap-1.5 rounded-full bg-primary px-2.5 py-1 font-medium text-primary-foreground text-xs transition-opacity hover:opacity-90"
     >

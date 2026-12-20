@@ -3360,7 +3360,7 @@ function CreateTaskSheet({
       .settings()
       .then((settings) => {
         if (!active) return;
-        const enabled = settings.honeypot_avoidance_enabled ?? settings.anti_honeypot_enabled ?? false;
+        const enabled = settings.honeypot_avoidance_enabled ?? settings.anti_honeypot_enabled ?? true;
         setHoneypotAvoidanceAvailable(enabled);
         setHoneypotAvoidanceEnabled(enabled);
         setHoneypotAvoidanceSettingsFailed(false);

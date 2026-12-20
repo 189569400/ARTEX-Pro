@@ -3342,7 +3342,9 @@ export const settings: Settings = {
   constraints_inject_worker: true,
   llm_pool_enabled: true,
   llm_pool_bind_fallback: false,
-  noa_compaction: false,
+  noa_compaction: true,
+  honeypot_avoidance_enabled: true,
+  honeypot_avoidance_runner_available: true,
 };
 
 // ── LLM 轮询（故障转移）──────────────────────────────────────────────────────

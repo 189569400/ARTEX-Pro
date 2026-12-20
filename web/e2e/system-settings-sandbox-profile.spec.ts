@@ -67,6 +67,31 @@ test.beforeEach(async ({ context, baseURL }) => {
   await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
 });
 
+test("保留显式关闭的 noa 设置，切换时只保存当前开关", async ({ page }) => {
+  const readSavedPatch = await mockSettings(page, {});
+  await page.goto("/system/settings?section=agent");
+  const noa = page.getByRole("switch", { name: "noa 上下文压缩" });
+  await expect(noa).toBeEnabled();
+  await expect(noa).not.toBeChecked();
+  expect(readSavedPatch()).toBeUndefined();
+  await noa.click();
+  await expect.poll(readSavedPatch).toEqual({ noa_compaction: true });
+  await expect(noa).toBeChecked();
+});
+
+test("保留显式关闭的沙箱总开关，重新开启只提交隔离设置", async ({ page }) => {
+  const readSavedPatch = await mockSettings(page, {});
+  await page.goto("/system/settings?section=sandbox");
+  const isolation = page.locator("#honeypot-avoidance");
+  await expect(isolation).toBeEnabled();
+  await expect(isolation).not.toBeChecked();
+  expect(readSavedPatch()).toBeUndefined();
+  await isolation.click();
+  await expect.poll(readSavedPatch).toEqual({ honeypot_avoidance_enabled: true });
+  await expect(isolation).toBeEnabled();
+  await expect(isolation).toBeChecked();
+});
+
 test("保存沙箱资源后显示即时应用与等待状态", async ({ page }) => {
   const readSavedPatch = await mockSettings(page, {
     applied_task_ids: [41],
@@ -75,6 +100,8 @@ test("保存沙箱资源后显示即时应用与等待状态", async ({ page }) 
   });
 
   await page.goto("/system/settings");
+  await page.getByLabel("代理地址", { exact: true }).fill("draft");
+  await page.getByRole("link", { name: "沙箱隔离", exact: true }).click();
   await expect(page.getByRole("button", { name: "保存沙箱配置" })).toBeEnabled();
   await page.getByLabel("逻辑 CPU 核数").fill("2");
   await page.getByRole("button", { name: "保存沙箱配置" }).click();
@@ -89,6 +116,8 @@ test("保存沙箱资源后显示即时应用与等待状态", async ({ page }) 
     },
   });
   await expect(page.getByLabel("逻辑 CPU 核数")).toHaveValue("2");
+  await page.getByRole("link", { name: "流量与代理", exact: true }).click();
+  await expect(page.getByLabel("代理地址", { exact: true })).toHaveValue("draft");
 });
 
 test("Runner 即时更新失败时显示失败任务并提示阻止新请求", async ({ page }) => {
@@ -98,7 +127,7 @@ test("Runner 即时更新失败时显示失败任务并提示阻止新请求", a
     failed_tasks: [{ task_id: 9041, error: "Runner unavailable" }],
   });
 
-  await page.goto("/system/settings");
+  await page.goto("/system/settings?section=sandbox");
   await expect(page.getByRole("button", { name: "保存沙箱配置" })).toBeEnabled();
   await page.getByLabel("逻辑 CPU 核数").fill("2");
   await page.getByRole("button", { name: "保存沙箱配置" }).click();

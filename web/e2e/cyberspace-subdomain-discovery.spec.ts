@@ -86,6 +86,7 @@ test("new task clears cyberspace providers when red-team opt-in is withdrawn", a
   await page.getByRole("button", { name: "新建任务" }).click();
 
   const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox", { name: "沙箱隔离与蜜罐捕获对抗" })).toBeChecked();
   await expect(dialog.getByText("红队专项", { exact: true })).toBeVisible();
   await expect(dialog.getByText(/可能消耗供应商查询额度与 LLM Token/)).toBeVisible();
   await expect(dialog.getByText(/FOFA 还提供 ICP、\s*证书组织及被动服务信息/)).toBeVisible();
@@ -111,6 +112,7 @@ test("new task clears cyberspace providers when red-team opt-in is withdrawn", a
   await dialog.getByRole("button", { name: "创建", exact: true }).click();
 
   await expect(dialog).toBeHidden();
+  expect(createRequest.body?.honeypot_avoidance_enabled).toBe(true);
   expect(createRequest.body?.cyberspace_search_enabled).toBe(false);
   expect(createRequest.body?.cyberspace_provider_ids).toEqual([]);
 });
