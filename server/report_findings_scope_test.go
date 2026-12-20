@@ -4,11 +4,110 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/traffic"
 )
+
+func TestTaskReportPreservesEvidenceAcrossIsolationModes(t *testing.T) {
+	if dsn, _, err := db.DSN(); err != nil || !validSandboxTestDSN(dsn) {
+		t.Skip("需要独立的本地 PostgreSQL 测试库")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m}
+	// 系统允许该选项后，才能对照同一环境中两种任务配置的报告结果。
+	previous, exists, err := m.pg.GetSetting(settingAntiHoneypotEnabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if exists {
+			if err := m.pg.SetSetting(settingAntiHoneypotEnabled, previous); err != nil {
+				t.Error(err)
+			}
+		} else if _, err := m.pg.Exec("DELETE FROM settings WHERE key=$1", settingAntiHoneypotEnabled); err != nil {
+			t.Error(err)
+		}
+	})
+	const raw = "  合成记录中的原始响应\r\n```\n## 正文中的标题\n\t "
+	const matched = "合成记录中的原始响应"
+	const missing = "未出现在响应中的引用"
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		quote   string
+		status  string
+	}{
+		{"off_matched", false, matched, db.EvidenceCheckMatched},
+		{"on_matched", true, matched, db.EvidenceCheckMatched},
+		{"off_unmatched", false, missing, db.EvidenceCheckUnmatched},
+		{"on_unmatched", true, missing, db.EvidenceCheckUnmatched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := m.CreateTaskWithOptions("证据对照", "合成记录", db.TaskCreateOptions{AntiHoneypotEnabledOverride: &tc.enabled})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := mustTaskID(t, task.ID)
+			t.Cleanup(func() {
+				if _, err := m.pg.DeleteTaskCascade(id, false, true); err != nil {
+					t.Error(err)
+				}
+			})
+			stored, err := m.pg.GetTask(id)
+			if err != nil || stored == nil || stored.AntiHoneypotEnabled != tc.enabled || task.AntiHoneypotEnabled != tc.enabled {
+				t.Fatalf("任务配置未按预期保存，err=%v", err)
+			}
+			seedServerEvidenceFlow(t, s, task.ID, []byte(raw))
+			rec, err := s.evidenceStore().Record(t.Context(), db.RecordFindingInput{
+				TaskID: id, ExplorationID: task.ExpID, Worker: "fixture", VulnClass: "TEST",
+				Name: "证据对照", Summary: "合成记录", Severity: "low", Evidence: raw,
+				EvidenceQuotes: []db.FindingEvidenceQuote{{TrafficID: task.ID, Side: "response", Quote: tc.quote}},
+			}, []db.TrafficRef{{TrafficID: task.ID, Role: "proof"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := m.pg.GetFinding(rec.FindingID)
+			if err != nil || f == nil || f.Evidence != raw ||
+				len(f.EvidenceQuotes) != 1 || f.EvidenceQuotes[0].Quote != tc.quote || f.EvidenceQuotes[0].SnapshotID == "" {
+				t.Fatalf("入库的证据或引用快照不符，err=%v", err)
+			}
+			if f.EvidenceCheckStatus != tc.status {
+				t.Fatalf("初次保存引用状态为 %s，预期 %s", f.EvidenceCheckStatus, tc.status)
+			}
+			rows, err := s.taskReportableFindingDTOs(task, 2)
+			if err != nil || len(rows) != 1 || rows[0].EvidenceCheckStatus != tc.status ||
+				len(rows[0].EvidenceQuotes) != 1 || rows[0].EvidenceQuotes[0] != f.EvidenceQuotes[0] {
+				t.Fatalf("报告列表没有保留引用核验结果，err=%v", err)
+			}
+			res := httptest.NewRecorder()
+			s.getReport(res, httptest.NewRequest(http.MethodGet, "/report?task="+task.ID, nil))
+			body := res.Body.String()
+			if res.Code != http.StatusOK || !strings.Contains(body, "纳入报告的发现：**1** 个") ||
+				strings.Count(body, "\n\n````\n"+raw+"\n````\n\n") != 1 {
+				t.Fatalf("Markdown 证据边界或原文不符，HTTP %d", res.Code)
+			}
+		})
+	}
+}
 
 func TestTaskReportDisclosesOnlyActualFindingOverflow(t *testing.T) {
 	if _, _, err := db.DSN(); err != nil {

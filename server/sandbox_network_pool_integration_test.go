@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -19,11 +21,8 @@ func openSandboxIntegrationDB(t *testing.T) *db.DB {
 	if dsn == "" {
 		t.Skip("isolated PostgreSQL test DSN is not configured")
 	}
-	u, err := url.Parse(dsn)
-	name := strings.TrimPrefix(u.Path, "/")
-	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"
-	if err != nil || !loopback || !strings.Contains(name, "test") {
-		t.Fatal("sandbox integration requires the dedicated loopback test database")
+	if !validSandboxTestDSN(dsn) {
+		t.Fatal("沙箱集成测试只允许本机回环或临时 Unix 套接字上的独立测试库")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
@@ -31,6 +30,77 @@ func openSandboxIntegrationDB(t *testing.T) *db.DB {
 	}
 	t.Cleanup(func() { _ = pg.Close() })
 	return pg
+}
+
+var sandboxTestDatabase = regexp.MustCompile(`(^|[_-])test([_-]|$)`)
+
+func validSandboxTestDSN(dsn string) bool {
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Fragment != "" {
+		return false
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if !sandboxTestDatabase.MatchString(name) || strings.Contains(name, "/") || len(name) > 63 {
+		return false
+	}
+	params, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return false
+	}
+	// pgx 可用查询参数重定向连接，不能只校验 URL 的主机和路径。
+	for key := range params {
+		switch strings.ToLower(key) {
+		case "host":
+			if key != "host" || u.Host != "" || len(params[key]) != 1 {
+				return false
+			}
+		case "hostaddr", "port", "dbname", "database", "service", "servicefile":
+			return false
+		}
+	}
+	if u.Host != "" {
+		return u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"
+	}
+	dir := params.Get("host")
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.Contains(dir, ",") ||
+		!strings.HasPrefix(name, "artex_test_") {
+		return false
+	}
+	parent := filepath.Dir(dir)
+	return filepath.Dir(parent) == os.TempDir() && strings.HasPrefix(filepath.Base(parent), "artex-pg-test-") &&
+		filepath.Base(dir) == "socket"
+}
+
+func TestSandboxTestDSNRequiresLocalTestDatabase(t *testing.T) {
+	socket := filepath.Join(os.TempDir(), "artex-pg-test-fixture", "socket")
+	base := "postgres:///artex_test_control?host=" + url.QueryEscape(socket)
+	for _, tc := range []struct {
+		name, dsn string
+		allowed   bool
+	}{
+		{"loopback", "postgres://localhost/artex_test?sslmode=disable", true},
+		{"private socket", base, true},
+		{"missing socket", "postgres:///artex_test_control", false},
+		{"malformed", "postgres://%/artex_test", false},
+		{"remote", "postgres://remote/artex_test", false},
+		{"not a test database", "postgres://localhost/artex", false},
+		{"misleading suffix", "postgres://localhost/latest", false},
+		{"truncated identifier", "postgres://localhost/" + strings.Repeat("a", 63) + "_test", false},
+		{"path separator", "postgres://localhost/artex_test%2Fother", false},
+		{"host override", "postgres://localhost/artex_test?host=remote", false},
+		{"port override", base + "&port=1234", false},
+		{"multiple hosts", base + "&host=remote", false},
+		{"mixed socket and host", base + ",remote", false},
+		{"database override", base + "&dbname=artex", false},
+		{"service override", base + "&service=other", false},
+		{"unrelated socket", "postgres:///artex_test_control?host=" + url.QueryEscape(os.TempDir()), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if validSandboxTestDSN(tc.dsn) != tc.allowed {
+				t.Error("测试库连接范围判定不符")
+			}
+		})
+	}
 }
 
 func TestSandboxNetworkPoolPolicyPostgresIntegration(t *testing.T) {

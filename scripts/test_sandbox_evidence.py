@@ -9,6 +9,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 只运行逐项核对过的用例，避免宽泛匹配新增的部署或数据库集成测试。
 SUITES = {
+    "agent": (
+        "TestRemoteRunnerReportsOnlyClassifiedIntegritySignal",
+        "TestRemoteRunnerReportsRuntimeIntegritySignal",
+    ),
+    "db": (
+        "TestSanitizeEgressTargetPath",
+        "TestValidateTaskSecurityEventClassifiesAndBoundsText",
+        "TestValidateTaskSecurityEventRejectsRawDetail",
+        "TestValidateTaskSecurityEventRejectsUnclassifiedInput",
+    ),
     "sandbox/testdata/tasknetwork": ("TestUnreachableRequiresDialEvidence",),
     "sandbox": (
         "TestDockerSupervisorBindingDiscardsSupersededResults",
@@ -61,14 +71,22 @@ SUITES = {
         "TestMarkdownUsesGeneralSecurityReportTitle",
     ),
     "server": (
+        "TestCheckAntiHoneypotRunnerRequiresReadyRemoteEndpoint",
         "TestDeliveryPacketFencePreservesMarkdownInHTTPBody",
         "TestDeliveryReportWithoutBoundTrafficDoesNotInventPackets",
         "TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial",
         "TestDeliveryTrafficEvidencePairsSeparatePacketsWithinEvidenceSection",
         "TestDeliveryTrafficEvidenceRejectsOversizeOrDamagedBodies",
         "TestIsolatedTaskSandboxLifecycleFailsClosedWithoutDedicatedRunner",
+        "TestNormalizeSandboxEgressHost",
         "TestResolvedStartedSandboxTaskRequiresFreshRunnerSnapshotToShowPaused",
+        "TestSandboxEgressPolicyRouteIsExact",
+        "TestSandboxEgressPolicyUsesDedicatedToken",
+        "TestSandboxEgressPortAllowlistIsExactAcrossProtocols",
+        "TestSandboxEgressTunnelCannotBypassBlockedURL",
+        "TestSandboxNetworkPoolPolicyRequiresTokenAndAvailableStore",
         "TestSandboxPauseRequiresSupervisorForIsolatedTask",
+        "TestSandboxTestDSNRequiresLocalTestDatabase",
         "TestStripDeliveryTrafficEvidenceIgnoresMarkerInsideHTTPPacket",
         "TestTaskRunnerConcurrentSamplesKeepLatest",
         "TestTaskRunnerExistsUsesLatestSupervisorSnapshot",
@@ -85,6 +103,9 @@ SUITES = {
         "TestTaskRunnerRemovalChecksPostCloseSample",
         "TestTaskRunnerUnconfirmedPauseIsNeitherActiveNorFrozen",
         "TestTaskRunnerUnfrozenDistinguishesFrozenSandbox",
+        "TestTaskRuntimeAvailableAntiHoneypotRequiresDedicatedRunner",
+        "TestTripHoneypotCancelsTaskBeforeAuditAvailability",
+        "TestValidRunnerIntegritySignalRootFilesystemFailure",
     ),
 }
 
@@ -93,12 +114,16 @@ def verify_results(package, names, output):
     passed = set()
     incomplete = set()
     for line in output.splitlines():
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+            action = event["Action"]
+        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+            raise SystemExit(f"{package} 无法解析 Go 测试事件") from None
         name = event.get("Test", "")
-        if event["Action"] in ("skip", "fail"):
+        if action in ("skip", "fail"):
             parent = name.partition("/")[0]
             incomplete.add(parent if parent in names else package)
-        elif event["Action"] == "pass" and name in names:
+        elif action == "pass" and name in names:
             passed.add(name)
     incomplete.update(set(names) - passed)
     if incomplete:
@@ -107,9 +132,9 @@ def verify_results(package, names, output):
 
 
 def run_suite(package, names):
-    # server.TestMain 会尝试读取数据库配置。空配置和未设置的连接变量让它直接运行单测。
+    # 多个包的 TestMain 会尝试连接数据库，离线回归不继承普通库或集成库的连接信息。
     command = [
-        "env", "-u", "ARTEX_PG_DSN", "ARTEX_CONFIG=/dev/null",
+        "env", "-u", "ARTEX_PG_DSN", "-u", "ARTEX_TEST_PG_DSN", "ARTEX_CONFIG=/dev/null",
         "GOPROXY=off", "GONOPROXY=none", "GOTOOLCHAIN=local",
         "go", "test", "-mod=readonly", "-race", "-count=1", "-timeout=90s",
         "-json", "-run", "^(" + "|".join(names) + ")$", "./" + package,
@@ -118,10 +143,7 @@ def run_suite(package, names):
     if result.returncode and not result.stdout:
         raise SystemExit(f"{package} 无测试输出，请检查离线依赖和 Go 工具链")
     # 仅输出测试名与结果，原始测试日志可能带有环境信息或报文内容。
-    try:
-        count = verify_results(package, names, result.stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError, KeyError) as exc:
-        raise SystemExit(f"{package} 无法解析 Go 测试事件") from exc
+    count = verify_results(package, names, result.stdout)
     if result.returncode:
         raise SystemExit(f"{package} 测试进程异常退出，退出码 {result.returncode}")
     print(f"{package} 通过 {count} 项", flush=True)
