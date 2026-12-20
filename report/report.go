@@ -32,6 +32,7 @@ type Input struct {
 }
 
 type HoneypotSignal struct {
+	RiskID                 int64
 	Label                  string
 	Endpoint               string
 	EndpointKey            string
@@ -43,9 +44,12 @@ type HoneypotSignal struct {
 	ProbeAttempts          int
 	ProbeErrorClass        string
 	AssessmentState        string
+	Assessment             string
 	AssessmentFailureClass string
 	Reason                 string
 	UpdatedAt              time.Time
+	// 合并值只用于端点统计，展示时保留原始行以免拼接不同线索的采集和评估。
+	Records []HoneypotSignal
 }
 
 type HoneypotCapture struct {
@@ -250,30 +254,19 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 		b.WriteString("未收到响应不能证明目标不可达或应用层后端不可用。正常服务解释不能证明服务为真实实现。\n\n")
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
-			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
-			fmt.Fprintf(b, "- **来源 / 置信度 / 状态**：%s / %s / %s\n", nz(signal.Source, "未知"), nz(signal.Confidence, "未知"), nz(signal.Status, "未知"))
-			if signal.ProbeStatus != "" {
-				fmt.Fprintf(b, "- **核验采集**：%s", honeypotProbeStatusLabel(signal.ProbeStatus))
-				if signal.ProbeAttempts > 0 {
-					fmt.Fprintf(b, "（尝试 %d 次）", signal.ProbeAttempts)
+			rows := signal.Records
+			if len(rows) == 0 {
+				rows = []HoneypotSignal{signal}
+			}
+			for i, row := range rows {
+				if row.RiskID > 0 {
+					fmt.Fprintf(b, "#### 线索 #%d\n\n", row.RiskID)
+				} else if len(rows) > 1 {
+					fmt.Fprintf(b, "#### 记录 %d\n\n", i+1)
 				}
-				if signal.ProbeErrorClass != "" {
-					fmt.Fprintf(b, "；错误类别：%s", signal.ProbeErrorClass)
-				}
+				writeHoneypotRecord(b, row)
 				b.WriteString("\n")
 			}
-			if signal.AssessmentState == "failed" || signal.AssessmentFailureClass != "" {
-				b.WriteString("- **LLM 蜜罐评估**：存在失败记录")
-				if signal.AssessmentFailureClass != "" {
-					fmt.Fprintf(b, "；错误类别：%s", signal.AssessmentFailureClass)
-				}
-				b.WriteString("\n")
-			}
-			fmt.Fprintf(b, "- **判定依据**：%s\n", nz(signal.Reason, "尚无可用的正常行为解释"))
-			if !signal.UpdatedAt.IsZero() {
-				fmt.Fprintf(b, "- **线索时间**：%s\n", signal.UpdatedAt.Format("2006-01-02 15:04:05 -07:00"))
-			}
-			b.WriteString("\n")
 		}
 	}
 
@@ -308,6 +301,54 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 			}
 			fmt.Fprintf(b, "- **请求路径**：%s\n\n", strings.Join(paths, "、"))
 		}
+	}
+}
+
+func writeHoneypotRecord(b *strings.Builder, signal HoneypotSignal) {
+	fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
+	fmt.Fprintf(b, "- **来源 / 置信度 / 状态**：%s / %s / %s\n", nz(signal.Source, "未知"), nz(signal.Confidence, "未知"), nz(signal.Status, "未知"))
+	if signal.ProbeStatus != "" {
+		fmt.Fprintf(b, "- **核验采集**：%s", honeypotProbeStatusLabel(signal.ProbeStatus))
+		if signal.ProbeAttempts > 0 {
+			fmt.Fprintf(b, "（尝试 %d 次）", signal.ProbeAttempts)
+		}
+		if signal.ProbeErrorClass != "" {
+			fmt.Fprintf(b, "；错误类别：%s", signal.ProbeErrorClass)
+		}
+		b.WriteString("\n")
+	}
+	if signal.AssessmentState == "displayed" {
+		if label := honeypotAssessmentLabel(signal.Assessment); label != "" {
+			fmt.Fprintf(b, "- **模型评估**：%s\n", label)
+		}
+	}
+	if signal.AssessmentState == "failed" || signal.AssessmentFailureClass != "" {
+		b.WriteString("- **LLM 蜜罐评估**：存在失败记录")
+		if signal.AssessmentFailureClass != "" {
+			fmt.Fprintf(b, "；错误类别：%s", signal.AssessmentFailureClass)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(b, "- **判定依据**：%s\n", nz(signal.Reason, "尚无可用的正常行为解释"))
+	if !signal.UpdatedAt.IsZero() {
+		fmt.Fprintf(b, "- **线索时间**：%s\n", signal.UpdatedAt.Format("2006-01-02 15:04:05 -07:00"))
+	}
+}
+
+func honeypotAssessmentLabel(result string) string {
+	switch result {
+	case "inconclusive":
+		return "无结论"
+	case "needs_verification":
+		return "需要独立核验"
+	case "normal":
+		return "正常服务解释（不能证明服务为真实实现）"
+	case "suspected":
+		return "疑似蜜罐"
+	case "confirmed_honeypot":
+		return "已确认蜜罐"
+	default:
+		return ""
 	}
 }
 

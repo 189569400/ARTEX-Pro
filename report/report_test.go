@@ -163,6 +163,30 @@ func TestMarkdownSeparatesCollectionFromAvailability(t *testing.T) {
 	}
 }
 
+func TestMarkdownKeepsPublicAssessmentSeparateFromDisposition(t *testing.T) {
+	for _, tc := range []struct{ state, result, want string }{
+		{"displayed", "inconclusive", "无结论"},
+		{"displayed", "needs_verification", "需要独立核验"},
+		{"displayed", "normal", "正常服务解释（不能证明服务为真实实现）"},
+		{"shadow", "normal", ""},
+		{"failed", "normal", ""},
+		{"displayed", "unknown", ""},
+	} {
+		got := Markdown(Input{HoneypotSignals: []HoneypotSignal{{
+			RiskID: 21, Endpoint: "合成记录", Status: "已解除", Reason: "操作员解除",
+			AssessmentState: tc.state, Assessment: tc.result,
+		}}})
+		if !strings.Contains(got, "#### 线索 #21") || !strings.Contains(got, "操作员解除") || !strings.Contains(got, "已解除") {
+			t.Error("线索编号、处置理由和状态应保留")
+		}
+		const prefix = "**模型评估**："
+		if tc.want == "" && strings.Contains(got, prefix) ||
+			tc.want != "" && !strings.Contains(got, prefix+tc.want+"\n") {
+			t.Errorf("评估 %q / %q 显示不符", tc.state, tc.result)
+		}
+	}
+}
+
 func TestMarkdownReportsMarkedShareAndUnmarkedEndpoints(t *testing.T) {
 	got := Markdown(Input{
 		HoneypotSignals: []HoneypotSignal{

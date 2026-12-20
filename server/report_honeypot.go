@@ -56,22 +56,27 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 		if risk.ProbeErrorClass != "" {
 			probeErrorClass = safeHoneypotReportLabel(risk.ProbeErrorClass)
 		}
-		assessmentState, assessmentFailureClass := "", ""
+		assessmentState, assessmentResult, assessmentFailureClass := "", "", ""
 		if assessment != nil {
 			assessmentState = assessment.State
+			if assessment.State == "displayed" {
+				assessmentResult = assessment.Assessment
+			}
 			if assessment.FailureClass != "" {
 				assessmentFailureClass = safeHoneypotReportLabel(assessment.FailureClass)
 			}
 		}
 		host := targetHoneypotAssetHost(assetByID[risk.AssetID])
 		signals = append(signals, report.HoneypotSignal{
-			Label: targetHoneypotReportLabel(risk, assessment), Endpoint: fmt.Sprintf("资产 #%d · %s/%d", risk.AssetID, risk.Scheme, *risk.Port),
+			RiskID: risk.ID,
+			Label:  targetHoneypotReportLabel(risk, assessment), Endpoint: fmt.Sprintf("资产 #%d · %s/%d", risk.AssetID, risk.Scheme, *risk.Port),
 			EndpointKey: targetHoneypotReportEndpointKey(host, risk.Scheme, *risk.Port, risk.AssetID),
 			Signal:      targetHoneypotSignalLabel(risk.Signal), Source: safeHoneypotReportLabel(risk.Source),
 			Confidence: safeHoneypotReportLabel(risk.Confidence), Status: targetHoneypotStatusLabel(risk.Status),
 			ProbeStatus: risk.ProbeStatus, ProbeAttempts: risk.ProbeAttempts,
 			ProbeErrorClass:        probeErrorClass,
 			AssessmentState:        assessmentState,
+			Assessment:             assessmentResult,
 			AssessmentFailureClass: assessmentFailureClass,
 			Reason:                 targetHoneypotReason(risk, assessment), UpdatedAt: risk.UpdatedAt,
 		})
@@ -229,6 +234,11 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 			continue
 		}
 		current := entries[index]
+		records := current.Records
+		if len(records) == 0 {
+			records = []report.HoneypotSignal{current}
+		}
+		records = append(records, candidate)
 		labels[key][candidate.Signal] = struct{}{}
 		sources[key][candidate.Source] = struct{}{}
 		if candidate.AssessmentFailureClass != "" {
@@ -266,6 +276,7 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 		if better {
 			current = candidate
 		}
+		current.Records = records
 		current.Signal = strings.Join(mergedSignals, "；")
 		current.Source = strings.Join(mergedSources, "、")
 		current.AssessmentState = assessmentState

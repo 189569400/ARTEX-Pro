@@ -204,6 +204,44 @@ func TestReportPreservesNoResponseAcrossDuplicateRows(t *testing.T) {
 	}
 }
 
+func TestReportKeepsCollectionAndAssessmentOnSameRow(t *testing.T) {
+	a := report.HoneypotSignal{
+		RiskID: 31, Endpoint: "合成记录", ProbeStatus: "observed", ProbeAttempts: 1,
+		Reason: "评估无结论", AssessmentState: "displayed", Assessment: "inconclusive",
+	}
+	b := report.HoneypotSignal{
+		RiskID: 32, Endpoint: "合成记录", ProbeStatus: "no_response", ProbeAttempts: 3,
+		Reason: "未收到响应，评估失败", AssessmentState: "failed", AssessmentFailureClass: "timeout",
+	}
+	c := report.HoneypotSignal{
+		RiskID: 33, Endpoint: "合成记录", ProbeStatus: "not_applicable",
+		Reason: "人工解除", AssessmentState: "displayed", Assessment: "needs_verification",
+	}
+	for _, rows := range [][]report.HoneypotSignal{{a, b, c}, {c, b, a}, {b, a, c}} {
+		merged := deduplicateTaskHoneypotReportSignals(rows)
+		md := report.Markdown(report.Input{HoneypotSignals: merged})
+		if !strings.Contains(md, "按服务端点去重后共 **1** 个候选") || strings.Count(md, "#### 线索 #") != 3 {
+			t.Fatal("端点数或原始线索数不正确")
+		}
+		for id, want := range map[string][]string{
+			"31": {"已收到服务响应（尝试 1 次）", "**模型评估**：无结论", "评估无结论"},
+			"32": {"未收到响应，原因未确定（尝试 3 次）", "未收到响应，评估失败", "错误类别：timeout"},
+			"33": {"核验采集**：不适用", "**模型评估**：需要独立核验", "人工解除"},
+		} {
+			_, rest, ok := strings.Cut(md, "#### 线索 #"+id+"\n")
+			row, _, _ := strings.Cut(rest, "#### 线索 #")
+			for _, label := range want {
+				if !ok || !strings.Contains(row, label) {
+					t.Errorf("线索 %s 缺少 %q", id, label)
+				}
+			}
+		}
+		if strings.Contains(md, "已收到服务响应（尝试 3 次）") {
+			t.Error("错误地将另一行的尝试次数归给了有响应的记录")
+		}
+	}
+}
+
 func TestDeduplicateTaskHoneypotReportSignalsUsesHostEndpointIdentity(t *testing.T) {
 	firstKey := targetHoneypotReportEndpointKey("NODE-A.", "HTTP", 8441, 1)
 	secondKey := targetHoneypotReportEndpointKey("node-a", "http", 8441, 2)
