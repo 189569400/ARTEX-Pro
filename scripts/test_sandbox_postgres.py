@@ -18,9 +18,10 @@ DOCKER = ["docker", "--context", "rootless"]
 SOCKET = "/run/artex-test"
 PGDATA = "/var/lib/postgresql/data"
 
+# 恢复流程会加载库中全部任务，需要与其他测试的任务分开。
+RESTART_TESTS = ("TestRunnerIntegrityPausePersistenceFailureSurvivesRestart",)
 SUITES = {
     "server": (
-        "TestRunnerIntegrityPausePersistenceFailureSurvivesRestart",
         "TestRunnerIntegrityUnconfirmedReleaseKeepsTaskPaused",
         "TestTripHoneypotPersistsTaskLocalPausePostgresIntegration",
         "TestTaskRunWindowKeepsIntegrityPausePostgresIntegration",
@@ -111,9 +112,11 @@ def isolated_cluster():
             print("临时数据库容器已回收", flush=True)
 
 
-def run_suite(package, names, work, sock, cid):
+def run_suite(package, names, work, sock, cid, *, group=None):
+    group = group or package
+
     def new_database(kind):
-        name = f"artex_test_{package}_{kind}"
+        name = f"artex_test_{group}_{kind}"
         docker("exec", "--user=0", cid, "createdb", "-h", SOCKET, name)
         params = urlencode({"host": str(sock), "sslmode": "disable"})
         return f"postgresql://root@/{name}?{params}"
@@ -143,11 +146,12 @@ def run_suite(package, names, work, sock, cid):
     count = verify_results(package, names, result.stdout)
     if result.returncode:
         raise SystemExit(f"{package} 进程异常退出，退出码 {result.returncode}")
-    print(f"{package} 通过 {count} 项", flush=True)
+    print(f"{group} 通过 {count} 项", flush=True)
     return count
 
 
 if __name__ == "__main__":
     with isolated_cluster() as cluster:
-        total = sum(run_suite(package, names, *cluster) for package, names in SUITES.items())
+        total = run_suite("server", RESTART_TESTS, *cluster, group="server_restart")
+        total += sum(run_suite(package, names, *cluster) for package, names in SUITES.items())
     print(f"共通过 {total} 项隔离数据库测试")

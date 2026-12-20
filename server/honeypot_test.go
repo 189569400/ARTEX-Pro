@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
@@ -589,14 +592,36 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 
 func TestRunnerIntegrityPausePersistenceFailureSurvivesRestart(t *testing.T) {
 	pg := openSandboxIntegrationDB(t)
+	if writer := os.Getenv("ARTEX_TEST_INTEGRITY_WRITER"); writer != "" {
+		id, err := strconv.ParseInt(writer, 10, 64)
+		if err != nil || id <= 0 {
+			t.Fatal("完整性恢复测试的任务编号无效")
+		}
+		row, err := pg.GetTask(id)
+		if err != nil || row == nil || row.Description != "持久化恢复检查" || !row.AntiHoneypotEnabled || row.Paused {
+			t.Fatal("无法确认本次测试任务")
+		}
+		task := taskFromPG(row, nil, nil)
+		m := &Manager{pg: pg, tasks: map[string]*Task{task.ID: task}}
+		engine := NewEngine(m)
+		engine.SetRunnerTaskCloserWithCause(func(int64, string) error { return nil })
+		if err := engine.TripHoneypot(task, 0, "worker_runner", "runner_rootfs_invalid", "classification=rootfs_writable"); err == nil {
+			t.Fatal("暂停写入失败时应向调用方报告处置未完成")
+		}
+		if !engine.IsPaused(task.ID) || !engine.integrityPausePending(task.ID) {
+			t.Fatal("暂停写入失败后控制面应保留内存暂停和待处置标记")
+		}
+		return
+	}
 	row, err := pg.CreateTaskWithOptions("持久化恢复检查", "验证完整性异常暂停", db.TaskCreateOptions{AntiHoneypotEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	task := taskFromPG(row, nil, nil)
-	m := &Manager{pg: pg, tasks: map[string]*Task{task.ID: task}}
-	engine := NewEngine(m)
-	engine.SetRunnerTaskCloserWithCause(func(int64, string) error { return nil })
+	t.Cleanup(func() {
+		if err := pg.DeleteTask(row.ID); err != nil {
+			t.Error(err)
+		}
+	})
 
 	functionName := fmt.Sprintf("test_integrity_pause_%d", row.ID)
 	if _, err := pg.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $body$
@@ -621,11 +646,25 @@ FOR EACH ROW EXECUTE FUNCTION %s()`, functionName, functionName)); err != nil {
 		}
 	})
 
-	if err := engine.TripHoneypot(task, 0, "worker_runner", "runner_rootfs_invalid", "classification=rootfs_writable"); err == nil {
-		t.Fatal("暂停写入失败时应向调用方报告处置未完成")
+	// 写入进程退出后，恢复过程只能依赖数据库。不能继承应用库配置，否则 TestMain 会等待父进程持有的锁。
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !engine.IsPaused(task.ID) || !engine.integrityPausePending(task.ID) {
-		t.Fatal("暂停写入失败后控制面应保留内存暂停和待处置标记")
+	taskID := strconv.FormatInt(row.ID, 10)
+	writeCtx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(writeCtx, binary, "-test.run=^"+t.Name()+"$", "-test.timeout=40s")
+	cmd.Env = []string{
+		"ARTEX_CONFIG=" + os.DevNull, "HOME=" + t.TempDir(), "TMPDIR=" + os.TempDir(),
+		"ARTEX_TEST_PG_DSN=" + os.Getenv("ARTEX_TEST_PG_DSN"), "ARTEX_TEST_INTEGRITY_WRITER=" + taskID,
+	}
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("完整性事件写入进程失败，err=%v", err)
+	}
+	before, err := pg.GetTask(row.ID)
+	if err != nil || before == nil || before.Paused {
+		t.Fatal("没有复现任务暂停写入失败")
 	}
 	if pending, err := pg.TaskRunnerIntegrityReleasePending(t.Context(), row.ID); err != nil || !pending {
 		t.Fatalf("回收成功不能抹去未持久化暂停对应的待处置记录: pending=%v err=%v", pending, err)
@@ -634,19 +673,31 @@ FOR EACH ROW EXECUTE FUNCTION %s()`, functionName, functionName)); err != nil {
 		t.Fatalf("测试要求确认 Runner 回收成功，released=%v err=%v", released, err)
 	}
 
+	checkRestore := func(writable bool) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		m := &Manager{pg: pg, tasks: make(map[string]*Task)}
+		s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel}
+		defer s.Close()
+		s.restoreTaskRuntimes()
+		restored, found := m.Task(taskID)
+		stored, err := pg.GetTask(row.ID)
+		if !found || err != nil || stored == nil || stored.Paused != writable || stored.Queued ||
+			!s.engine.IsPaused(taskID) || !s.engine.integrityPausePending(taskID) {
+			t.Fatalf("恢复后暂停状态异常，可写=%v，found=%v err=%v", writable, found, err)
+		}
+		state := restored.lifecycleSnapshot()
+		execution := s.engine.execContextFor(t.Context(), taskID)
+		if (writable && !state.Paused) || state.Queued || !errors.Is(context.Cause(execution), agent.AbortPausedRaceGuard) {
+			t.Fatalf("恢复后未阻止任务重新执行，可写=%v", writable)
+		}
+		if pending, err := pg.TaskRunnerIntegrityReleasePending(t.Context(), row.ID); err != nil || !pending {
+			t.Fatal("恢复暂停不应自动确认完整性处置")
+		}
+	}
+	checkRestore(false)
 	if _, err := pg.Exec(fmt.Sprintf("DROP TRIGGER %s ON tasks", functionName)); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	restartedManager := &Manager{pg: pg, tasks: make(map[string]*Task)}
-	restarted := &Server{m: restartedManager, engine: NewEngine(restartedManager), ctx: ctx}
-	defer restarted.Close()
-	restarted.restoreTaskRuntimes()
-	restored, found := restartedManager.Task(task.ID)
-	stored, err := pg.GetTask(row.ID)
-	if !found || err != nil || stored == nil || !stored.Paused || !restored.lifecycleSnapshot().Paused ||
-		!restarted.engine.IsPaused(task.ID) || !restarted.engine.integrityPausePending(task.ID) {
-		t.Fatalf("重启后应先恢复持久化暂停，found=%v stored=%+v err=%v", found, stored, err)
-	}
+	checkRestore(true)
 }
