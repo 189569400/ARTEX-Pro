@@ -55,6 +55,7 @@ test("系统配置等待接口响应时不显示默认开关值", async ({ page 
 
 async function mockSections(page: Page) {
   const writes: string[] = [];
+  const providers: { id: string; name: string; configured: boolean }[] = [];
   let providerReads = 0;
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -62,7 +63,6 @@ async function mockSections(page: Page) {
     if (request.method() !== "GET") writes.push(pathname);
     if (pathname === "/api/cyberspace-search/providers") {
       providerReads++;
-      const providers = providerReads > 1 ? [{ id: "fixture", name: "测试供应商", configured: false }] : [];
       await route.fulfill({ json: { providers } });
     } else if (pathname === "/api/settings") {
       await route.fulfill({ json: { traffic_capture: true, workers: 3, web_search_enabled: true } });
@@ -72,7 +72,7 @@ async function mockSections(page: Page) {
       await route.fulfill({ json: pathname === "/api/intercept/pending" ? [] : {} });
     }
   });
-  return { writes, providerReads: () => providerReads };
+  return { writes, providers, providerReads: () => providerReads };
 }
 
 test("配置按组导航，保留草稿并支持历史记录与刷新", async ({ page }) => {
@@ -92,6 +92,8 @@ test("配置按组导航，保留草稿并支持历史记录与刷新", async ({
   await nav.getByRole("link", { name: "网络空间搜索引擎" }).click();
   await expect(page.getByRole("list", { name: "搜索引擎配置" })).toBeVisible();
   await expect(page.getByText("暂无可配置的网络空间搜索引擎")).toBeVisible();
+  // 开发模式可能重复挂载，只有用例显式更新数据后，重新加载才应看到供应商。
+  requests.providers.push({ id: "fixture", name: "测试供应商", configured: false });
   await page.getByRole("button", { name: "重新加载" }).click();
   await expect(page.getByRole("button", { name: "配置 测试供应商" })).toBeVisible();
   await page.goBack();
