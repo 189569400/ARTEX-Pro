@@ -140,6 +140,29 @@ func TestMarkdownReportsHoneypotProbeStatusAndUniqueEndpointCounts(t *testing.T)
 	}
 }
 
+func TestMarkdownSeparatesCollectionFromAvailability(t *testing.T) {
+	for _, tc := range []struct{ status, label string }{
+		{"no_response", "未收到响应，原因未确定"},
+		{"not_applicable", "不适用"},
+		{"pending", "等待核验"},
+		{"running", "核验中"},
+		{"observed", "已收到服务响应"},
+		{"failed", "采集失败"},
+		{"unknown", "状态未知"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			got := Markdown(Input{HoneypotSignals: []HoneypotSignal{{ProbeStatus: tc.status, Endpoint: "合成记录"}}})
+			if !strings.Contains(got, "**核验采集**："+tc.label) {
+				t.Errorf("未按记录展示采集状态 %s", tc.status)
+			}
+			if tc.status == "no_response" && (strings.Contains(got, "已收到服务响应") ||
+				strings.Contains(got, "EOF") || strings.Contains(got, "超时")) {
+				t.Error("未收到响应不能用于推断原因")
+			}
+		})
+	}
+}
+
 func TestMarkdownReportsMarkedShareAndUnmarkedEndpoints(t *testing.T) {
 	got := Markdown(Input{
 		HoneypotSignals: []HoneypotSignal{

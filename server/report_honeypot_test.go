@@ -125,6 +125,36 @@ func TestTargetHoneypotReasonSeparatesFailedLLMAssessment(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotReasonRequiresRecordedResponse(t *testing.T) {
+	failed := &db.TaskTargetHoneypotLLMAssessment{State: "failed"}
+	for _, status := range []string{"no_response", "not_applicable", "pending", "running", "failed", ""} {
+		record := &db.TaskTargetHoneypot{Signal: "service_observation", ProbeStatus: status}
+		for _, assessment := range []*db.TaskTargetHoneypotLLMAssessment{nil, failed} {
+			got := targetHoneypotReason(record, assessment)
+			if strings.Contains(got, "服务响应已采集") || strings.Contains(got, "记录到普通服务行为") {
+				t.Errorf("采集状态 %q 被误写成已有响应", status)
+			}
+			if status == "no_response" && !strings.Contains(got, "未收到响应") {
+				t.Error("未保留无响应记录")
+			}
+		}
+	}
+}
+
+func TestTargetHoneypotReasonDistinguishesInconclusive(t *testing.T) {
+	record := &db.TaskTargetHoneypot{Signal: "service_observation", ProbeStatus: "observed"}
+	for _, tc := range []struct{ assessment, want string }{
+		{"inconclusive", "无结论"},
+		{"needs_verification", "独立核验"},
+		{"normal", "正常服务行为解释"},
+	} {
+		got := targetHoneypotReason(record, &db.TaskTargetHoneypotLLMAssessment{State: "displayed", Assessment: tc.assessment})
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "已证实真实实现") {
+			t.Errorf("评估结果 %q 的展示不符", tc.assessment)
+		}
+	}
+}
+
 func TestTargetHoneypotReasonMatchesHighConfidenceObservation(t *testing.T) {
 	risk := &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "high", ProbeStatus: "observed"}
 	if got, want := targetHoneypotReason(risk, nil), "普通服务观察达到高置信度疑似门槛；仍需复核"; got != want {
@@ -153,6 +183,24 @@ func TestDeduplicateTaskHoneypotReportSignalsKeepsEvidenceAndBestProbe(t *testin
 	}
 	if merged.Source != "detector、worker" || merged.ProbeStatus != "observed" || merged.ProbeAttempts != 2 || merged.ProbeErrorClass != "" || merged.AssessmentState != "displayed" || merged.AssessmentFailureClass != "timeout" {
 		t.Fatalf("merged source or probe state = %#v", merged)
+	}
+}
+
+func TestReportPreservesNoResponseAcrossDuplicateRows(t *testing.T) {
+	for _, tc := range []struct{ other, want string }{
+		{"", "no_response"},
+		{"not_applicable", "no_response"},
+		{"failed", "failed"},
+		{"observed", "observed"},
+	} {
+		a := report.HoneypotSignal{Endpoint: "合成记录", ProbeStatus: "no_response"}
+		b := report.HoneypotSignal{Endpoint: "合成记录", ProbeStatus: tc.other}
+		for _, rows := range [][]report.HoneypotSignal{{a, b}, {b, a}} {
+			got := deduplicateTaskHoneypotReportSignals(rows)
+			if len(got) != 1 || got[0].ProbeStatus != tc.want {
+				t.Errorf("合并 %q 和 %q 后应显示 %q，得到 %v", rows[0].ProbeStatus, rows[1].ProbeStatus, tc.want, got)
+			}
+		}
 	}
 }
 

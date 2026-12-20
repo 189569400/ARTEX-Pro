@@ -247,6 +247,7 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 		rate := float64(marked) * 100 / float64(len(signals))
 		fmt.Fprintf(b, "按服务端点去重后共 **%d** 个候选，其中 **%d** 个曾被标记为蜜罐或疑似蜜罐，**%d** 个未形成标记。候选端点标记占比为 **%.1f%%**。普通服务解释 **%d** 个，人工解除 **%d** 个，核验采集失败 **%d** 个，LLM 评估失败 **%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), marked, len(signals)-marked, rate, normal, manuallyResolved, failed, assessmentFailed)
 		b.WriteString("_分母仅包括已登记的候选端点，分子包含疑似标记。评估实际识别率需对照独立核实的完整样本。_\n\n")
+		b.WriteString("未收到响应不能证明目标不可达或应用层后端不可用。正常服务解释不能证明服务为真实实现。\n\n")
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
 			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
@@ -312,6 +313,10 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 
 func honeypotProbeStatusLabel(status string) string {
 	switch status {
+	case "not_applicable":
+		return "不适用"
+	case "no_response":
+		return "未收到响应，原因未确定"
 	case "observed":
 		return "已收到服务响应"
 	case "failed":

@@ -46,7 +46,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
-import { TARGET_HONEYPOT_SIGNAL_LABELS } from "@/lib/target-honeypot-labels";
+import {
+  TARGET_HONEYPOT_SIGNAL_LABELS,
+  targetHoneypotAssessmentLabel,
+  targetHoneypotProbeCoverage,
+} from "@/lib/target-honeypot-labels";
 import { tokensFromMillions } from "@/lib/token-limit";
 import type {
   AssetInterceptKind,
@@ -493,30 +497,6 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
   };
 }
 
-function targetHoneypotAssessmentLabel(risk: TaskTargetHoneypot): string | null {
-  const assessment = risk.llm_assessment;
-  if (assessment?.state !== "displayed") return null;
-  if (
-    risk.status === "suspected" &&
-    (assessment.assessment === "inconclusive" || assessment.assessment === "needs_verification")
-  ) {
-    return null;
-  }
-  switch (assessment.assessment) {
-    case "confirmed_honeypot":
-      return "已确认蜜罐";
-    case "suspected":
-      return "疑似蜜罐";
-    case "normal":
-      return "正常服务";
-    case "inconclusive":
-    case "needs_verification":
-      return "证据不足";
-    default:
-      return null;
-  }
-}
-
 function targetHoneypotAssessmentFailureLabel(risk: TaskTargetHoneypot): string {
   switch (risk.llm_assessment?.failure_class) {
     case "interrupted":
@@ -571,44 +551,6 @@ function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
   }
   if (risk.signal === "service_observation") return TARGET_HONEYPOT_SIGNAL_LABELS.service_observation;
   return "蜜罐线索";
-}
-
-function targetHoneypotProbeCoverage(
-  risk: TaskTargetHoneypot,
-): { label: string; className: string; detail?: string; title?: string } | null {
-  if (risk.signal !== "service_observation") return null;
-  switch (risk.probe_status) {
-    case "running":
-      return { label: "正在采集", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
-    case "observed":
-      return { label: "响应已采集", className: "rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 text-xs dark:text-emerald-300" };
-    case "no_response":
-      return { label: "未收到响应", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
-    case "failed": {
-      const probeErrorLabel = {
-        runner_unavailable: "专用 Runner 不可用",
-        runner_transport: "与专用 Runner 通信失败",
-        runner_rejected: "专用 Runner 拒绝请求",
-        probe_timeout: "探测超时",
-        probe_cancelled: "任务取消导致探测中断",
-        probe_response_error: "目标响应采集失败",
-        coverage_persist_failed: "保存采集状态失败",
-        probe_interrupted: "探测执行中断（超过 5 分钟未收尾）",
-        runner_error: "探测链路发生未分类错误",
-      }[risk.probe_error_class ?? "runner_error"];
-      return {
-        label: `采集失败（${risk.probe_attempts ?? 0}/2 次）`,
-        className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
-        detail: `原因：${probeErrorLabel ?? "未知"}`,
-        title:
-          risk.probe_error_class === "probe_interrupted"
-            ? "第二次尝试超过 5 分钟仍未完成，系统按执行中断关闭该记录；这不是目标响应结论。"
-            : `失败原因分类：${probeErrorLabel ?? "未知"}（${risk.probe_error_class ?? "runner_error"}）`,
-      };
-    }
-    default:
-      return { label: "待采集", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
-  }
 }
 
 function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
@@ -995,7 +937,7 @@ function TaskTargetHoneypotsCard({
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
               const probeCoverage = targetHoneypotProbeCoverage(risk);
-              const llmAssessmentLabel = targetHoneypotAssessmentLabel(risk);
+              const llmAssessmentLabel = targetHoneypotAssessmentLabel(risk.llm_assessment);
               const signalBadgeLabel = targetHoneypotSignalBadgeLabel(risk);
               const legacy = risk.port == null || risk.scheme === "unknown";
               const missingEndpointFields = [

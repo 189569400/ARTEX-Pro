@@ -196,8 +196,12 @@ func reportHoneypotProbePriority(status string) int {
 		return 2
 	case "failed":
 		return 1
-	default:
+	case "no_response":
 		return 0
+	case "not_applicable":
+		return -1
+	default:
+		return -2
 	}
 }
 
@@ -353,27 +357,39 @@ func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTarget
 		if assessment.FailureClass == db.TaskTargetHoneypotLLMFailureInterrupted {
 			return "ARTEX 进程中断时评估尚未完成；结果不代表正常服务，可重试"
 		}
-		if risk.Signal == "service_observation" && risk.ProbeStatus == "failed" {
-			return "服务采集与蜜罐评估均失败；不能据此判断正常服务或蜜罐"
-		}
 		if risk.Signal == "service_observation" {
-			return "服务响应已采集，但蜜罐评估失败；不能据此判断正常服务或蜜罐"
+			switch risk.ProbeStatus {
+			case "observed":
+				return "服务响应已采集，但蜜罐评估失败；不能据此判断正常服务或蜜罐"
+			case "failed":
+				return "服务采集与蜜罐评估均失败；不能据此判断正常服务或蜜罐"
+			case "no_response":
+				return "未收到响应，评估失败，无法判断服务性质"
+			default:
+				return "评估失败，现有记录无法确认是否收到响应"
+			}
 		}
 		return "已有蜜罐线索保留，但 LLM 评估失败，需要复核"
 	}
 	if risk.Signal == "service_observation" && assessment == nil {
 		switch risk.ProbeStatus {
+		case "no_response":
+			return "未收到响应，无法判断服务性质"
+		case "not_applicable":
+			return "此记录不适用采集状态，无法据此判断服务性质"
 		case "failed":
 			return "专用服务核验采集失败；保留此线索，不能据此判断正常服务或蜜罐"
 		case "pending":
 			return "普通服务候选等待核验；尚无足够证据判断正常服务或蜜罐"
 		case "running":
 			return "普通服务候选正在核验；尚未形成蜜罐判定"
-		default:
+		case "observed":
 			if risk.Confidence == "high" {
 				return "普通服务观察达到高置信度疑似门槛；仍需复核"
 			}
 			return "仅记录到普通服务行为；证据不足以区分正常服务与蜜罐"
+		default:
+			return "采集状态未知，无法判断服务性质"
 		}
 	}
 	if assessment == nil {
@@ -390,7 +406,7 @@ func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTarget
 	case "needs_verification":
 		return "现有证据需要独立核验"
 	case "inconclusive":
-		return "当前证据不足以区分蜜罐与正常服务"
+		return "评估无结论，当前证据不足以区分蜜罐与正常服务"
 	case "suspected":
 		return "引擎综合端点响应与关联行为后判断为疑似蜜罐，建议继续核验"
 	default:
