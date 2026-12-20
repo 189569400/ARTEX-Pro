@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
 
 import { authCookieName } from "../src/lib/auth-cookie";
 import { randomUUID } from "node:crypto";
@@ -123,6 +123,39 @@ test("task list removes the active star and stops a paused task", async ({ page 
   await expect(row.getByText("已停止", { exact: true })).toBeVisible();
   await expect(row.getByRole("button", { name: `停止任务 #${task.id}` })).toBeDisabled();
   expect(actions).toEqual(["stop"]);
+});
+
+test("paused task and frozen sandbox badges stay aligned in the detail toolbar", async ({ page }) => {
+  const paused = { ...task, status: "paused", paused: true, runner_exists: true, runner_paused: true };
+  await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: paused }));
+  await page.goto(`/function/tasks/detail?id=${task.id}`);
+  const group = page.getByRole("status", { name: "任务与沙箱状态" });
+  const measure = async (locator: Locator) => {
+    await expect(locator).toBeVisible();
+    return locator.evaluate((element) => {
+      const { top, height, left, right } = element.getBoundingClientRect();
+      return { center: top + height / 2, height, left, right };
+    });
+  };
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 800 });
+    const state = await measure(group.getByText("已暂停", { exact: true }));
+    const frozen = await measure(group.getByText("沙箱已冻结", { exact: true }));
+    expect(state.height).toBe(frozen.height);
+    expect(Math.abs(state.center - frozen.center)).toBeLessThanOrEqual(0.5);
+    expect(state.right).toBeLessThan(frozen.left);
+    expect(frozen.right).toBeLessThanOrEqual(width);
+    const button = (name: string) => measure(page.getByRole("button", { name, exact: true }));
+    const profile = await button("查看或切换任务 LLM 配置");
+    expect(Math.abs(state.center - profile.center)).toBeLessThanOrEqual(0.5);
+    const resume = await button("恢复");
+    if (width === 1280) expect(Math.abs(state.center - resume.center)).toBeLessThanOrEqual(0.5);
+    for (const name of ["归档任务", "停止并释放"]) {
+      const action = await button(name);
+      expect(Math.abs(resume.center - action.center)).toBeLessThanOrEqual(0.5);
+      expect(action.right).toBeLessThanOrEqual(width);
+    }
+  }
 });
 
 test("task pause requires confirmation from the list and detail", async ({ page }) => {

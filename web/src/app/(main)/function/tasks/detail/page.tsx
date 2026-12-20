@@ -5,7 +5,17 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  SnowflakeIcon,
+  XIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -495,69 +505,75 @@ function TaskDetailInner() {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
-          <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <Separator orientation="vertical" className="mx-1 hidden h-4 data-vertical:self-center sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          {task.run_window_status !== "pausing" && (
-            <span
-              title={
-                task.sandbox_lifecycle_error ??
-                (pauseUnconfirmed ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
-              }
-            >
-              <StatusBadge domain={statusDomain} value={statusValue} dot />
-            </span>
-          )}
-          {task.runner_released && (
-            <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
-              沙箱已关闭
-            </span>
-          )}
-          {task.runner_paused && (
-            <span
-              className="inline-flex items-center whitespace-nowrap rounded-md border border-border px-2 py-0.5 font-medium text-muted-foreground text-xs"
-              title="容器保留，进程已冻结；恢复任务后继续运行"
-            >
-              沙箱已冻结
-            </span>
-          )}
-          {canArchive ? (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    任务图谱、关联记录、独占资产与流量、工作文件和 LLM
-                    历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex">{archiveTrigger}</span>
-              </TooltipTrigger>
-              <TooltipContent>{archiveDisabledReason}</TooltipContent>
-            </Tooltip>
-          )}
-          {canResume || terminal || stoppingStatus ? (
-            controlTrigger
-          ) : (
-            <TaskControlDialog action="pause" trigger={controlTrigger} onConfirm={() => void togglePause()} />
-          )}
-          {!terminal &&
-            task.id === id &&
-            (task.runner_exists || task.runner_active || stoppingStatus || pauseUnconfirmed) &&
-            (stoppingStatus ? (
-              stopTrigger
+          <output aria-label="任务与沙箱状态" className="flex shrink-0 items-center gap-1.5 empty:hidden">
+            {task.run_window_status !== "pausing" && (
+              <span
+                className="flex"
+                title={
+                  task.sandbox_lifecycle_error ??
+                  (pauseUnconfirmed ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
+                }
+              >
+                <StatusBadge domain={statusDomain} value={statusValue} dot className="h-6" />
+              </span>
+            )}
+            {task.runner_released && (
+              <span className="inline-flex h-6 items-center rounded-md border border-border px-2 font-medium text-muted-foreground text-xs whitespace-nowrap">
+                沙箱已关闭
+              </span>
+            )}
+            {task.runner_paused && (
+              <span
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-muted/50 px-2 font-medium text-muted-foreground text-xs whitespace-nowrap"
+                title="容器保留，进程已冻结；恢复任务后继续运行"
+              >
+                <SnowflakeIcon aria-hidden="true" className="size-3.5 text-sky-600 dark:text-sky-400" />
+                沙箱已冻结
+              </span>
+            )}
+          </output>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {canArchive ? (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      任务图谱、关联记录、独占资产与流量、工作文件和 LLM
+                      历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             ) : (
-              <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
-            ))}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">{archiveTrigger}</span>
+                </TooltipTrigger>
+                <TooltipContent>{archiveDisabledReason}</TooltipContent>
+              </Tooltip>
+            )}
+            {canResume || terminal || stoppingStatus ? (
+              controlTrigger
+            ) : (
+              <TaskControlDialog action="pause" trigger={controlTrigger} onConfirm={() => void togglePause()} />
+            )}
+            {!terminal &&
+              task.id === id &&
+              (task.runner_exists || task.runner_active || stoppingStatus || pauseUnconfirmed) &&
+              (stoppingStatus ? (
+                stopTrigger
+              ) : (
+                <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
+              ))}
+          </div>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskRunWindowStatus task={task} />
