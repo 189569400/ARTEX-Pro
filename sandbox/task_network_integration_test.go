@@ -21,7 +21,23 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 	image := strings.TrimSpace(os.Getenv("ARTEX_TEST_DOCKER_NETWORK_IMAGE"))
 	pool := strings.TrimSpace(os.Getenv("ARTEX_TEST_DOCKER_NETWORK_POOL"))
 	if image == "" || pool == "" {
-		t.Skip("set ARTEX_TEST_DOCKER_NETWORK_IMAGE to a local Python image and ARTEX_TEST_DOCKER_NETWORK_POOL to an unused private CIDR with room for two /29 networks")
+		t.Skip("set ARTEX_TEST_DOCKER_NETWORK_IMAGE to a local image and ARTEX_TEST_DOCKER_NETWORK_POOL to an unused private CIDR with room for two /29 networks")
+	}
+	// 离线环境可能没有 Python 镜像。测试程序只挂载到临时容器，不打包到生产 Runner。
+	const fixturePath = "/network-fixture"
+	var fixture string
+	switch os.Getenv("ARTEX_TEST_DOCKER_NETWORK_RUNTIME") {
+	case "", "python":
+	case "go":
+		fixture = filepath.Join(t.TempDir(), "network-fixture")
+		build := exec.CommandContext(t.Context(), "env", "CGO_ENABLED=0", "GOOS=linux",
+			"GOTOOLCHAIN=local", "GOPROXY=off", "GONOPROXY=none", "go", "build", "-mod=readonly",
+			"-buildvcs=false", "-trimpath", "-o", fixture, "./testdata/tasknetwork")
+		if err := build.Run(); err != nil {
+			t.Fatalf("无法离线构建网络测试程序: %v", err)
+		}
+	default:
+		t.Fatal("ARTEX_TEST_DOCKER_NETWORK_RUNTIME 仅支持 python 或 go")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -94,7 +110,11 @@ runpy.run_module("http.server", run_name="__main__")`
 			"--pids-limit", "32", "--memory", "64m", "--memory-swap", "64m",
 			"--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=3"}
 		args = append(args, labels...)
-		args = append(args, "--entrypoint", "python", image, "-B", "-c", serve, "8000", "--directory", "/tmp")
+		if fixture != "" {
+			args = append(args, "--volume", fixture+":"+fixturePath+":ro,z", "--entrypoint", fixturePath, image, "serve")
+		} else {
+			args = append(args, "--entrypoint", "python", image, "-B", "-c", serve, "8000", "--directory", "/tmp")
+		}
 		id := run(ctx, args...)
 		if !validDockerID(id) {
 			t.Fatalf("invalid fixture container ID %q", id)
@@ -147,15 +167,23 @@ runpy.run_module("http.server", run_name="__main__")`
 	}
 	netA, a, ipA, sharedA := createTask(1)
 	netB, b, ipB, sharedB := createTask(2)
-	const head = `import http.client, sys
+	const head = `import errno, http.client, sys
 c = http.client.HTTPConnection(sys.argv[1], 8000, timeout=1)
+try:
+    c.connect()
+except OSError as exc:
+    unreachable = isinstance(exc, TimeoutError) or exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH)
+    sys.exit(23 if unreachable else 24)
 try:
     c.request("HEAD", "/")
     status = c.getresponse().status
-except OSError:
-    sys.exit(23)
+except (OSError, http.client.HTTPException):
+    sys.exit(24)
 sys.exit(0 if status == 200 else 24)`
 	probe := func(id string, ip netip.Addr) ([]byte, error) {
+		if fixture != "" {
+			return docker.Run(ctx, "docker", "exec", id, fixturePath, "head", ip.String())
+		}
 		return docker.Run(ctx, "docker", "exec", id, "python", "-B", "-c", head, ip.String())
 	}
 	waitReachable := func(id string, ip netip.Addr) {
@@ -192,6 +220,11 @@ sys.exit(0 if status == 200 else 24)`
 	assertIsolated(b, ipA)
 	assertIsolated(a, outsideIP)
 	assertIsolated(b, outsideIP)
+	// 隔离检查期间对照服务退出也会导致超时，不能将服务不可用当作隔离证据。
+	waitReachable(a, ipA)
+	waitReachable(b, ipB)
+	waitReachable(egress, controlIP)
+	waitReachable(egress, outsideIP)
 	for _, id := range []string{a, b} {
 		security := run(ctx, "container", "inspect", "--format", "{{.HostConfig.SecurityOpt}}", id)
 		if !strings.Contains(security, "seccomp=builtin") {

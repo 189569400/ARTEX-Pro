@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 只运行逐项核对过的用例，避免宽泛匹配新增的部署或数据库集成测试。
 SUITES = {
+    "sandbox/testdata/tasknetwork": ("TestUnreachableRequiresDialEvidence",),
     "sandbox": (
         "TestDockerSupervisorBindingDiscardsSupersededResults",
         "TestDockerSupervisorDisconnectsSandboxNetworkWhenEgressRevocationFails",

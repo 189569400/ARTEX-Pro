@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -23,12 +24,19 @@ type offlineFreezeResolver struct {
 
 type failFirstStateRead struct {
 	commandRunner
+	after  string
+	armed  atomic.Bool
 	failed atomic.Bool
 }
 
 func (d *failFirstStateRead) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if d.after != "" && len(args) == 3 && args[0] == "container" && args[1] == d.after {
+		out, err := d.commandRunner.Run(ctx, name, args...)
+		d.armed.Store(err == nil)
+		return out, err
+	}
 	if len(args) == 5 && args[1] == "inspect" && args[3] == `{{.State.Running}}|{{.State.Paused}}` &&
-		d.failed.CompareAndSwap(false, true) {
+		(d.after == "" || d.armed.Load()) && d.failed.CompareAndSwap(false, true) {
 		return nil, context.DeadlineExceeded
 	}
 	return d.commandRunner.Run(ctx, name, args...)
@@ -48,6 +56,40 @@ func TestDockerSupervisorVerifiesRealFreeze(t *testing.T) {
 	}
 	t.Run("idle", func(t *testing.T) { checkIdleFreeze(t, image) })
 	t.Run("residual", func(t *testing.T) { checkFrozenChild(t, image) })
+	t.Run("lost_ack", func(t *testing.T) { checkLostControlAck(t, image) })
+}
+
+func checkLostControlAck(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	s, _ := startOfflineFreezeFixture(t, ctx, image, "sleep", "60")
+	docker := s.command
+	for _, tc := range []struct {
+		action string
+		apply  func(context.Context, int64) error
+		paused bool
+	}{
+		{"pause", s.Pause, true},
+		{"unpause", s.Resume, false},
+	} {
+		// 保留真实控制操作，只让操作后第一次状态读取失败。
+		fault := &failFirstStateRead{commandRunner: docker, after: tc.action}
+		s.command = fault
+		err := tc.apply(ctx, 42)
+		s.command = docker
+		if !fault.failed.Load() || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s 未报告状态确认失败，err=%v", tc.action, err)
+		}
+		state, err := s.TaskRunnerState(ctx, 42)
+		if err != nil || !state.Exists || !state.Running || state.Paused != tc.paused {
+			t.Fatalf("%s 后实际容器状态不符，err=%v", tc.action, err)
+		}
+		sample, err := s.SandboxMetrics(ctx)
+		if err != nil || sample.ActiveRunners != 1 || len(sample.Tasks) != 1 ||
+			sample.Tasks[0].PauseUnconfirmed || sample.Tasks[0].Paused != state.Paused {
+			t.Fatalf("%s 后采样未恢复实际状态，err=%v", tc.action, err)
+		}
+	}
 }
 
 func startOfflineFreezeFixture(t *testing.T, ctx context.Context, image, entrypoint string, command ...string) (*DockerSupervisor, string) {
