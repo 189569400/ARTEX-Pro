@@ -116,6 +116,114 @@ func (d *delayedBindingDocker) duringCheck(t *testing.T, check, action func() er
 	return result
 }
 
+func TestDockerSupervisorMetricsDiscardSupersededFreeze(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		unregistered bool
+		otherTask    bool
+	}{
+		{name: "恢复后确认失败"},
+		{name: "无出口登记时恢复后确认失败", unregistered: true},
+		{name: "另一任务暂停", otherTask: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, gateway, d := newDelayedBindingCache(t)
+			d.paused = true
+			if tc.unregistered {
+				delete(s.endpoints, 42)
+			}
+			s.metrics[42] = &sandboxTaskMetric{containerID: s.knownContainers[42],
+				metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now(), Paused: true}}
+			lost := errors.New("解冻后状态回执丢失")
+			failOnce := true
+			s.command = deploymentMetricsTestCommand(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if args[0] == "stats" {
+					return []byte("0%|8MiB / 1GiB"), nil
+				}
+				out, err := d.Run(ctx, name, args...)
+				if len(args) < 5 || args[3] != `{{.State.Running}}|{{.State.Paused}}` {
+					return out, err
+				}
+				// Docker 已取得旧状态，但采样响应晚于控制请求返回。
+				if d.first.CompareAndSwap(false, true) {
+					close(d.started)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-d.release:
+						return out, err
+					}
+				}
+				if !d.paused && failOnce {
+					failOnce = false
+					return nil, lost
+				}
+				return out, err
+			})
+			var sample runner.SandboxMetrics
+			check := func() error {
+				var err error
+				sample, err = s.SandboxMetrics(t.Context())
+				return err
+			}
+			err := d.duringCheck(t, check, func() error {
+				if tc.otherTask {
+					return s.Pause(t.Context(), 43)
+				}
+				if err := s.Resume(t.Context(), 42); !errors.Is(err, lost) || d.paused {
+					return fmt.Errorf("没有重现解冻后确认失败，err=%v", err)
+				}
+				return nil
+			})
+			if err != nil || sample.ActiveRunners != 1 || len(sample.Tasks) != 1 {
+				t.Fatalf("采样缺失，err=%v", err)
+			}
+			got := sample.Tasks[0]
+			wantUnknown := !tc.otherTask
+			if got.Paused != tc.otherTask || got.PauseUnconfirmed != wantUnknown || got.MemoryBytesPeak != 8<<20 {
+				t.Errorf("并发控制后的采样错误，paused=%t unknown=%t peak=%d", got.Paused, got.PauseUnconfirmed, got.MemoryBytesPeak)
+			}
+			if err := check(); err != nil || len(sample.Tasks) != 1 || sample.Tasks[0].PauseUnconfirmed || sample.Tasks[0].Paused != d.paused {
+				t.Fatalf("新采样未恢复实际状态，err=%v", err)
+			}
+			if len(gateway.registered) != 0 {
+				t.Fatal("状态采样不得恢复出口权限")
+			}
+		})
+	}
+}
+
+func TestDockerSupervisorMetricsRecheckUnconfirmedPause(t *testing.T) {
+	s, _, d := newDelayedBindingCache(t)
+	s.metrics[42] = &sandboxTaskMetric{containerID: s.knownContainers[42],
+		metric: runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now()}}
+	lost := errors.New("冻结后状态回执丢失")
+	offline := true
+	s.command = deploymentMetricsTestCommand(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[0] == "stats" {
+			return []byte("0%|8MiB / 1GiB"), nil
+		}
+		if offline && d.paused && len(args) >= 5 && args[3] == `{{.State.Running}}|{{.State.Paused}}` {
+			return nil, lost
+		}
+		return d.Run(ctx, name, args...)
+	})
+	if err := s.Pause(t.Context(), 42); !errors.Is(err, lost) || !d.paused {
+		t.Fatalf("没有重现冻结后确认失败，err=%v", err)
+	}
+	for _, unavailable := range []bool{true, false} {
+		offline = unavailable
+		sample, err := s.SandboxMetrics(t.Context())
+		if err != nil || len(sample.Tasks) != 1 {
+			t.Fatalf("采样缺失，err=%v", err)
+		}
+		got := sample.Tasks[0]
+		if got.Paused == offline || got.PauseUnconfirmed != offline {
+			t.Errorf("状态读取失败=%t，paused=%t unknown=%t", offline, got.Paused, got.PauseUnconfirmed)
+		}
+	}
+}
+
 func TestDockerSupervisorFrozenProcessCheckYieldsToControl(t *testing.T) {
 	for _, operation := range []string{"pause", "stop", "unrelated", "cancel"} {
 		t.Run(operation, func(t *testing.T) {

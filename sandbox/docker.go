@@ -114,8 +114,9 @@ type DockerSupervisor struct {
 }
 
 type sandboxTaskMetric struct {
-	metric      runner.SandboxTaskMetric
-	containerID string
+	metric        runner.SandboxTaskMetric
+	containerID   string
+	pauseRevision uint64
 }
 
 type egressAdmin interface {
@@ -510,7 +511,7 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 		if !paused && s.egressHolds[taskID] != "" {
 			return errors.New("task egress is suspended without a confirmed container freeze")
 		}
-		s.recordTaskRunnerPausedLocked(taskID, id, state.Paused)
+		s.recordTaskRunnerStateLocked(taskID, id, state)
 		return nil
 	}
 	action := "pause"
@@ -530,8 +531,9 @@ func (s *DockerSupervisor) setTaskPaused(ctx context.Context, taskID int64, paus
 	}
 	output, commandErr := s.command.Run(opCtx, "docker", "container", action, id)
 	state, inspectErr := s.inspectTaskRunnerState(opCtx, id)
+	// Docker 可能已执行指令但未返回状态，不能继续沿用指令前的证据。
+	s.recordTaskRunnerStateLocked(taskID, id, state)
 	if inspectErr == nil && state.Running && state.Paused == paused {
-		s.recordTaskRunnerPausedLocked(taskID, id, state.Paused)
 		return nil
 	}
 	if commandErr != nil {
@@ -623,9 +625,11 @@ func verifyFrozenProcessList(list []byte, mainPID string) error {
 	return nil
 }
 
-func (s *DockerSupervisor) recordTaskRunnerPausedLocked(taskID int64, containerID string, paused bool) {
+func (s *DockerSupervisor) recordTaskRunnerStateLocked(taskID int64, containerID string, state taskRunnerContainerState) {
 	if entry := s.metrics[taskID]; entry != nil && entry.containerID == containerID && entry.metric.DestroyedAt == nil {
-		entry.metric.Paused = paused
+		entry.pauseRevision++
+		entry.metric.PauseUnconfirmed = !state.Exists || !state.Running
+		entry.metric.Paused = !entry.metric.PauseUnconfirmed && state.Paused
 	}
 }
 
@@ -1188,15 +1192,24 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		return runner.SandboxMetrics{}, fmt.Errorf("sandbox supervisor is unavailable")
 	}
 	type sampleTarget struct {
-		taskID      int64
-		containerID string
-		paused      bool
+		taskID        int64
+		containerID   string
+		checkPause    bool
+		pauseRevision uint64
+	}
+	targetFor := func(taskID int64, entry *sandboxTaskMetric) sampleTarget {
+		return sampleTarget{
+			taskID:        taskID,
+			containerID:   entry.containerID,
+			checkPause:    entry.metric.Paused || entry.metric.PauseUnconfirmed,
+			pauseRevision: entry.pauseRevision,
+		}
 	}
 	s.mu.Lock()
 	targets := make([]sampleTarget, 0, len(s.metrics))
 	for taskID, entry := range s.metrics {
 		if entry != nil && entry.metric.DestroyedAt == nil {
-			targets = append(targets, sampleTarget{taskID: taskID, containerID: entry.containerID, paused: entry.metric.Paused})
+			targets = append(targets, targetFor(taskID, entry))
 		}
 	}
 	s.mu.Unlock()
@@ -1228,22 +1241,22 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		}
 		s.mu.Unlock()
 	}
-	// 暂停操作的历史结果不能证明容器仍被冻结。检查期间不持锁，结果只适用于同一容器。
+	// 锁外采样只对同一任务、容器和控制版本有效。
 	collectedAt := time.Now()
-	verified := make(map[string]bool)
+	verified := make(map[sampleTarget]bool)
 	for _, target := range targets {
-		if !target.paused || missing[target.taskID] != "" {
+		if !target.checkPause || missing[target.taskID] != "" {
 			continue
 		}
 		state, err := s.inspectTaskRunnerState(ctx, target.containerID)
 		if err == nil && state.Exists && state.Running {
-			verified[target.containerID] = state.Paused
+			verified[target] = state.Paused
 		}
 	}
 	now := time.Now()
 	s.mu.Lock()
 	result := runner.SandboxMetrics{CollectedAt: collectedAt, DeploymentMemoryBytes: deploymentMemory, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
-	for _, entry := range s.metrics {
+	for taskID, entry := range s.metrics {
 		if entry == nil {
 			continue
 		}
@@ -1255,8 +1268,8 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		if metric.DestroyedAt != nil {
 			end = *metric.DestroyedAt
 		} else {
-			if metric.Paused {
-				paused, confirmed := verified[entry.containerID]
+			if target := targetFor(taskID, entry); target.checkPause {
+				paused, confirmed := verified[target]
 				metric.Paused = paused
 				metric.PauseUnconfirmed = !confirmed
 			}
