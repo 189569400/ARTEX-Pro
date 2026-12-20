@@ -488,6 +488,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if _, ok := req.Header["User-Agent"]; !ok {
+		req.Header.Set("User-Agent", runner.DefaultTargetUserAgent)
+	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
 	if runInfo.NetworkRestricted {
 		tr, err := taskScopedHTTPTransport(runInfo.EgressProxy, runInfo.EgressCACert)

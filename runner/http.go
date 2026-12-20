@@ -20,6 +20,9 @@ import (
 const (
 	maxHTTPResponse              = 1 << 20
 	maxRunnerHTTPResponsePayload = 80 << 20
+	// DefaultTargetUserAgent avoids the stable Go-http-client fingerprint on
+	// platform-generated target requests; caller-supplied User-Agent is kept.
+	DefaultTargetUserAgent = "assessment-probe/1.0"
 )
 
 type activeHTTPRequest struct{ cancel context.CancelFunc }
@@ -176,6 +179,9 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	// This header is reserved for the internal Sandbox boundary. A custom tool
 	// must never be able to relay a caller-supplied value to an upstream service.
 	req.Header.Del(EgressCapabilityHeader)
+	if _, ok := req.Header["User-Agent"]; !ok {
+		req.Header.Set("User-Agent", DefaultTargetUserAgent)
+	}
 	proxyAddr := strings.TrimSpace(request.Proxy)
 	proxyCA := ""
 	egressCapability := ""

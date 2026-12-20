@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 func TestExecuteApprovedServiceRequestAppliesNoSNIProfile(t *testing.T) {
@@ -171,6 +172,9 @@ func TestApprovedServiceRequestStripsProxyHeadersBeforeTarget(t *testing.T) {
 	}
 	if got := received.Get("X-Test"); got != "test" {
 		t.Fatalf("custom header = %q, want test", got)
+	}
+	if got := received.Get("User-Agent"); got != runner.DefaultTargetUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", got, runner.DefaultTargetUserAgent)
 	}
 	for name, values := range received {
 		if strings.Contains(strings.ToLower(name), "artex") {

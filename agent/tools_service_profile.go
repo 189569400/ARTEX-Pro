@@ -17,6 +17,7 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 const (
@@ -200,6 +201,9 @@ func normalizeApprovedServiceRequest(input approvedServiceRequestInput) (string,
 	// The HTTPS profile path tunnels straight to the target without a proxy
 	// rewrite step, so hop-by-hop proxy headers must be removed here.
 	stripProxyHeaders(headers)
+	if _, ok := headers["User-Agent"]; !ok {
+		headers.Set("User-Agent", runner.DefaultTargetUserAgent)
+	}
 	seconds := input.TimeoutSeconds
 	if seconds == 0 {
 		seconds = 20

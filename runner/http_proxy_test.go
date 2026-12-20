@@ -90,6 +90,40 @@ func TestRunnerOnlyForwardsEgressCapabilityToConfiguredSandboxProxy(t *testing.T
 	}
 }
 
+func TestRunnerHTTPUsesNeutralDefaultUserAgent(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{name: "default", headers: nil, want: DefaultTargetUserAgent},
+		{name: "caller supplied", headers: map[string]string{"User-Agent": "custom-agent/1.0"}, want: "custom-agent/1.0"},
+		{name: "empty caller supplied", headers: map[string]string{"User-Agent": ""}, want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := "unset"
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Get("User-Agent")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer proxy.Close()
+			server := &Server{proxyAddr: proxy.URL}
+			response := server.runHTTP(context.Background(), HTTPRequest{
+				Method: "GET", URL: "http://target.example.test/", Headers: test.headers,
+			})
+			if response.IsError || response.Status != http.StatusNoContent {
+				t.Fatalf("response = %+v", response)
+			}
+			if got != test.want {
+				t.Fatalf("User-Agent = %q, want %q", got, test.want)
+			}
+			if strings.Contains(strings.ToLower(got), "artex") {
+				t.Fatalf("User-Agent exposes product identity: %q", got)
+			}
+		})
+	}
+}
+
 func TestRunnerHTTPSProbeReadsSelfSignedServiceThroughSignedEgress(t *testing.T) {
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "<title>local service</title>")
