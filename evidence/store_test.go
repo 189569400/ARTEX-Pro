@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -70,6 +71,76 @@ func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestEvidenceCheckTracksBoundVersion(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := t.Context()
+	const quote = "引用核验使用合成记录"
+	seedExchange(t, s, "1", []byte(quote), false)
+	in.EvidenceQuotes = []db.FindingEvidenceQuote{{TrafficID: "1", Side: "response", Quote: quote}}
+	ref := db.TrafficRef{TrafficID: "1", Role: "proof"}
+	rec, err := s.Record(ctx, in, []db.TrafficRef{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Traffic.Bindings) != 1 {
+		t.Fatal("缺少初始证据绑定")
+	}
+	check := func(version int64, status string) {
+		t.Helper()
+		var got int64
+		var row, node, rowNote, nodeNote string
+		err := s.DB.QueryRow(`SELECT f.evidence_version, f.evidence_check_status, n.payload->>'evidence_check_status',
+			f.evidence_check_note, n.payload->>'evidence_check_note'
+			FROM findings f JOIN exploration_nodes n ON n.id=f.node_id WHERE f.id=$1`, rec.FindingID).
+			Scan(&got, &row, &node, &rowNote, &nodeNote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != version || row != status || node != status || rowNote == "" || rowNote != nodeNote {
+			t.Fatalf("证据版本 %d，记录与节点核验状态 %s/%s，期望 %d %s 且说明一致", got, row, node, version, status)
+		}
+	}
+	check(1, db.EvidenceCheckMatched)
+	// 直接观察事务提交后的状态，避免上层自动复核掩盖错误的版本变化。
+	add := func(ref db.TrafficRef) {
+		t.Helper()
+		if err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+			if err := db.LockFindingEvidenceTx(tx, rec.FindingID, nil); err != nil {
+				return err
+			}
+			prepared, err := s.prepare(ctx, []db.TrafficRef{ref})
+			if err != nil {
+				return err
+			}
+			return db.AddFindingTrafficTx(tx, rec.FindingID, prepared)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(ref)
+	check(1, db.EvidenceCheckMatched)
+	seedExchange(t, s, "2", []byte("补充记录"), false)
+	add(db.TrafficRef{TrafficID: "2", Role: "supporting"})
+	check(2, db.EvidenceCheckNotAssessed)
+	err = s.DB.SetFindingEvidenceCheck(ctx, rec.FindingID, 1, in.EvidenceQuotes, db.EvidenceCheckMatched, "过期结论", "")
+	if !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatalf("过期版本应被拒绝，err=%v", err)
+	}
+	check(2, db.EvidenceCheckNotAssessed)
+	if err := s.RecheckFindingEvidence(ctx, rec.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	check(2, db.EvidenceCheckMatched)
+	if err := s.DB.EditFindingTraffic(ctx, rec.FindingID, rec.Traffic.Bindings[0].ID, 2, nil, nil, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(3, db.EvidenceCheckNotAssessed)
+	if err := s.RecheckFindingEvidence(ctx, rec.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	check(3, db.EvidenceCheckUnmatched)
 }
 
 func TestEvidenceBindingLifecycle(t *testing.T) {

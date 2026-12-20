@@ -216,36 +216,44 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO NOTHIN
 }
 
 func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTrafficEvidence) error {
+	changed, err := insertFindingTrafficTx(tx, findingID, prepared)
+	if err != nil || !changed {
+		return err
+	}
+	return bumpEvidenceVersionTx(tx, findingID)
+}
+
+func insertFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTrafficEvidence) (bool, error) {
+	if len(prepared) == 0 {
+		return false, nil
+	}
 	var position int
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(position)+1,0) FROM finding_traffic_bindings WHERE finding_id=$1`, findingID).Scan(&position); err != nil {
-		return err
+		return false, err
 	}
 	changed := false
 	for _, item := range prepared {
 		if err := InsertEvidenceSnapshotTx(tx, item.Snapshot); err != nil {
-			return err
+			return false, err
 		}
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
-			return err
+			return false, err
 		}
 		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
 VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
 		if err != nil {
-			return err
+			return false, err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if n > 0 {
 			changed = true
 			position++
 		}
 	}
-	if changed {
-		return bumpEvidenceVersionTx(tx, findingID)
-	}
-	return nil
+	return changed, nil
 }
 
 func bumpEvidenceVersionTx(tx *sql.Tx, findingID int64) error {
@@ -455,8 +463,15 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING id
 		Summary:   in.Summary,
 		AssetIDs:  assets,
 	})
-	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
+	// 首次写入的引用已用同一批快照核验。只有后续绑定变更才需要使旧结论失效。
+	bound, err := insertFindingTrafficTx(tx, out.FindingID, prepared)
+	if err != nil {
 		return nil, err
+	}
+	if bound {
+		if _, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, out.FindingID); err != nil {
+			return nil, err
+		}
 	}
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
