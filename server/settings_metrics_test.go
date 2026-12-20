@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/runner"
 	sandboxpkg "github.com/wpsec/ARTEX-local/sandbox"
 )
@@ -20,6 +22,113 @@ import (
 type settingsMetricsRunner struct {
 	agent.WorkerCommandRunner
 	calls atomic.Int32
+}
+
+func TestSettingsDefaultNoaAndSandboxQuotas(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	// 临时表只在本连接可见，模拟升级前未保存过这些设置的库。
+	pg.SetMaxOpenConns(1)
+	if _, err := pg.Exec("CREATE TEMP TABLE settings (LIKE public.settings INCLUDING ALL)"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: pg}}
+	initial := s.settingsPayload()
+	if initial["noa_compaction"] != true || initial["sandbox_profile"] != runner.DefaultSandboxProfile() {
+		t.Fatal("expected automatic context compression and default sandbox quotas")
+	}
+	if initial["honeypot_avoidance_enabled"] != true || initial["anti_honeypot_enabled"] != true || initial["honeypot_avoidance_runner_available"] != false {
+		t.Fatal("missing key should default to isolation even without a dedicated Runner")
+	}
+	save := func(body string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.putSettings(rec, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("settings update returned %d", rec.Code)
+		}
+	}
+	save(`{"noa_compaction":false}`)
+	save(`{"sandbox_profile":{"cpu_cores":2,"memory_gib":1,"pids":256,"artifact_total_gib":3,"artifact_max_files":256}}`)
+	if !s.m.AntiHoneypotEnabled() {
+		t.Fatal("quota update disabled isolation")
+	}
+	save(`{"honeypot_avoidance_enabled":false}`)
+	reloaded := &Server{m: &Manager{pg: pg}}
+	current := reloaded.settingsPayload()
+	if current["noa_compaction"] != false || current["honeypot_avoidance_enabled"] != false || current["anti_honeypot_enabled"] != false {
+		t.Fatal("explicit opt-outs were not preserved")
+	}
+	profile, err := reloaded.readSandboxProfile()
+	if err != nil || profile.CPUCores != 2 || profile.ArtifactTotalGiB != 3 {
+		t.Fatalf("quotas not persisted before Runner setup: %v", err)
+	}
+	save(`{"noa_compaction":true}`)
+	if !reloaded.m.NoaCompactionEnabled() {
+		t.Fatal("explicitly enabling noa did not take effect")
+	}
+	for value, want := range map[string]bool{"0": false, "1": true, "invalid": true} {
+		if err := pg.SetSetting(settingAntiHoneypotEnabled, value); err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.m.AntiHoneypotEnabled() != want {
+			t.Errorf("stored isolation value %q, want enabled=%t", value, want)
+		}
+	}
+	if err := pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.m.NoaCompactionEnabled() {
+		t.Fatal("unreadable settings must not enable conversation archiving")
+	}
+	if !reloaded.m.AntiHoneypotEnabled() {
+		t.Fatal("unreadable settings must not turn off isolation")
+	}
+}
+
+type settingsPolicyRunner struct {
+	settingsMetricsRunner
+	check func() error
+}
+
+func (r *settingsPolicyRunner) CheckDedicatedRunner(context.Context) error { return r.check() }
+
+func TestSettingsDefaultIsolationTaskSnapshot(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	pg.SetMaxOpenConns(1)
+	if _, err := pg.Exec("CREATE TEMP TABLE settings (LIKE public.settings INCLUDING ALL)"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: pg, tasks: make(map[string]*Task)}}
+	create := func() (*Task, error) {
+		return s.createTaskWithOptions(t.Context(), "配置回归", "验证任务快照", db.TaskCreateOptions{})
+	}
+	if _, err := create(); !errors.Is(err, errAntiHoneypotRunnerUnavailable) {
+		t.Fatalf("missing Runner should block creation: %v", err)
+	}
+	r := &settingsPolicyRunner{check: func() error { return errors.New("unhealthy") }}
+	s.workerCommandRunner = r
+	if _, err := create(); !errors.Is(err, errAntiHoneypotRunnerUnavailable) {
+		t.Fatalf("unhealthy Runner should block creation: %v", err)
+	}
+	if len(s.m.tasks) != 0 {
+		t.Fatal("failed checks left a task behind")
+	}
+	// 模拟另一实例在健康检查期间关闭默认值，已完成校验的任务仍应保存原策略。
+	r.check = func() error { return pg.SetBool(settingAntiHoneypotEnabled, false) }
+	task, err := create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	t.Cleanup(func() {
+		if err := pg.DeleteTask(id); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+	})
+	stored, err := pg.GetTask(id)
+	if err != nil || stored == nil || !stored.AntiHoneypotEnabled || !task.AntiHoneypotEnabled || s.m.AntiHoneypotEnabled() {
+		t.Fatalf("task did not retain the checked isolation policy: %v", err)
+	}
 }
 
 func (*settingsMetricsRunner) UsesDedicatedWorkerRunner() bool { return true }

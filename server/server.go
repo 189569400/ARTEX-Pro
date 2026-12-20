@@ -255,20 +255,13 @@ func retryableAntiHoneypotRunnerError(err error) bool {
 func (s *Server) createTaskWithOptions(ctx context.Context, description, goal string, opts db.TaskCreateOptions) (*Task, error) {
 	s.antiHoneypotMu.Lock()
 	defer s.antiHoneypotMu.Unlock()
-	enabled := s.m.AntiHoneypotEnabled()
-	if opts.AntiHoneypotEnabledOverride != nil {
-		enabled = *opts.AntiHoneypotEnabledOverride
-		if enabled && !s.m.AntiHoneypotEnabled() {
-			return nil, errAntiHoneypotDisabled
-		}
-	}
-	if enabled {
-		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
-			return nil, fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
-		}
-	}
 	opts.RequirePortExtraction = true
-	return s.m.CreateTaskWithOptions(description, goal, opts)
+	return s.m.createTaskWithOptions(description, goal, opts, func() error {
+		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
+			return fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
+		}
+		return nil
+	})
 }
 
 func (s *Server) setAntiHoneypotEnabled(ctx context.Context, enabled bool) error {
@@ -4016,6 +4009,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	isolationEnabled := s.m.AntiHoneypotEnabled()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
@@ -4042,16 +4036,15 @@ func (s *Server) settingsPayload() map[string]any {
 		// 操作约束注入范围(默认都开):把本任务的 allow/deny 约束拼进对应 agent 的系统提示。
 		"constraints_inject_planner": s.constraintInjectPlanner(),
 		"constraints_inject_worker":  s.constraintInjectWorker(),
-		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
-		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
+		// 读取实际值，以保留升级前手动关闭的选择。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
 		// 蜜罐识别与规避只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
-		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
+		"honeypot_avoidance_enabled":          isolationEnabled,
 		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
 		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
 		"sandbox_profile":                     s.sandboxProfile(),
 		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
-		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
+		"anti_honeypot_enabled":          isolationEnabled,
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
@@ -4245,7 +4238,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 操作约束注入范围开关(默认都开);即时生效(planner/worker 每轮读),无需重建 agent。
 		ConstraintsInjectPlanner *bool `json:"constraints_inject_planner"`
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
-		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
+		// 省略时保留存储值，只有显式修改才切换压缩方式。
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 新字段表达产品语义；旧字段保留给升级前客户端。
 		HoneypotAvoidanceEnabled *bool `json:"honeypot_avoidance_enabled"`

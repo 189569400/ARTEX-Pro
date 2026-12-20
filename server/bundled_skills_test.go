@@ -67,7 +67,8 @@ func TestBundledObservationSkillInvocation(t *testing.T) {
 			t.Errorf("remove test invocation: %v", err)
 		}
 	})
-	ctx := agent.WithRunInfo(t.Context(), agent.RunInfo{SessionID: sessionID})
+	// 只验证内置技能与调用记录，隔离任务不应为了装配工具而启动控制面浏览器 MCP。
+	ctx := agent.WithRunInfo(t.Context(), agent.RunInfo{SessionID: sessionID, IsolatedWorkspace: true})
 
 	for _, key := range []string{"worker", "pentest"} {
 		tools, _, cleanup := agent.AugmentTools(ctx, key, nil)

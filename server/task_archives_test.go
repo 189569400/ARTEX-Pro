@@ -363,7 +363,8 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer m.Close()
-	task, err := m.CreateTask("archive api", "verify 202", nil, 0, 0)
+	// 无专用 Runner 时，隔离任务会在恢复阶段被暂停，无法覆盖运行中归档冲突。
+	task, err := m.CreateTaskWithOptions("archive api", "verify 202", pgdb.TaskCreateOptions{AntiHoneypotEnabledOverride: new(bool)})
 	if err != nil {
 		t.Fatal(err)
 	}

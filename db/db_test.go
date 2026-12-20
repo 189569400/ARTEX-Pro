@@ -112,6 +112,8 @@ func TestSeedNewDeploymentRuntimeDefaults(t *testing.T) {
 		"traffic_capture",
 		"agent_traffic_binding",
 		"web_search_enabled",
+		"noa_compaction",
+		"anti_honeypot_enabled",
 		"constraints_inject_planner",
 		"constraints_inject_worker",
 	} {
@@ -129,6 +131,19 @@ func TestSeedNewDeploymentRuntimeDefaults(t *testing.T) {
 	}
 	if enabledAgents != 5 {
 		t.Fatalf("web search enabled for %d agents, want 5 runtime agents", enabledAgents)
+	}
+	if _, err := tx.Exec(`UPDATE settings SET value='false' WHERE key IN ('anti_honeypot_enabled','noa_compaction')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedNewDeploymentRuntimeDefaults(tx); err != nil {
+		t.Fatal(err)
+	}
+	var disabled int
+	if err := tx.QueryRow(`SELECT count(*) FROM settings WHERE key IN ('anti_honeypot_enabled','noa_compaction') AND value='false'`).Scan(&disabled); err != nil {
+		t.Fatal(err)
+	}
+	if disabled != 2 {
+		t.Fatal("replaying defaults overwrote an explicit opt-out")
 	}
 }
 

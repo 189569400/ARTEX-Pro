@@ -180,7 +180,8 @@ func TestSandboxEgressAllowsManualTaskLinkedIPWithoutCyberspaceSelection(t *test
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTask("手工靶场", "fixture", nil, 0, 0)
+	// 兼容模式允许的非目标流量与隔离任务不同，这组用例需显式固定策略。
+	task, err := m.CreateTaskWithOptions("手工靶场", "fixture", db.TaskCreateOptions{AntiHoneypotEnabledOverride: new(bool)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +275,9 @@ func TestSandboxEgressEnforcesTaskPortScopeForAssetsAndAuthorizedScopes(t *testi
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTaskWithOptions("范围靶场", "授权端口：80,443。", db.TaskCreateOptions{RequirePortExtraction: true})
+	task, err := m.CreateTaskWithOptions("范围靶场", "授权端口：80,443。", db.TaskCreateOptions{
+		RequirePortExtraction: true, AntiHoneypotEnabledOverride: new(bool),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +437,9 @@ func TestSandboxEgressDoesNotRequireCyberspaceScopeAtConnectionTime(t *testing.T
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTaskWithOptions("198.51.100.33", "fixture", db.TaskCreateOptions{CyberspaceProviderIDs: []string{"fixture"}})
+	task, err := m.CreateTaskWithOptions("198.51.100.33", "fixture", db.TaskCreateOptions{
+		CyberspaceProviderIDs: []string{"fixture"}, AntiHoneypotEnabledOverride: new(bool),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +493,7 @@ func TestSandboxEgressAllowsPublicCollectionDestinations(t *testing.T) {
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTask("https://httpbin.org", "fixture", nil, 0, 0)
+	task, err := m.CreateTaskWithOptions("https://httpbin.org", "fixture", db.TaskCreateOptions{AntiHoneypotEnabledOverride: new(bool)})
 	if err != nil {
 		t.Fatal(err)
 	}

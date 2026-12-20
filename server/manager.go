@@ -300,9 +300,7 @@ const (
 	// 任务并发上限:开关 + 上限数。默认关闭;开启后默认上限 5(见 defaultConcurrencyLimit)。
 	settingConcurrencyOn    = "task_concurrency_enabled"
 	settingConcurrencyLimit = "task_concurrency_limit"
-	// 实验功能:noa 模型驱动上下文压缩(norma v0.4.0)。默认关闭——开启后平台接入的四类
-	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
-	// 每 run 读一次,切换只影响之后启动的 run。
+	// 每次运行开始时读取，切换压缩方式无需重建 Agent。
 	settingNoaCompaction = "noa_compaction"
 	// 存储键沿用旧名，产品语义为“蜜罐识别与规避”；创建后保存到 tasks，不能在运行中切换。
 	settingAntiHoneypotEnabled = "anti_honeypot_enabled"
@@ -528,11 +526,15 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	return nil
 }
 
-// NoaCompactionEnabled reports whether the experimental noa context-compression
-// mechanism is on (默认关；settings.noa_compaction). Read per agent run via the
-// injected resolver, so a toggle takes effect on the next run without rebuild.
+// NoaCompactionEnabled defaults to on only for an absent key. A read failure
+// must not override an operator's opt-out and start archiving conversations.
 func (m *Manager) NoaCompactionEnabled() bool {
-	return m.pg.GetBool(settingNoaCompaction, false)
+	value, found, err := m.pg.GetSetting(settingNoaCompaction)
+	if err != nil {
+		log.Print("[noa] 无法读取压缩设置，使用内置压缩")
+		return false
+	}
+	return !found || value == "true" || value == "1"
 }
 
 // SetNoaCompaction persists the noa toggle. Effective on the next agent run —
@@ -541,10 +543,14 @@ func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
-// AntiHoneypotEnabled returns the legacy storage-backed default for the
-// 蜜罐识别与规避 policy. Existing tasks use their persisted policy snapshot.
+// 只有明确关闭才允许新任务默认不隔离。缺失、损坏或不可读的设置不能降低隔离要求。
 func (m *Manager) AntiHoneypotEnabled() bool {
-	return m.pg.GetBool(settingAntiHoneypotEnabled, false)
+	value, found, err := m.pg.GetSetting(settingAntiHoneypotEnabled)
+	if err != nil {
+		log.Print("[sandbox] 无法读取隔离设置，新任务默认要求专用 Runner")
+		return true
+	}
+	return !found || (value != "false" && value != "0")
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；
@@ -981,6 +987,10 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 }
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	return m.createTaskWithOptions(description, goal, opts, nil)
+}
+
+func (m *Manager) createTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions, checkRunner func() error) (*Task, error) {
 	// Keep the nil list for tasks saved before explicit provider selection was introduced.
 	if opts.CyberspaceProviderIDs == nil {
 		opts.CyberspaceProviderIDs = []string{}
@@ -994,6 +1004,12 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		opts.AntiHoneypotEnabled = *opts.AntiHoneypotEnabledOverride
 	} else {
 		opts.AntiHoneypotEnabled = m.AntiHoneypotEnabled()
+	}
+	// 对即将落库的同一份快照校验，避免检查之后再读取一次已变化的全局设置。
+	if opts.AntiHoneypotEnabled && checkRunner != nil {
+		if err := checkRunner(); err != nil {
+			return nil, err
+		}
 	}
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()

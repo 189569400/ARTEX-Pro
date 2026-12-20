@@ -185,7 +185,7 @@ func Open(dsn string) (*DB, error) {
 
 // seedNewDeploymentDefaults runs only when Open found no application settings
 // table before applying the schema. Existing installations keep their stored
-// choices and retain the historical fallback behavior for unset keys.
+// choices and use each setting's runtime fallback for unset keys.
 func (d *DB) seedNewDeploymentDefaults() error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -206,6 +206,8 @@ func seedNewDeploymentRuntimeDefaults(tx *sql.Tx) error {
 		{"traffic_capture", "true"},
 		{"agent_traffic_binding", "true"},
 		{"web_search_enabled", "true"},
+		{"noa_compaction", "true"},
+		{"anti_honeypot_enabled", "true"},
 		{"constraints_inject_planner", "true"},
 		{"constraints_inject_worker", "true"},
 	}

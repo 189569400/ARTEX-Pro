@@ -248,6 +248,8 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 
 func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	// 归档隔离任务需要确认 Runner 已释放，测试只使用本地生命周期替身。
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}
 	ctx := context.Background()
 	body := []byte("evidence without original traffic\x00\xff")
 	seedServerEvidenceFlow(t, s, "original", body)

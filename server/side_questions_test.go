@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/sidequestion"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
 )
 
 type sideHTTPProvider struct {
@@ -491,7 +491,9 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 
 func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	f := newSideHTTPFixture(t)
-	task, err := f.m.CreateTask("restore side publisher", "context", nil, 3600, 0)
+	task, err := f.m.CreateTaskWithOptions("restore side publisher", "context", db.TaskCreateOptions{
+		TimeoutSeconds: 3600, AntiHoneypotEnabledOverride: new(bool),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

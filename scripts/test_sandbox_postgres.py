@@ -119,7 +119,7 @@ def run_suite(package, names, work, sock, cid, *, group=None):
         name = f"artex_test_{group}_{kind}"
         docker("exec", "--user=0", cid, "createdb", "-h", SOCKET, name)
         params = urlencode({"host": str(sock), "sslmode": "disable"})
-        return f"postgresql://root@/{name}?{params}"
+        return f"postgres://root@/{name}?{params}"
 
     go = shutil.which("go")
     if not go:

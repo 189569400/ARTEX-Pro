@@ -152,7 +152,7 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
 	s := newAdmissionTestServer(t, m, nil)
 	runnerFake := &taskRunnerLifecycleFake{}
-	s.workerCommandRunner = runnerFake
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{runnerFake}
 	taskID, err := strconv.ParseInt(task.ID, 10, 64)
 	if err != nil {
 		t.Fatal(err)

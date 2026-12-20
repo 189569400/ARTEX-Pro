@@ -176,6 +176,7 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}
 	live, unsubscribe := s.engine.Broadcaster().Subscribe(task.ID)
 	defer unsubscribe()
 	body := bytes.NewBufferString(`{"description":"验证完整利用链并保留可复现证据"}`)

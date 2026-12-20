@@ -31,6 +31,8 @@ func newAdmissionTestServer(t *testing.T, m *Manager, available func(*Task) bool
 		m: m, engine: e, ctx: ctx,
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{},
 		taskAgents: make(map[string]*taskAgentBundle),
+		// 队列推进、暂停和恢复依赖隔离任务的生命周期确认。
+		workerCommandRunner: &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}},
 	}
 }
 
