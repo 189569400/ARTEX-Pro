@@ -180,7 +180,7 @@ func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 		}
 	}
 	joined := strings.Join(args, " ")
-	for _, forbidden := range []string{"--privileged", "docker.sock", "dst=/app/data", "/app/skills", " build ", " pull "} {
+	for _, forbidden := range []string{"--privileged", "docker.sock", "dst=/app/data", "/app/skills", " build ", " pull ", "--runtime", "io.artex.runner-runtime"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("Docker args contain forbidden %q: %s", forbidden, joined)
 		}

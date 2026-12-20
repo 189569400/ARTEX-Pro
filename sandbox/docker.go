@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -54,6 +55,7 @@ var dockerImageID = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 type Config struct {
 	Instance            string
 	Image               string
+	RunnerRuntime       string
 	Network             string
 	TaskNetworkPool     string
 	SupervisorContainer string
@@ -187,6 +189,9 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 }
 
 func (c Config) validate() error {
+	if c.RunnerRuntime != "" && c.RunnerRuntime != "runsc" {
+		return errors.New("sandbox Runner runtime must be empty or runsc")
+	}
 	if !dockerName.MatchString(c.Instance) {
 		return fmt.Errorf("sandbox Supervisor instance name is invalid")
 	}
@@ -847,6 +852,12 @@ func pausedTaskIDs(runners []taskRunnerBinding) map[int64]struct{} {
 }
 
 func (s *DockerSupervisor) adoptPausedTaskRunners(ctx context.Context, runners []taskRunnerBinding) error {
+	// 部署切换运行时后，旧的暂停容器不应在新配置下恢复执行。
+	for _, binding := range runners {
+		if err := s.verifyRunnerRuntime(ctx, binding.containerID); err != nil {
+			return fmt.Errorf("recover paused task %d: %w", binding.taskID, err)
+		}
+	}
 	// 清理遗留资源和网关登记都可能耗时，登记前和发布路由前分别核对。
 	if err := s.verifyPausedRunners(ctx, runners); err != nil {
 		return err
@@ -909,6 +920,13 @@ func (s *DockerSupervisor) Ready(ctx context.Context) error {
 			if !ok || err != nil || version < 28 {
 				return errors.New("task networks require Docker Engine 28 or newer")
 			}
+		}
+	}
+	if runtime := s.cfg.RunnerRuntime; runtime != "" {
+		output, err := s.command.Run(ctx, "docker", "info", "--format", "{{json .Runtimes}}")
+		var runtimes map[string]map[string]json.RawMessage
+		if err != nil || json.Unmarshal(output, &runtimes) != nil || runtimes[runtime] == nil {
+			return fmt.Errorf("sandbox Runner runtime %q is unavailable or cannot be verified", runtime)
 		}
 	}
 	if s.egress == nil {
@@ -1411,6 +1429,9 @@ func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64,
 	output, err := s.command.Run(ctx, "docker", s.startArgsForNetworkWithProfile(name, taskID, skillSnapshot, networkName, proxyURL, socksURL, profile)...)
 	if err != nil {
 		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+		if s.cfg.RunnerRuntime != "" {
+			return Sandbox{}, fmt.Errorf("start task sandbox with required runtime %q: %w", s.cfg.RunnerRuntime, err)
+		}
 		return Sandbox{}, fmt.Errorf("start task sandbox: %w", err)
 	}
 	containerID := strings.TrimSpace(string(output))
@@ -1418,7 +1439,36 @@ func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64,
 		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
 		return Sandbox{}, fmt.Errorf("start task sandbox: Docker returned no container ID")
 	}
+	if err := s.verifyRunnerRuntime(ctx, containerID); err != nil {
+		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+		if validDockerID(containerID) {
+			s.expectedOrphans[taskID] = containerID
+		}
+		return Sandbox{}, err
+	}
+	if s.cfg.RunnerRuntime != "" {
+		log.Printf("[sandbox] Runner 已创建 task=%d runtime=%s", taskID, s.cfg.RunnerRuntime)
+	}
 	return Sandbox{TaskID: taskID, Name: name, ContainerID: containerID}, nil
+}
+
+func (s *DockerSupervisor) verifyRunnerRuntime(ctx context.Context, id string) error {
+	runtime := s.cfg.RunnerRuntime
+	if runtime == "" {
+		return nil
+	}
+	if !validDockerID(id) {
+		return fmt.Errorf("cannot verify sandbox Runner runtime %q without a valid container ID", runtime)
+	}
+	// 只读 Docker 实际记录的运行时，创建时附加的标签不能证明配置生效。
+	output, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", "{{.HostConfig.Runtime}}", id)
+	if err != nil {
+		return fmt.Errorf("inspect sandbox Runner runtime %q: %w", runtime, err)
+	}
+	if strings.TrimSpace(string(output)) != runtime {
+		return fmt.Errorf("sandbox Runner does not use required runtime %q", runtime)
+	}
+	return nil
 }
 
 const taskContainerOwnershipFormat = `{{.Id}}|{{index .Config.Labels "io.artex.sandbox"}}|{{index .Config.Labels "io.artex.supervisor"}}|{{index .Config.Labels "io.artex.task-id"}}`
@@ -1780,6 +1830,9 @@ func (s *DockerSupervisor) startArgsForNetworkWithProfile(name string, taskID in
 		// Override the shared image VOLUME so Runners get no persistent data volume.
 		"--tmpfs", runnerEmptyDataMount,
 		"--mount", "type=bind,src=" + filepath.Clean(s.cfg.PublicKeyPath) + ",dst=" + publicKeyMount + ",readonly",
+	}
+	if runtime := s.cfg.RunnerRuntime; runtime != "" {
+		args = append(args, "--runtime", runtime, "--label", "io.artex.runner-runtime="+runtime)
 	}
 	if s.cfg.EgressProxyCAPath != "" {
 		args = append(args, "--mount", "type=bind,src="+filepath.Clean(s.cfg.EgressProxyCAPath)+",dst="+proxyCAMount+",readonly")

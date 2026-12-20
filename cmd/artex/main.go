@@ -168,6 +168,7 @@ func run() int {
 		}
 		return runSandboxSupervisor(*sandboxAddr, sandbox.Config{
 			Instance: *sandboxInstance, Image: *sandboxImage, Network: *sandboxNetwork, PublicKeyPath: *sandboxPublicKey,
+			RunnerRuntime:   os.Getenv("ARTEX_SANDBOX_RUNNER_RUNTIME"),
 			TaskNetworkPool: *sandboxTaskNetworkPool, SupervisorContainer: supervisorContainer, EgressContainer: *sandboxEgressContainer,
 			EgressProxyURL: *sandboxProxy, EgressSocksProxyURL: *sandboxSocksProxy, EgressProxyCAPath: *sandboxProxyCA,
 			EgressAdminURL: *sandboxEgressAdminURL, EgressAdminToken: adminToken, EgressAdminTLS: egressAdminTLS,

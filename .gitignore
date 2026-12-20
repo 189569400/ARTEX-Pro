@@ -33,6 +33,7 @@ web/next-env.d.ts
 !/docs/2026-12-05-任务蜜罐端点复核.md
 !/docs/2026-12-10-任务运行与归档.md
 !/docs/2026-12-14-操作约束与安全审计.md
+!/docs/2026-12-20-任务Runner可选运行时.md
 
 # os
 .DS_Store
