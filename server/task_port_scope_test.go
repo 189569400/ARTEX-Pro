@@ -37,6 +37,26 @@ func TestExtractPortScopeFromTaskText(t *testing.T) {
 	}
 }
 
+func TestExtractPortScopeSetsReasoningSafeTokenBudget(t *testing.T) {
+	for _, tt := range []struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: defaultPortScopeMaxTokens},
+		{in: 1000, want: defaultPortScopeMaxTokens},
+		{in: 20000, want: 20000},
+		{in: maxPortScopeMaxTokens + 1, want: maxPortScopeMaxTokens},
+	} {
+		provider := &capturingPortScopeProvider{response: `{"state":"none","allow":[],"deny":[]}`}
+		if _, err := extractPortScope(t.Context(), provider, true, tt.in, "合成任务", "无端口限制"); err != nil {
+			t.Fatalf("in=%d err=%v", tt.in, err)
+		}
+		if provider.request.MaxTokens != tt.want {
+			t.Fatalf("in=%d MaxTokens=%d want %d", tt.in, provider.request.MaxTokens, tt.want)
+		}
+	}
+}
+
 func TestTaskPortExtractionPauseRetryAndPreview(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

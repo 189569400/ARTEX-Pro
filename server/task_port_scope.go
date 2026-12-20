@@ -22,13 +22,22 @@ const portScopeInstructions = `你只负责从任务描述和目标中提取操�
 明确限制时 state 为 restricted。allow 仅用于明确限定可访问端口的穷举范围，多项允许条件取交集。deny 列出全部禁止端口，取并集，禁止优先。仅有排除条件时 allow 为空数组。不得把一个禁止列表反转为允许列表。完全禁止时 deny 为 ["1-65535"]。
 确信没有端口限制时返回 {"state":"none","allow":[],"deny":[]}。如存在歧义、缺失列表、无法准确区分多目标的不同限制或无法无损表达，返回 {"state":"uncertain","allow":[],"deny":[]}。禁止将不确定当成无限制。不要复述输入，禁止返回说明或代码块。`
 
+const (
+	// 推理模型会把内部推理计入输出预算；4096 会在长端口清单上截断 JSON。
+	defaultPortScopeMaxTokens = 16384
+	maxPortScopeMaxTokens     = 32768
+)
+
 func extractPortScope(ctx context.Context, provider llm.Provider, stream bool, maxTokens int, description, goal string) (db.TaskPortScope, error) {
 	input, err := json.Marshal(map[string]string{"description": description, "goal": goal})
 	if err != nil {
 		return db.TaskPortScope{}, err
 	}
-	if maxTokens <= 0 || maxTokens > 4096 {
-		maxTokens = 4096
+	if maxTokens < defaultPortScopeMaxTokens {
+		maxTokens = defaultPortScopeMaxTokens
+	}
+	if maxTokens > maxPortScopeMaxTokens {
+		maxTokens = maxPortScopeMaxTokens
 	}
 	answer, err := (sidequestion.SideQuestionService{Provider: provider}).Answer(ctx, llm.CompletionRequest{
 		System: []string{portScopeInstructions}, Messages: []llm.Message{llm.UserText(string(input))}, MaxTokens: maxTokens,
