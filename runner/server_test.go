@@ -678,6 +678,33 @@ func TestRunnerEnvironmentExposesOnlyConfiguredSkillsSnapshot(t *testing.T) {
 	}
 }
 
+func TestRunnerEnvironmentUsesOnlySandboxInputs(t *testing.T) {
+	for _, key := range []string{"ARTEX_SANDBOX_RUNNER_RUNTIME", "ARTEX_SKILL_DIR", "ARTEX_PG_DSN", "DOCKER_HOST", "SSH_AUTH_SOCK", "NO_PROXY", "HTTP_PROXY"} {
+		t.Setenv(key, "control-only")
+	}
+	const snapshot = "/run/artex/skills"
+	env := runnerEnv("/workspace", "/tmp", "http-proxy", "public-ca", snapshot, "socks-proxy")
+	want := map[string]string{
+		"HOME": "/workspace", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+		"PATH":            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"ARTEX_SKILL_DIR": snapshot, "ALL_PROXY": "socks-proxy", "all_proxy": "socks-proxy",
+		"HTTP_PROXY": "http-proxy", "HTTPS_PROXY": "http-proxy", "http_proxy": "http-proxy", "https_proxy": "http-proxy",
+		"NODE_USE_ENV_PROXY": "1", "SSL_CERT_FILE": "public-ca", "CURL_CA_BUNDLE": "public-ca",
+		"REQUESTS_CA_BUNDLE": "public-ca", "GIT_SSL_CAINFO": "public-ca", "NODE_EXTRA_CA_CERTS": "public-ca",
+	}
+	for _, item := range env {
+		key, value, found := strings.Cut(item, "=")
+		expected, allowed := want[key]
+		if !found || !allowed || value != expected {
+			t.Fatalf("unexpected Runner environment key or value for %q", key)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing %d required Runner variables", len(want))
+	}
+}
+
 func TestRunnerRejectsInvalidProxyConfiguration(t *testing.T) {
 	base := t.TempDir()
 	_, err := LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -304,6 +305,34 @@ func TestSinkRequestheadersAllowsHTTPSWhenPathPolicyAllows(t *testing.T) {
 	}
 }
 
+func TestSandboxRequestHeadersStayInsideProxyBoundary(t *testing.T) {
+	s := &sink{t: &Traffic{}}
+	conn := &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}}
+	flow := func(method string, marked bool) *mproxy.Flow {
+		h := http.Header{"pRoXy-Internal": {"private"}, "X-Artex-Internal": {"private"}, "X-Trace": {"public"}}
+		if marked {
+			h.Set("Proxy-Authorization", trafficSandboxProxyAuthorization(rand.Text()))
+		}
+		f := &mproxy.Flow{ConnContext: conn, Request: &mproxy.Request{
+			Method: method, Header: h, URL: &url.URL{Scheme: "https", Path: "/"},
+		}}
+		s.Requestheaders(f)
+		if f.Response != nil || f.Request.Header.Get("X-Trace") != "public" || h.Get("X-Artex-Internal") == "" {
+			t.Fatal("unexpected policy change, lost application data or mutated original headers")
+		}
+		return f
+	}
+	for _, f := range []*mproxy.Flow{flow(http.MethodGet, true), flow(http.MethodConnect, true), flow(http.MethodGet, false)} {
+		if len(f.Request.Header) != 1 {
+			t.Error("private headers retained on a sandbox connection")
+		}
+	}
+	s.ClientDisconnected(conn.ClientConn)
+	if flow(http.MethodGet, false).Request.Header.Get("X-Artex-Internal") == "" {
+		t.Fatal("ordinary connection inherited sandbox filtering")
+	}
+}
+
 func TestSinkRequestheadersLeavesUnmarkedHTTPSAlone(t *testing.T) {
 	flow := &mproxy.Flow{Request: &mproxy.Request{
 		Method: http.MethodGet,
@@ -339,7 +368,7 @@ func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.
 		t.Fatal(err)
 	}
 
-	const capability = "task-capability"
+	capability := rand.Text()
 	proxyAuthorization := make(chan string, 4)
 	sandboxEgress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -418,10 +447,13 @@ func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-	request, err := http.NewRequest(http.MethodGet, "http://allowed.example.test/probe?check=1", nil)
+	request, err := http.NewRequest(http.MethodGet, target.URL+"/metadata?check=1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	request.Header.Set("Proxy-Session", "private")
+	request.Header.Set("X-Artex-Internal", "private")
+	request.Header.Set("X-Trace", "public")
 	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability)))
 	response, err := client.Do(request)
 	if err != nil {
@@ -435,20 +467,23 @@ func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.
 	if response.StatusCode != http.StatusOK || string(body) != "recorded" {
 		t.Fatalf("recorded response = %d %q", response.StatusCode, body)
 	}
-	if got := <-targetHost; got != "allowed.example.test" {
+	if got := <-targetHost; got != targetURL.Host {
 		t.Fatalf("target Host = %q", got)
 	}
 	if got := <-targetProxyAuthorization; got != "" {
-		t.Fatalf("proxy capability leaked to target: %q", got)
+		t.Fatal("proxy capability leaked to target")
 	}
 	receivedHeaders := <-targetHeaders
+	if receivedHeaders.Get("X-Trace") != "public" || receivedHeaders.Get("Proxy-Session") != "" {
+		t.Fatal("application and proxy metadata were not separated")
+	}
 	for name, values := range receivedHeaders {
 		if strings.Contains(strings.ToLower(name), "artex") {
 			t.Fatalf("internal header reached target: %s", name)
 		}
 		for _, value := range values {
 			if strings.Contains(strings.ToLower(value), "artex") {
-				t.Fatalf("product identity reached target: %s=%q", name, value)
+				t.Fatalf("internal metadata reached target in %s", name)
 			}
 		}
 	}
@@ -456,7 +491,7 @@ func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.
 	select {
 	case got := <-proxyAuthorization:
 		if got != wantAuthorization {
-			t.Fatalf("Sandbox capability at upstream = %q", got)
+			t.Fatal("incorrect sandbox capability at upstream")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Sandbox capability did not reach the dedicated upstream")

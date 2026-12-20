@@ -188,6 +188,13 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 	}, nil
 }
 
+func validRunnerBindSource(path string) bool {
+	// Docker 按 CSV 解析 --mount，宿主路径必须始终只占一个 src 字段。
+	clean := filepath.Clean(path)
+	return filepath.IsAbs(path) && clean != "/" && filepath.Base(clean) != "docker.sock" &&
+		!strings.ContainsAny(path, ",\"\r\n\x00")
+}
+
 func (c Config) validate() error {
 	if c.RunnerRuntime != "" && c.RunnerRuntime != "runsc" {
 		return errors.New("sandbox Runner runtime must be empty or runsc")
@@ -205,15 +212,16 @@ func (c Config) validate() error {
 	if strings.TrimSpace(c.TaskNetworkPool) != "" && (!dockerName.MatchString(c.SupervisorContainer) || !dockerName.MatchString(c.EgressContainer) || c.SupervisorContainer == c.EgressContainer) {
 		return fmt.Errorf("task network Supervisor and egress container identities are required")
 	}
-	if !filepath.IsAbs(c.PublicKeyPath) {
-		return fmt.Errorf("sandbox public-key path must be absolute")
+	if !validRunnerBindSource(c.PublicKeyPath) {
+		return fmt.Errorf("sandbox public-key path must be a safe absolute bind source")
 	}
 	if strings.TrimSpace(c.EgressProxyURL) == "" {
 		return fmt.Errorf("sandbox egress proxy is required")
 	}
 	proxy, err := url.Parse(c.EgressProxyURL)
-	if err != nil || proxy.Host == "" || (proxy.Scheme != "http" && proxy.Scheme != "https") {
-		return fmt.Errorf("sandbox egress proxy must be an HTTP URL with a host")
+	if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "http" && proxy.Scheme != "https") ||
+		proxy.User != nil || proxy.RawQuery != "" || proxy.Fragment != "" || (proxy.Path != "" && proxy.Path != "/") {
+		return fmt.Errorf("sandbox egress proxy must be an HTTP URL with a host and no credentials, path, query or fragment")
 	}
 	if c.EgressSocksProxyURL != "" {
 		u, err := url.Parse(c.EgressSocksProxyURL)
@@ -221,8 +229,8 @@ func (c Config) validate() error {
 			return fmt.Errorf("sandbox SOCKS proxy must be a socks5h URL with host and port")
 		}
 	}
-	if strings.TrimSpace(c.EgressProxyCAPath) == "" || !filepath.IsAbs(c.EgressProxyCAPath) {
-		return fmt.Errorf("sandbox traffic proxy CA path must be absolute")
+	if !validRunnerBindSource(c.EgressProxyCAPath) {
+		return fmt.Errorf("sandbox traffic proxy CA path must be a safe absolute bind source")
 	}
 	if _, err := NewEgressAdminClient(c.EgressAdminURL, c.EgressAdminToken, c.Instance); err != nil {
 		return err
@@ -233,8 +241,8 @@ func (c Config) validate() error {
 		return fmt.Errorf("sandbox skills source and snapshot root must be configured together")
 	}
 	if skillsSource != "" {
-		if !filepath.IsAbs(skillsSource) || !filepath.IsAbs(skillsRoot) {
-			return fmt.Errorf("sandbox skills paths must be absolute")
+		if !filepath.IsAbs(skillsSource) || !validRunnerBindSource(skillsRoot) {
+			return fmt.Errorf("sandbox skills paths must be absolute with a safe snapshot root")
 		}
 		if pathInside(filepath.Clean(skillsSource), filepath.Clean(skillsRoot)) || pathInside(filepath.Clean(skillsRoot), filepath.Clean(skillsSource)) {
 			return fmt.Errorf("sandbox skills source and snapshot root must not overlap")
@@ -1166,26 +1174,34 @@ func (s *DockerSupervisor) ensure(ctx context.Context, taskID int64, profile *ru
 		networkName = network.Name
 	}
 	endpoint, inspectErr := s.inspectEndpointOnNetwork(ctx, id, networkName)
-	if inspectErr == nil {
-		if s.taskNetworks != nil {
-			inspectErr = s.verifyTaskNetworkRunner(ctx, taskID, s.ownedNetworks[taskID], id, endpoint)
-		}
+	binding := taskRunnerBinding{taskID: taskID, containerID: id, endpoint: endpoint}
+	if inspectErr == nil && s.taskNetworks != nil {
+		network := s.ownedNetworks[taskID]
+		binding.network = &network
+		inspectErr = s.verifyTaskNetworkRunner(ctx, taskID, network, id, endpoint)
 	}
 	if inspectErr == nil {
-		if err := s.verifyNetwork(ctx, networkName); err != nil {
-			inspectErr = err
-		} else if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
-			inspectErr = err
-		}
+		inspectErr = s.verifyNetwork(ctx, networkName)
+	}
+	// 仅检查指定网络无法排除额外网卡。就绪等待期间容器或接口也可能变化。
+	if inspectErr == nil {
+		inspectErr = s.verifyNewRunnerBinding(ctx, binding)
+	}
+	if inspectErr == nil {
+		inspectErr = s.registerEgressLocked(ctx, taskID, endpoint)
 	}
 	if inspectErr == nil {
 		inspectErr = s.waitReady(ctx, endpoint)
+	}
+	if inspectErr == nil {
+		inspectErr = s.verifyNewRunnerBinding(ctx, binding)
 	}
 	if inspectErr != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		if err := s.destroyTaskContainerLocked(cleanupCtx, taskID, id); err != nil {
 			s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			s.expectedOrphans[taskID] = id
 			return "", fmt.Errorf("%w; clean up task sandbox: %w", inspectErr, err)
 		}
 		delete(s.knownContainers, taskID)

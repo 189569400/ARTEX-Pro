@@ -515,18 +515,27 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+	// 解密后的请求不再携带外层代理认证。只保留连接归属，不保留认证值。
+	sandboxTunnels sync.Map // *mproxy.ClientConn -> struct{}
 }
 
 func (s *sink) Requestheaders(flow *mproxy.Flow) {
 	if flow == nil || flow.Request == nil {
 		return
 	}
+	token, marked := trafficSandboxProxyToken(flow.Request.Header.Get("Proxy-Authorization"))
+	sandboxRequest := marked && token != ""
 	if flow.ConnContext != nil && flow.ConnContext.ClientConn != nil {
-		connectionID := flow.ConnContext.ClientConn.Id.String()
-		if token, marked := trafficSandboxProxyToken(flow.Request.Header.Get("Proxy-Authorization")); marked && token != "" {
-			if strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
-				s.t.sandboxHoneypotTokens.Store(connectionID, token)
+		client := flow.ConnContext.ClientConn
+		if sandboxRequest {
+			if flow.Request.Method == http.MethodConnect {
+				s.sandboxTunnels.Store(client, struct{}{})
 			}
+			if strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
+				s.t.sandboxHoneypotTokens.Store(client.Id.String(), token)
+			}
+		} else {
+			_, sandboxRequest = s.sandboxTunnels.Load(client)
 		}
 	}
 	if flow.Request.Method != http.MethodConnect {
@@ -543,8 +552,12 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 		}
 	}
 	flow.Request.Header = flow.Request.Header.Clone()
-	flow.Request.Header.Del("Proxy-Authorization")
-	flow.Request.Header.Del("Proxy-Connection")
+	if sandboxRequest {
+		runner.StripSandboxProxyHeaders(flow.Request.Header)
+	} else {
+		flow.Request.Header.Del("Proxy-Authorization")
+		flow.Request.Header.Del("Proxy-Connection")
+	}
 	flow.Request.Header.Del("X-Sandbox-Honeypot-Detection")
 	flow.Request.Header.Del("X-Sandbox-Egress-Rule-Blocking")
 }
@@ -664,6 +677,7 @@ func shouldContainHoneypotResponse(signals []runner.HoneypotSignal) bool {
 
 func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {
 	if client != nil {
+		s.sandboxTunnels.Delete(client)
 		s.t.sandboxHoneypotTokens.Delete(client.Id.String())
 		s.t.sandboxEgressRuleTokens.Delete(client.Id.String())
 	}

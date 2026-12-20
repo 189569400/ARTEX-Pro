@@ -71,6 +71,17 @@ func (s *DockerSupervisor) verifyRunnerBindings(ctx context.Context, runners []t
 	return ctx.Err()
 }
 
+func (s *DockerSupervisor) verifyNewRunnerBinding(ctx context.Context, binding taskRunnerBinding) error {
+	check := []taskRunnerBinding{binding}
+	if err := s.verifyRunnerBindings(ctx, check, false); err != nil {
+		return err
+	}
+	if check[0].observedPaused {
+		return errors.New("new task Runner is already paused")
+	}
+	return nil
+}
+
 // 缓存只记录上一次确认的归属，不能单独证明该地址现在仍指向同一任务。
 func (s *DockerSupervisor) cachedRunnerBindingLocked(taskID int64) taskRunnerBinding {
 	binding := taskRunnerBinding{

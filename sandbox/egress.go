@@ -1400,9 +1400,8 @@ func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request, token st
 	if request.Host == "" {
 		request.Host = r.URL.Host
 	}
-	request.Header.Del("Proxy-Authorization")
-	request.Header.Del("Proxy-Connection")
-	request.Header.Del(runner.EgressCapabilityHeader)
+	runner.StripSandboxProxyHeaders(request.Header)
+	runner.StripSandboxProxyHeaders(request.Trailer)
 	// The Runner controls the original request headers, so only egress may mark a
 	// flow for honeypot correlation after policy authorization.
 	request.Header.Del(sandboxHoneypotHeader)
@@ -1695,8 +1694,10 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 	}
 	request := r.Clone(r.Context())
 	request.RequestURI = ""
-	request.Header.Del("Proxy-Authorization")
-	request.Header.Del("Proxy-Connection")
+	runner.StripSandboxProxyHeaders(request.Header)
+	runner.StripSandboxProxyHeaders(request.Trailer)
+	request.Header.Del(sandboxHoneypotHeader)
+	request.Header.Del(honeypotrules.ProxyRuleBlockingHeader)
 	request.URL = cloneURL(r.URL)
 	request.URL.Scheme = "http"
 	request.URL.Host = net.JoinHostPort(claims.Host, strconv.Itoa(claims.Port))
