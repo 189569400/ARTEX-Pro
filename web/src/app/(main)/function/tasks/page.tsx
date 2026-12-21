@@ -826,7 +826,7 @@ export default function TasksPage() {
       </TabsList>
       <TabsContent value="current">
         <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
+          <CardContent className="@container flex flex-col gap-4 px-0 pt-6">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
               <div className="relative w-full sm:max-w-xs">
                 <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
@@ -1231,7 +1231,7 @@ function TaskSandboxBadge({ task }: { task: Task }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge variant="outline" className={cn("ml-auto rounded-md px-1.5", badge.color)}>
+        <Badge variant="outline" className={cn("h-auto rounded-md px-1.5", badge.color)}>
           <BoxIcon aria-hidden="true" />
           {badge.label}
         </Badge>
@@ -1281,7 +1281,7 @@ const TaskRow = React.memo(function TaskRow({
         <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
       <TableCell className="font-medium">
-        <div className="flex max-w-xs items-center gap-2">
+        <div className="flex @5xl:max-w-48 @6xl:max-w-56 @7xl:max-w-xs max-w-40 items-center gap-2">
           {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) ? (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1296,10 +1296,9 @@ const TaskRow = React.memo(function TaskRow({
           )}
           <TaskNameEditor task={task} onRename={onRename} />
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
-          <TaskSandboxBadge task={task} />
         </div>
       </TableCell>
-      <TableCell className="text-muted-foreground max-w-40">
+      <TableCell className="@5xl:max-w-28 @6xl:max-w-40 max-w-24 text-muted-foreground">
         <Link
           href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1308,24 +1307,32 @@ const TaskRow = React.memo(function TaskRow({
           {task.description}
         </Link>
       </TableCell>
-      <TableCell className="text-muted-foreground max-w-40 truncate" title={task.goal}>
+      <TableCell className="@5xl:max-w-28 @6xl:max-w-40 max-w-24 truncate text-muted-foreground" title={task.goal}>
         {task.goal}
       </TableCell>
       <TableCell>
-        <span
-          title={
-            task.sandbox_lifecycle_error ??
-            (task.status === "sandbox_lifecycle_error" ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
-          }
-        >
-          <StatusBadge
-            domain="task"
-            value={task.sandbox_lifecycle_error && !["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)
-              ? "sandbox_lifecycle_error"
-              : task.status}
-            dot
-          />
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span
+            className="inline-flex"
+            title={
+              task.sandbox_lifecycle_error ??
+              (task.status === "sandbox_lifecycle_error"
+                ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务"
+                : undefined)
+            }
+          >
+            <StatusBadge
+              domain="task"
+              value={
+                task.sandbox_lifecycle_error && !["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)
+                  ? "sandbox_lifecycle_error"
+                  : task.status
+              }
+              dot
+            />
+          </span>
+          <TaskSandboxBadge task={task} />
+        </div>
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
