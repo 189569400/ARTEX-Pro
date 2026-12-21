@@ -475,3 +475,45 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestFindingTrafficMergedReportDoesNotTrigger(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	finding, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.m.pg.GetTask(*finding.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last int64
+	if err = s.m.pg.QueryRow(`SELECT COALESCE(max(id),0) FROM activity`).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.m.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(last, 10)); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err = s.m.pg.QueryRow(`SELECT count(*) FROM agent_trigger_dispatches`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "report_finding", ToolUseID: "merged-fixture", Detail: `finding merged: 123
+{"finding_id":"123","finding_node_id":"123","merged":true}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &Scheduler{pg: s.m.pg}
+	scheduler.fireToolCalls([]*db.AgentTrigger{{OnToolCall: true, ToolNames: []string{"report_finding"}, AgentKey: "reporter"}})
+	if got := scheduler.mustState(schedKeyLastToolCall); got != strconv.FormatInt(id, 10) {
+		t.Fatal("merged finding must still advance watermark", got)
+	}
+	var after int
+	if err = s.m.pg.QueryRow(`SELECT count(*) FROM agent_trigger_dispatches`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("merged finding created %d trigger dispatches", after-before)
+	}
+}

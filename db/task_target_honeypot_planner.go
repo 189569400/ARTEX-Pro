@@ -359,7 +359,11 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	 ORDER BY created_at DESC, id DESC LIMIT 1
 	) llm ON true
 		WHERE %s
-	ORDER BY risk.updated_at DESC, risk.id DESC
+	ORDER BY (CASE WHEN risk.signal <> 'service_observation' THEN 1
+	               WHEN llm.state='displayed' AND llm.assessment='needs_verification' THEN 1
+	               WHEN llm.state='displayed' AND llm.assessment='suspected' AND llm.confidence='high' THEN 1
+	               ELSE 0 END) DESC,
+	         risk.updated_at DESC, risk.id DESC
 	LIMIT $%d`, where, len(args)), args...)
 	if err != nil {
 		return nil, err

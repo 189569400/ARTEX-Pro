@@ -2028,8 +2028,12 @@ func (t *Task) NotifyDone(intentID int64) {
 // NotifyFinding records that a worker reported a finding on intentID (summary),
 // then wakes the planner — so the round spells out which intent found what.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
+	kind := "finding"
+	if strings.HasPrefix(summary, agent.DuplicateFindingNoticePrefix) {
+		kind = "finding_duplicate"
+	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: kind, IntentID: intentID, Detail: summary})
 	t.trigMu.Unlock()
 	t.Notify()
 }

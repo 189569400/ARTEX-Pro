@@ -1496,24 +1496,34 @@ func (s *Server) applyTargetHoneypotLLMOutcome(taskID int64, assessment string, 
 		return
 	}
 	defer task.Notify()
-	if assessment != "confirmed_honeypot" || result == nil || result.Risk == nil ||
-		result.Risk.Status != db.TaskTargetHoneypotStatusIsolated || result.Risk.Port == nil || !result.Risk.BlockRuleIDValid() {
+	if result == nil || result.Risk == nil || result.Risk.Port == nil || !result.Risk.BlockRuleIDValid() {
+		return
+	}
+	risk := result.Risk
+	isolated := assessment == "confirmed_honeypot" && risk.Status == db.TaskTargetHoneypotStatusIsolated
+	avoided := assessment == "suspected" && risk.Status == db.TaskTargetHoneypotStatusAvoided
+	if !isolated && !avoided {
 		return
 	}
 	pg := s.m.pg
 	if pg == nil {
-		log.Printf("[honeypot-llm] task %d isolated endpoint has no database handle", taskID)
+		log.Printf("[honeypot-llm] task %d contained endpoint has no database handle", taskID)
 		return
 	}
-	risk := result.Risk
 	input := db.TaskTargetHoneypotInput{
 		TaskID: taskID, AssetID: risk.AssetID, Port: *risk.Port, Scheme: risk.Scheme,
 	}
+	eventType, eventSeverity, classification := "target_honeypot_avoided", "warning", "llm_high_confidence"
+	notificationName, vulnClass := "LLM 高置信疑似蜜罐已自动规避", "目标蜜罐规避"
+	if isolated {
+		eventType, eventSeverity, classification = "target_honeypot_isolated", "critical", "llm_confirmed"
+		notificationName, vulnClass = "LLM 已确认蜜罐并隔离服务端点", "目标蜜罐隔离"
+	}
 	if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-		TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_isolated", Severity: "critical",
-		Detail: "classification=llm_confirmed",
+		TaskID: taskID, Source: "target_asset", EventType: eventType, Severity: eventSeverity,
+		Detail: "classification=" + classification,
 	}); err != nil {
-		log.Printf("[honeypot-llm] task %d failed to record isolation event: %v", taskID, err)
+		log.Printf("[honeypot-llm] task %d failed to record containment event: %v", taskID, err)
 	}
 	s.skipFindingNotificationsForTargetHoneypot(taskID, input)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1521,14 +1531,14 @@ func (s *Server) applyTargetHoneypotLLMOutcome(taskID int64, assessment string, 
 	if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
 		Kind:              notify.EventTaskHoneypotDetected,
 		TaskID:            taskID,
-		Name:              "LLM 已确认蜜罐并隔离服务端点",
-		VulnClass:         "目标蜜罐隔离",
+		Name:              notificationName,
+		VulnClass:         vulnClass,
 		Severity:          "critical",
 		Summary:           taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{Protocol: risk.ApplicationProtocol, Scheme: risk.Scheme, Confidence: "high", Status: risk.Status}}),
 		AssetIDs:          []int64{risk.AssetID},
 		HoneypotEndpoints: taskTargetHoneypotNotificationEndpoints(pg, []taskTargetHoneypotNotificationTarget{{AssetID: risk.AssetID, Port: *risk.Port, Scheme: risk.Scheme}}),
 	}); err != nil {
-		log.Printf("[honeypot-llm] task %d failed to record isolation notification: %v", taskID, err)
+		log.Printf("[honeypot-llm] task %d failed to record containment notification: %v", taskID, err)
 	}
 }
 

@@ -951,6 +951,11 @@ var (
 		blockNote:         "蜜罐识别与规避：LLM 高置信裁定已确认并隔离服务端点",
 		verificationBasis: "llm_confirmed",
 	}
+	llmHighConfidenceSuspectedAvoidance = targetHoneypotContainment{
+		status:            TaskTargetHoneypotStatusAvoided,
+		blockNote:         "蜜罐识别与规避：LLM 高置信疑似裁定自动规避服务端点",
+		verificationBasis: "llm_high_confidence",
+	}
 	assetBehaviorClusterTargetHoneypotAvoidance = targetHoneypotContainment{
 		status:            TaskTargetHoneypotStatusAvoided,
 		blockNote:         "蜜罐识别与规避：跨服务独立行为证据已证实",

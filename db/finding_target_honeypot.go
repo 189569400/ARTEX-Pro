@@ -72,9 +72,26 @@ const findingTargetHoneypotSuppressedSQL = `EXISTS (
 const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
 
 // A routine service observation is not a warning unless the endpoint has an
-// explicit containment decision. Both report paths use the same predicate.
-const findingTargetHoneypotWarningSQL = `(risk.signal <> 'service_observation'
-	AND (risk.status IN ('avoided','isolated') OR risk.status='suspected'))`
+// explicit containment decision or the latest LLM assessment identifies it as
+// suspected. Medium-confidence suspected endpoints stay testable, while findings
+// on them are delivered with a suspected-honeypot marker. Both report paths use
+// the same predicate.
+const findingTargetHoneypotWarningSQL = `(risk.status IN ('avoided','isolated')
+	OR (risk.status='suspected' AND (
+		risk.signal <> 'service_observation'
+		OR EXISTS (
+			SELECT 1
+			FROM task_target_honeypot_llm_assessments warning_llm
+			WHERE warning_llm.task_id=risk.task_id AND warning_llm.risk_id=risk.id
+			  AND warning_llm.state='displayed'
+			  AND warning_llm.assessment IN ('suspected','confirmed_honeypot')
+			  AND warning_llm.id=(
+				SELECT latest.id FROM task_target_honeypot_llm_assessments latest
+				WHERE latest.task_id=risk.task_id AND latest.risk_id=risk.id
+				ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+			  )
+		)
+	)))`
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {

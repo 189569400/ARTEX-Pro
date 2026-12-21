@@ -2171,6 +2171,111 @@ func TestTargetHoneypotLLMProbeFailureAndTLSMetadataCannotProduceFinalVerdict(t 
 	}
 }
 
+func TestTargetHoneypotLLMOutputNormalization(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap", "target_honeypot:service_observation"},
+		Confidence: "medium", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+		ResponseBody: "Direct response shows a suspicious service behavior.",
+	}
+	normalized := `{"assessment":"Inconclusive","confidence":"Medium","supporting_signal_ids":["interaction_trap","TARGET_HONEYPOT:interaction_trap"],"counter_signal_ids":null,"direct_evidence_quotes":[],"recommended_verification":"Independent-Verification","reason_code":"Inconclusive","adversarial_analysis":"现有证据不足。正常部署也可能解释该行为。保持保守结论。"}`
+	output, err := parseTargetHoneypotLLMOutput(normalized, summary)
+	if err != nil {
+		t.Fatalf("safe enum/signal normalization rejected: %v", err)
+	}
+	if output.Assessment != "inconclusive" || output.Confidence != "medium" || output.RecommendedVerification != "independent_request" ||
+		output.ReasonCode != "evidence_inconclusive" || len(output.SupportingSignalIDs) != 1 || output.SupportingSignalIDs[0] != "target_honeypot:interaction_trap" ||
+		output.CounterSignalIDs == nil || len(output.CounterSignalIDs) != 0 {
+		t.Fatalf("normalized output=%+v", output)
+	}
+	conflict := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":["interaction_trap"],"counter_signal_ids":["interaction_trap"],"direct_evidence_quotes":[],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive","adversarial_analysis":"存在冲突信号。"}`
+	if _, err := parseTargetHoneypotLLMOutput(conflict, summary); err == nil || targetHoneypotLLMOutputFailureReason(err) != db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences {
+		t.Fatalf("conflicting signal normalization was accepted: %v", err)
+	}
+	unknown := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":["target_honeypot:unknown"],"counter_signal_ids":[],"direct_evidence_quotes":[],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive","adversarial_analysis":"存在未知信号。"}`
+	if _, err := parseTargetHoneypotLLMOutput(unknown, summary); err == nil || targetHoneypotLLMOutputFailureReason(err) != db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences {
+		t.Fatalf("unknown signal reference was accepted: %v", err)
+	}
+	aliasSource := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"direct_evidence_quotes":[{"source":"http_body","quote":"suspicious service"}],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive","adversarial_analysis":"引用来源别名。"}`
+	parsedAlias, err := parseTargetHoneypotLLMOutput(aliasSource, summary)
+	if err != nil || len(parsedAlias.DirectEvidenceQuotes) != 1 || parsedAlias.DirectEvidenceQuotes[0].Source != "http_response_body" {
+		t.Fatalf("quote source alias was not normalized: %+v err=%v", parsedAlias, err)
+	}
+}
+
+func TestTargetHoneypotLLMAdversarialAnalysisOptionalAndBounded(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
+		Confidence: "medium", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+		ResponseBody: "Direct response shows a suspicious service behavior.",
+	}
+	for name, raw := range map[string]string{
+		"missing": `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive"}`,
+		"empty":   `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive","adversarial_analysis":" "}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			output, err := parseTargetHoneypotLLMOutput(raw, summary)
+			if err != nil || strings.TrimSpace(output.AdversarialAnalysis) == "" {
+				t.Fatalf("optional adversarial analysis rejected: output=%+v err=%v", output, err)
+			}
+		})
+	}
+	overlong := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"evidence_inconclusive","adversarial_analysis":"` + strings.Repeat("例", 1200) + `"}`
+	output, err := parseTargetHoneypotLLMOutput(overlong, summary)
+	if err != nil || len([]rune(output.AdversarialAnalysis)) > 1000 {
+		t.Fatalf("overlong adversarial analysis was not bounded: len=%d err=%v", len([]rune(output.AdversarialAnalysis)), err)
+	}
+}
+
+func TestTargetHoneypotLLMFormatRetryFeedbackKeepsValidationDetail(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
+		Confidence: "medium", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+	}
+	_, err := parseTargetHoneypotLLMOutput(`{"assessment":"inconclusive"}`, summary)
+	if err == nil || !strings.Contains(err.Error(), "confidence") {
+		t.Fatalf("missing field error does not identify the field: %v", err)
+	}
+	feedback := targetHoneypotLLMFormatRetryFeedback(err).Text()
+	if !strings.Contains(feedback, "上一轮输出未通过格式校验") || !strings.Contains(feedback, "confidence") {
+		t.Fatalf("retry feedback lost the validation detail: %q", feedback)
+	}
+	if hint := targetHoneypotLLMRetryHint("invalid_output", err); !strings.Contains(hint, "confidence") || !strings.Contains(hint, "invalid_output") {
+		t.Fatalf("automatic retry hint lost the validation detail: %q", hint)
+	}
+	_, err = parseTargetHoneypotLLMOutput(`{"assessment":"private-fixture","confidence":"medium","adversarial_analysis":"x"}`, summary)
+	if err == nil || !strings.Contains(targetHoneypotLLMDiagnostic(err), "assessment") {
+		t.Fatal("invalid enum diagnostic should name the field")
+	}
+	if feedback := targetHoneypotLLMFormatRetryFeedback(err).Text(); !strings.Contains(feedback, "枚举无效") || strings.Contains(feedback, "private-fixture") {
+		t.Fatal("invalid enum diagnostic should not echo the input")
+	}
+}
+
+func TestAssessmentDiagnosticDoesNotExposeExternalData(t *testing.T) {
+	for _, input := range []string{
+		`{"assessment":"private-fixture","confidence":"medium"}`,
+		`{"assessment":"inconclusive","confidence":"medium","direct_evidence_quotes":[{"source":"http_response_body","quote":"private-fixture"}]}`,
+		`{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":["private-fixture"]}`,
+	} {
+		_, err := parseTargetHoneypotLLMOutput(input, targetHoneypotLLMSummary{SignalIDs: []string{"fixture"}})
+		if err == nil || targetHoneypotLLMOutputFailureReason(err) == "" {
+			t.Fatal("missing structured failure reason")
+		}
+		wrapped := fmt.Errorf("private-fixture\n%w", err)
+		if detail := targetHoneypotLLMDiagnostic(wrapped); detail == "" || strings.Contains(detail, "private-fixture") {
+			t.Fatal("external input leaked into failure detail or diagnostic lost")
+		}
+	}
+	external := fmt.Errorf("private-fixture\nsecond line")
+	if targetHoneypotLLMDiagnostic(external) != "" ||
+		strings.Contains(targetHoneypotLLMFormatRetryFeedback(external).Text(), "private-fixture") ||
+		strings.Contains(targetHoneypotLLMRetryHint("provider_error", external), "private-fixture") {
+		t.Fatal("provider failure crossed a diagnostic boundary")
+	}
+}
+
 func TestTargetHoneypotLLMOutputFailureReasonCodes(t *testing.T) {
 	summary := targetHoneypotLLMSummary{
 		SignalIDs: []string{"target_honeypot:service_observation"}, HTTPExchangeAvailable: true,
@@ -2238,9 +2343,9 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		t.Fatalf("valid assessment with harmless provider metadata rejected: assessment=%q err=%v", parsed.Assessment, err)
 	}
 	missingField := strings.Replace(valid, `,"confidence":"medium"`, "", 1)
-	if _, err := parseTargetHoneypotLLMOutput(missingField, summary); err == nil || !strings.Contains(err.Error(), "字段不完整") {
+	if _, err := parseTargetHoneypotLLMOutput(missingField, summary); err == nil || !strings.Contains(err.Error(), "缺少字段 confidence") {
 		t.Fatalf("parse error should preserve the actionable field failure, got %v", err)
-	} else if feedback := targetHoneypotLLMFormatRetryFeedback(err).Text(); !strings.Contains(feedback, "全部规定字段") {
+	} else if feedback := targetHoneypotLLMFormatRetryFeedback(err).Text(); !strings.Contains(feedback, "缺少字段 confidence") {
 		t.Fatalf("retry feedback should identify the missing field, got %q", feedback)
 	}
 	optionalFields := `{"assessment":"inconclusive","confidence":"medium","adversarial_analysis":"现有响应既可能来自模拟服务，也可能来自部分部署。输入没有足够的独立端点证据。当前结论保持证据不足。"}`
@@ -2301,9 +2406,6 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		strings.Replace(normal, `"confidence":"high"`, `"confidence":"medium"`, 1),
 		strings.Replace(inconclusive, `"confidence":"medium"`, `"confidence":"high"`, 1),
 		strings.Replace(confirmed, `"reason_code":"confirmed_honeypot_evidence"`, `"reason_code":"normal_behavior_explained"`, 1),
-		strings.Replace(valid, `,"adversarial_analysis":"该响应表现出可疑特征。正常代理或错误处理也可能产生相同结果。尚无独立请求证据，暂不裁定。"`, "", 1),
-		strings.Replace(valid, `"adversarial_analysis":"该响应表现出可疑特征。正常代理或错误处理也可能产生相同结果。尚无独立请求证据，暂不裁定。"`, `"adversarial_analysis":""`, 1),
-		strings.Replace(valid, `"adversarial_analysis":"该响应表现出可疑特征。正常代理或错误处理也可能产生相同结果。尚无独立请求证据，暂不裁定。"`, `"adversarial_analysis":"`+strings.Repeat("反", 1001)+`"`, 1),
 	} {
 		if _, err := parseTargetHoneypotLLMOutput(raw, summary); err == nil {
 			t.Fatalf("unbounded output accepted: %s", raw)
@@ -2408,7 +2510,7 @@ func TestTargetHoneypotLLMOutputToolRequiresCompleteAssessment(t *testing.T) {
 	}
 	want := []string{
 		"assessment", "confidence", "supporting_signal_ids", "counter_signal_ids",
-		"direct_evidence_quotes", "recommended_verification", "reason_code", "adversarial_analysis",
+		"direct_evidence_quotes", "recommended_verification", "reason_code",
 	}
 	if len(required) != len(want) {
 		t.Fatalf("required fields=%v want %v", required, want)
@@ -2417,6 +2519,13 @@ func TestTargetHoneypotLLMOutputToolRequiresCompleteAssessment(t *testing.T) {
 		if required[i] != field {
 			t.Fatalf("required fields=%v want %v", required, want)
 		}
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema properties have type %T", schema["properties"])
+	}
+	if _, optional := properties["adversarial_analysis"]; !optional {
+		t.Fatal("optional adversarial_analysis property was removed")
 	}
 }
 

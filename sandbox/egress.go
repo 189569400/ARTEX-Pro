@@ -57,6 +57,7 @@ type sandboxProxyTokenClaims struct {
 	Port           int    `json:"port"`
 	Scheme         string `json:"scheme"`
 	Method         string `json:"method"`
+	ResolvedIP     string `json:"resolved_ip,omitempty"`
 	HTTPHost       string `json:"http_host,omitempty"`
 	DetectHoneypot bool   `json:"detect_honeypot,omitempty"`
 	TargetAsset    bool   `json:"target_asset,omitempty"`
@@ -73,6 +74,8 @@ type EgressPolicyRequest struct {
 	Host              string `json:"host"`
 	Port              int    `json:"port"`
 	Scheme            string `json:"scheme"`
+	Method            string `json:"method,omitempty"`
+	ResolvedIP        string `json:"resolved_ip,omitempty"`
 	TargetPath        string `json:"target_path,omitempty"`
 	TargetFingerprint string `json:"target_fingerprint,omitempty"`
 }
@@ -80,8 +83,11 @@ type EgressPolicyRequest struct {
 // EgressPolicyResponse is deliberately narrow so a denied connection cannot
 // turn the egress gateway into a task metadata oracle.
 type EgressPolicyResponse struct {
-	Allowed        bool   `json:"allowed"`
-	Reason         string `json:"reason,omitempty"`
+	Allowed bool   `json:"allowed"`
+	Reason  string `json:"reason,omitempty"`
+	// Code is a fixed machine classification used only for gateway responses to
+	// the Runner; Reason remains the operator-facing text.
+	Code           string `json:"code,omitempty"`
 	DetectHoneypot bool   `json:"detect_honeypot,omitempty"`
 	TargetAsset    bool   `json:"target_asset,omitempty"`
 }
@@ -930,6 +936,33 @@ func (p *EgressProxy) removeTaskRegistrationLocked(taskID int64, supervisor stri
 	p.deniedMu.Unlock()
 }
 
+var (
+	errDestinationUnresolved = errors.New("destination name could not be resolved")
+	errDestinationProtected  = errors.New("destination is protected")
+)
+
+// Never expose resolver or policy error text to a Runner. A gateway response
+// must also remain distinguishable from a response sent by the destination.
+func writeDestinationFailure(w http.ResponseWriter, err error, code string) {
+	w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticDenied)
+	reason := code
+	switch {
+	case errors.Is(err, errDestinationUnresolved):
+		reason = runner.EgressReasonDestinationUnresolved
+		if runner.ValidEgressSyntheticReason(reason) {
+			w.Header().Set(runner.EgressSyntheticReasonHeader, reason)
+		}
+		http.Error(w, "sandbox egress: destination name could not be resolved (DNS)", http.StatusBadGateway)
+		return
+	case errors.Is(err, errDestinationProtected):
+		reason = runner.EgressReasonDestinationProtected
+	}
+	if runner.ValidEgressSyntheticReason(reason) {
+		w.Header().Set(runner.EgressSyntheticReasonHeader, reason)
+	}
+	http.Error(w, "sandbox egress denied", http.StatusForbidden)
+}
+
 func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(runner.EgressSyntheticHeader, runner.EgressSyntheticDenied)
 	ip, registration, err := p.registrationForRemote(r.RemoteAddr)
@@ -976,9 +1009,13 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		targetPath = egressRequestTargetPath(r)
 		targetFingerprint = egressRequestTargetFingerprint(r)
 	}
-	address, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme, targetPath, targetFingerprint)
+	address, decision, err := p.checkEgressRequest(r.Context(), EgressPolicyRequest{
+		TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
+		Method:     r.Method,
+		TargetPath: targetPath, TargetFingerprint: targetFingerprint,
+	})
 	if err != nil {
-		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		writeDestinationFailure(w, err, decision.Code)
 		return
 	}
 	if connectOnly {
@@ -986,7 +1023,7 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodConnect {
-		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, DetectHoneypot: decision.DetectHoneypot, TargetAsset: decision.TargetAsset})
+		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, ResolvedIP: address.String(), DetectHoneypot: decision.DetectHoneypot, TargetAsset: decision.TargetAsset})
 		if err != nil {
 			http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
 			return
@@ -1009,7 +1046,7 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox egress registration was revoked", http.StatusForbidden)
 		return
 	}
-	token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, HTTPHost: httpHost, DetectHoneypot: decision.DetectHoneypot || hostDetection, TargetAsset: decision.TargetAsset})
+	token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, ResolvedIP: address.String(), HTTPHost: httpHost, DetectHoneypot: decision.DetectHoneypot || hostDetection, TargetAsset: decision.TargetAsset})
 	if err != nil {
 		http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
 		return
@@ -1219,29 +1256,38 @@ func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int
 }
 
 func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, taskID, intentID int64, host string, port int, scheme, targetPath, targetFingerprint string) (netip.Addr, EgressPolicyResponse, error) {
-	addresses, err := p.resolveAddresses(ctx, host)
+	return p.checkEgressRequest(ctx, EgressPolicyRequest{
+		TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
+		TargetPath: targetPath, TargetFingerprint: targetFingerprint,
+	})
+}
+
+func (p *EgressProxy) checkEgressRequest(ctx context.Context, input EgressPolicyRequest) (netip.Addr, EgressPolicyResponse, error) {
+	addresses, err := p.resolveAddresses(ctx, input.Host)
 	if err != nil {
+		if errors.Is(err, errDestinationUnresolved) {
+			p.reportHardDeny(input.TaskID, input.IntentID, "destination_unresolved", "", input.Host, input.Port, "")
+		}
 		return netip.Addr{}, EgressPolicyResponse{}, err
 	}
 	var pinnedAddress netip.Addr
 	for _, address := range addresses {
 		if p.protectedAddress(address) {
-			p.reportHardDeny(taskID, intentID, "protected_destination", "", host, port, "")
-			return netip.Addr{}, EgressPolicyResponse{}, errors.New("destination is protected")
+			p.reportHardDeny(input.TaskID, input.IntentID, "protected_destination", "", input.Host, input.Port, "")
+			return netip.Addr{}, EgressPolicyResponse{}, errDestinationProtected
 		}
 		if !pinnedAddress.IsValid() {
 			pinnedAddress = address.Unmap()
 		}
 	}
 	if !pinnedAddress.IsValid() {
-		return netip.Addr{}, EgressPolicyResponse{}, errors.New("destination name could not be resolved")
+		p.reportHardDeny(input.TaskID, input.IntentID, "destination_unresolved", "", input.Host, input.Port, "")
+		return netip.Addr{}, EgressPolicyResponse{}, errDestinationUnresolved
 	}
+	input.ResolvedIP = pinnedAddress.String()
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
-	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{
-		TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
-		TargetPath: targetPath, TargetFingerprint: targetFingerprint,
-	})
+	decision, err := p.policy.Authorize(policyCtx, input)
 	if err != nil {
 		return netip.Addr{}, EgressPolicyResponse{}, err
 	}
@@ -1271,6 +1317,7 @@ func (p *EgressProxy) authorizeHTTPHostWithIntent(ctx context.Context, taskID, i
 	defer cancel()
 	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{
 		TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
+		Method:     r.Method,
 		TargetPath: egressRequestTargetPath(r), TargetFingerprint: egressRequestTargetFingerprint(r),
 	})
 	if err != nil {
@@ -1340,7 +1387,10 @@ func (p *EgressProxy) resolveAddresses(ctx context.Context, host string) ([]neti
 	}
 	addresses, err := p.resolver(ctx, host)
 	if err != nil || len(addresses) == 0 {
-		return nil, errors.New("destination name could not be resolved")
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ctx.Err()
+		}
+		return nil, errDestinationUnresolved
 	}
 	return addresses, nil
 }
@@ -1683,9 +1733,13 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 		http.Error(w, "sandbox egress HTTP host does not match its authorization", http.StatusForbidden)
 		return
 	}
-	address, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme, egressRequestTargetPath(r), egressRequestTargetFingerprint(r))
+	address, decision, err := p.checkEgressRequest(r.Context(), EgressPolicyRequest{
+		TaskID: claims.TaskID, IntentID: claims.IntentID, Host: claims.Host, Port: claims.Port, Scheme: claims.Scheme,
+		Method:     r.Method,
+		TargetPath: egressRequestTargetPath(r), TargetFingerprint: egressRequestTargetFingerprint(r),
+	})
 	if err != nil {
-		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		writeDestinationFailure(w, err, decision.Code)
 		return
 	}
 	hostDetection, err := p.authorizeHTTPHostWithIntent(r.Context(), claims.TaskID, claims.IntentID, r, claims.Host, claims.Port, claims.Scheme)
@@ -1824,6 +1878,7 @@ type egressHoneypotPathCheck struct {
 	Host              string `json:"host"`
 	Port              int    `json:"port"`
 	Scheme            string `json:"scheme"`
+	Method            string `json:"method,omitempty"`
 	TargetPath        string `json:"target_path"`
 	TargetFingerprint string `json:"target_fingerprint"`
 }
@@ -1850,6 +1905,7 @@ func (p *EgressProxy) serveAuthorizedHoneypotPathCheck(w http.ResponseWriter, r 
 	}
 	decision, err := p.policy.Authorize(r.Context(), EgressPolicyRequest{
 		TaskID: claims.TaskID, IntentID: claims.IntentID, Host: host, Port: check.Port, Scheme: check.Scheme,
+		Method: check.Method, ResolvedIP: claims.ResolvedIP,
 		TargetPath: safePath, TargetFingerprint: check.TargetFingerprint,
 	})
 	if err != nil {
@@ -1858,6 +1914,9 @@ func (p *EgressProxy) serveAuthorizedHoneypotPathCheck(w http.ResponseWriter, r 
 		return
 	}
 	if !decision.Allowed {
+		if runner.ValidEgressSyntheticReason(decision.Code) {
+			w.Header().Set(runner.EgressSyntheticReasonHeader, decision.Code)
+		}
 		w.WriteHeader(http.StatusUnavailableForLegalReasons)
 		return
 	}
@@ -1943,9 +2002,12 @@ func (p *EgressProxy) serveAuthorizedConnect(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "sandbox egress tunnel does not match its authorization", http.StatusForbidden)
 		return
 	}
-	address, err := p.checkDestination(r.Context(), claims.TaskID, claims.Host, claims.Port, claims.Scheme)
+	address, decision, err := p.checkEgressRequest(r.Context(), EgressPolicyRequest{
+		TaskID: claims.TaskID, IntentID: claims.IntentID, Host: claims.Host, Port: claims.Port, Scheme: claims.Scheme,
+		Method: r.Method,
+	})
 	if err != nil {
-		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		writeDestinationFailure(w, err, decision.Code)
 		return
 	}
 	upstream, err := p.dialer.DialContext(r.Context(), "tcp", net.JoinHostPort(address.String(), strconv.Itoa(claims.Port)))

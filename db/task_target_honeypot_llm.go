@@ -627,9 +627,14 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 	}
 
 	var result *TaskTargetHoneypotIsolation
-	if assessment == "confirmed_honeypot" && confidence == "high" {
+	switch {
+	case assessment == "confirmed_honeypot" && confidence == "high":
 		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmConfirmedTargetHoneypotIsolation)
-	} else if assessment == "normal" && confidence == "high" && counteredRiskSignal {
+	case assessment == "suspected" && confidence == "high":
+		// Operators chose automatic avoidance for high-confidence identifications;
+		// medium/low suspected endpoints stay testable and only carry a report marker.
+		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmHighConfidenceSuspectedAvoidance)
+	case assessment == "normal" && confidence == "high" && counteredRiskSignal:
 		_, err = tx.Exec(`
 			UPDATE task_target_honeypots
 			SET status='resolved', resolved_at=now(), verified_at=NULL, verification_basis=''

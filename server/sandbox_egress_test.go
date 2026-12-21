@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,85 @@ import (
 	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
+
+func TestSandboxEgressUnresolvedAudit(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	task, err := pg.CreateTaskWithOptions("合成任务", "验证出口审计", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pg.DeleteTask(task.ID); err != nil {
+			t.Errorf("清理测试任务失败：%v", err)
+		}
+	})
+	s := &Server{m: &Manager{pg: pg}, sandboxEgressPolicyToken: rand.Text()}
+	report := sandbox.EgressDenyReport{
+		TaskID: task.ID, Host: httptest.NewRequest("GET", "/", nil).Host, Port: 443,
+		Category: "destination_unresolved",
+	}
+	send := func(input sandbox.EgressDenyReport, status int) {
+		t.Helper()
+		data, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/denied", strings.NewReader(string(data)))
+		r.Header.Set("Authorization", "Bearer "+s.sandboxEgressPolicyToken)
+		w := httptest.NewRecorder()
+		s.recordSandboxEgressHardDeny(w, r)
+		if w.Code != status {
+			t.Fatalf("report status = %d, want %d", w.Code, status)
+		}
+	}
+	bad := report
+	bad.TargetPath = "/private?q=synthetic"
+	send(bad, http.StatusBadRequest)
+	bad = report
+	bad.Host = "192.0.2.42"
+	send(bad, http.StatusBadRequest)
+	send(report, http.StatusNoContent)
+	if !s.writeSandboxEgressDenied(task.ID, 0, "target_scope", "", report.Host, report.Port, "") {
+		t.Fatal("scope event missing")
+	}
+	events, err := pg.ListTaskSecurityEvents(task.ID, 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("security events = %d, err = %v", len(events), err)
+	}
+	want := map[string]string{"destination_unresolved": "destination_unresolved", "sandbox_egress_denied": "target_scope"}
+	for _, event := range events {
+		category, ok := want[event.EventType]
+		if !ok || event.Detail != "category="+category+"/host="+report.Host+"/port=443" {
+			t.Fatal("unexpected event type or unsafe detail")
+		}
+		delete(want, event.EventType)
+	}
+}
+
+func TestSandboxEgressRejectsInconsistentMethod(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	s := &Server{m: &Manager{pg: pg, assets: pg.Assets()}, sandboxEgressPolicyToken: rand.Text()}
+	for _, input := range []sandbox.EgressPolicyRequest{
+		{Method: "GET\nHEAD", Scheme: "http"},
+		{Method: "GET", Scheme: "tcp"},
+		{Method: "CONNECT", Scheme: "https", TargetPath: "/path"},
+	} {
+		input.TaskID, input.Host, input.Port = 1, "192.0.2.10", 443
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(raw)))
+		r.Header.Set("Authorization", "Bearer "+s.sandboxEgressPolicyToken)
+		w := httptest.NewRecorder()
+		s.authorizeSandboxEgress(w, r)
+		var decision sandbox.EgressPolicyResponse
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &decision) != nil ||
+			decision.Allowed || decision.Reason != "请求方法无效" {
+			t.Fatal("inconsistent method metadata reached task authorization")
+		}
+	}
+}
 
 func TestSandboxEgressPolicyUsesDedicatedToken(t *testing.T) {
 	t.Parallel()
@@ -542,7 +622,7 @@ func TestSandboxEgressAllowsPublicCollectionDestinations(t *testing.T) {
 	}
 }
 
-func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
+func TestSandboxEgressAllowsAutonomousDestinationsWhenAntiHoneypotEnabled(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -601,9 +681,140 @@ func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	requestDecision := func(host string) sandbox.EgressPolicyResponse {
+	requestDecision := func(request sandbox.EgressPolicyRequest) sandbox.EgressPolicyResponse {
 		t.Helper()
-		body, err := json.Marshal(sandbox.EgressPolicyRequest{TaskID: taskID, Host: host, Port: 443, Scheme: "https"})
+		request.TaskID = taskID
+		body, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpRequest := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(body)))
+		httpRequest.Header.Set("Authorization", "Bearer fixture-policy")
+		response := httptest.NewRecorder()
+		s.authorizeSandboxEgress(response, httpRequest)
+		if response.Code != http.StatusOK {
+			t.Fatalf("host=%s status=%d body=%s", request.Host, response.Code, response.Body.String())
+		}
+		var decision sandbox.EgressPolicyResponse
+		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+			t.Fatal(err)
+		}
+		return decision
+	}
+	checkHost := func(host string) sandbox.EgressPolicyResponse {
+		return requestDecision(sandbox.EgressPolicyRequest{Host: host, Port: 443, Scheme: "https"})
+	}
+
+	// Autonomous subagent access is not limited to the task authorization scope.
+	for _, host := range []string{"target.example.test", "unrelated.example.test", "pypi.org", agentAssetDomain, agentScopeDomain, manualScopeDomain} {
+		if decision := checkHost(host); !decision.Allowed {
+			t.Errorf("autonomous destination %q denied: %+v", host, decision)
+		}
+	}
+	if _, err := m.pg.RecordAndAvoidTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: seedAssetID, Port: 443, Scheme: "https",
+		Source: "operator", Signal: "interaction_trap", Confidence: "high",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if decision := checkHost("target.example.test"); decision.Allowed || decision.Code != runner.EgressReasonTargetHoneypot {
+		t.Fatalf("avoided honeypot endpoint must stay blocked: %+v", decision)
+	}
+}
+
+func TestTargetInducedEgressRestrictionPolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		request  sandbox.EgressPolicyRequest
+		restrict bool
+	}{
+		{"rules domain", sandbox.EgressPolicyRequest{Host: "api.ip.sb", Port: 443, Scheme: "https"}, true},
+		{"rules domain suffix", sandbox.EgressPolicyRequest{Host: "static.ctrip.com", Port: 443, Scheme: "https"}, true},
+		{"rules url path", sandbox.EgressPolicyRequest{Host: "cdn.example.test", Port: 443, Scheme: "https", TargetPath: "/static/fingerprint2.min.js"}, true},
+		{"internal ip literal", sandbox.EgressPolicyRequest{Host: "172.29.205.10", Port: 80, Scheme: "http"}, true},
+		{"private ip literal", sandbox.EgressPolicyRequest{Host: "10.0.0.5", Port: 443, Scheme: "https"}, true},
+		{"cgnat ip literal", sandbox.EgressPolicyRequest{Host: "100.64.0.1", Port: 443, Scheme: "https"}, true},
+		{"internal resolved address", sandbox.EgressPolicyRequest{Host: "internal.example.test", Port: 443, Scheme: "https", ResolvedIP: "192.168.10.20"}, true},
+		{"public domain", sandbox.EgressPolicyRequest{Host: "example.org", Port: 443, Scheme: "https", TargetPath: "/index.html"}, false},
+		{"public ip literal", sandbox.EgressPolicyRequest{Host: "93.184.216.34", Port: 443, Scheme: "https"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := targetInducedEgressRestricted(tc.request); got != tc.restrict {
+				t.Fatalf("targetInducedEgressRestricted(%+v)=%v, want %v", tc.request, got, tc.restrict)
+			}
+		})
+	}
+}
+
+func TestSandboxEgressRestrictsInducedRulesAndInternalDestinations(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTask("https://target.example.test", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createdAssetIDs []int64
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+		if len(createdAssetIDs) > 0 {
+			if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=ANY($1::bigint[])`, createdAssetIDs); err != nil {
+				t.Errorf("cleanup test assets: %v", err)
+			}
+		}
+	})
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	task.AntiHoneypotEnabled = true
+	seedAssetID := s.seed(task, task.Description)
+	if seedAssetID <= 0 {
+		t.Fatal("failed to seed task target")
+	}
+	createdAssetIDs = append(createdAssetIDs, seedAssetID)
+	if _, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: seedAssetID, Port: 443, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "诱导访问测试意图"}, 5, []int64{seedAssetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizeInduced := func(destURL string, scheme string, host string, port int, path string) sandbox.EgressPolicyResponse {
+		t.Helper()
+		nodeID := intentID
+		toolUseID := "induced-" + host + "-" + strconv.Itoa(port)
+		if _, err := task.Store.AppendActivity(db.Activity{
+			NodeID: &nodeID, Worker: "work#1", Kind: "tool_use", Tool: "Bash", ToolUseID: toolUseID,
+			Summary: "fetch target and destination",
+			Detail:  `curl -s https://target.example.test/ && curl -s "` + destURL + `"`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := task.Store.AppendActivity(db.Activity{
+			NodeID: &nodeID, Worker: "work#1", Kind: "tool_result", Tool: "Bash", ToolUseID: toolUseID,
+			Summary: "target page",
+			Detail:  "redirect to " + destURL,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(sandbox.EgressPolicyRequest{
+			TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme,
+			Method: http.MethodGet, TargetPath: path, TargetFingerprint: db.EgressTargetFingerprint(destURL),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -612,7 +823,7 @@ func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
 		response := httptest.NewRecorder()
 		s.authorizeSandboxEgress(response, request)
 		if response.Code != http.StatusOK {
-			t.Fatalf("host=%s status=%d body=%s", host, response.Code, response.Body.String())
+			t.Fatalf("dest=%s status=%d body=%s", host, response.Code, response.Body.String())
 		}
 		var decision sandbox.EgressPolicyResponse
 		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
@@ -621,19 +832,17 @@ func TestSandboxEgressEnforcesTaskScopeWhenAntiHoneypotEnabled(t *testing.T) {
 		return decision
 	}
 
-	if decision := requestDecision("target.example.test"); !decision.Allowed {
-		t.Fatalf("declared task target denied: %+v", decision)
+	// Induced public destination outside rules.json stays reachable.
+	if decision := authorizeInduced("https://induced-dest.example.test/path?x=1", "https", "induced-dest.example.test", 443, "/path"); !decision.Allowed {
+		t.Fatalf("induced public destination denied: %+v", decision)
 	}
-	if decision := requestDecision("unrelated.example.test"); decision.Allowed {
-		t.Fatalf("out-of-scope destination allowed: %+v", decision)
+	// Induced destination matching honeypotrules/rules.json is blocked.
+	if decision := authorizeInduced("https://api.ip.sb/path?x=1", "https", "api.ip.sb", 443, "/path"); decision.Allowed || decision.Code != runner.EgressReasonTargetInduced {
+		t.Fatalf("induced rules destination allowed: %+v", decision)
 	}
-	for _, host := range []string{agentAssetDomain, agentScopeDomain} {
-		if decision := requestDecision(host); decision.Allowed {
-			t.Errorf("model-created destination %q expanded Runner authorization: %+v", host, decision)
-		}
-	}
-	if decision := requestDecision(manualScopeDomain); !decision.Allowed {
-		t.Fatalf("operator-approved task scope denied: %+v", decision)
+	// Induced internal IP destination is blocked.
+	if decision := authorizeInduced("http://172.29.205.10/path?x=1", "http", "172.29.205.10", 80, "/path"); decision.Allowed || decision.Code != runner.EgressReasonTargetInduced {
+		t.Fatalf("induced internal destination allowed: %+v", decision)
 	}
 }
 

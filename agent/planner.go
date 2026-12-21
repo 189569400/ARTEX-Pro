@@ -332,6 +332,7 @@ func hasTargetHoneypotServiceInventory(asset *db.Asset) bool {
 //
 //	"done"    — a worker finished intent IntentID (its output conclusion is fetched).
 //	"finding" — a worker reported a finding on intent IntentID (Detail = 摘要).
+//	"finding_duplicate" — a worker re-reported an existing finding that was merged into the main finding.
 //	"goal"    — the human (via 主 agent 的 set_goals) added one OR MORE goals in a
 //	            single call (Goals = 本次新增的目标文本，1+ 条；set_goals 支持批量).
 //	"goal_deleted" — the human deleted a goal from 总览的目标管理 (Detail = 被删目标文本).
@@ -379,6 +380,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+		case "finding_duplicate":
+			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 重复上报了一个已有 finding：%s —— 该报告已由其它子agent上报过，已合并证据，不产生新发现或新报告。请用 steer_work 告知该意图的 worker 不要重复上报，并让其转向其它未覆盖工作；不要为它派发新的报告或复核意图。", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -536,6 +539,8 @@ const plannerPreviousDefaultTmpl = `你是一个网络安全平台授权渗透�
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
+const plannerFindingDedupeGuidance = `【发现去重与及时止损】同一精确端点（协议、主机、端口）和同一漏洞家族/根因的 finding 只应保留一个主发现，报告由主 Agent（Planner）统一管理。Worker 上报的重复发现由服务端确定性合并到主发现，不创建新 finding，也不再触发新的报告撰写；触发事件标明重复上报（finding_duplicate）时，用 steer_work 告知该子agent：该报告已由其它子agent上报过，不用再上报，让其转向其它未覆盖工作。看到 finding_list 或新 finding 后，检查 open/running 意图是否在重复验证同一端点同一根因；存在重复时用 steer_work 或 kill_work 停止或改向重复工作，把资源转向未覆盖且证据可推进的方向；不要为同一根因重复派发复核或报告意图。`
+
 const plannerDefaultTmpl = plannerPreviousDefaultTmpl + `
 
 **候选漏洞复核**：看到「候选待复核」fact 时先用 node_detail 读取细节及来源意图，目标 asset_ids 从 fact 的 detail 或来源意图读取。来源意图仍在 open/running 时等待它写回，避免和初次执行者的自检重复；已有对应 finding 则不再派复核。来源意图结束后，暂定 Critical/High，或证据缺失、矛盾的候选，若在授权范围内且没有既有复核意图，则用 add_intent 派一条独立复核意图：summary 写明候选 fact id、目标及独立验证要求，parent_ids 包含该 fact id，asset_ids 沿用候选关联的目标资产。复核由另一条 worker run 完成；候选 fact 本身不能作为已确认漏洞，也不能据此证明依赖该漏洞的目标达成。
@@ -638,6 +643,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	sysBody := plannerSystem(goal, p.workDir, taskDir, isolationEnabled)
 	if p.targetHoneypotReporter != nil {
 		sysBody += "\n\n" + targetHoneypotPlannerGuidance
+	}
+	if p.findingRecorder != nil {
+		sysBody += "\n\n" + plannerFindingDedupeGuidance
 	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界

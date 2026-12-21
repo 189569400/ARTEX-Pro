@@ -480,6 +480,131 @@ func TestEgressDataCancelsInFlightAuthorizationOnRevocation(t *testing.T) {
 	}
 }
 
+func TestEgressDestinationFailureClassification(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		addrs    []netip.Addr
+		err      error
+		status   int
+		category string
+		reason   string
+	}{
+		{"resolver error", nil, errors.New("synthetic resolver detail"), 502, "destination_unresolved", runner.EgressReasonDestinationUnresolved},
+		{"no answers", nil, nil, 502, "destination_unresolved", runner.EgressReasonDestinationUnresolved},
+		{"protected answer", []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil, 403, "protected_destination", runner.EgressReasonDestinationProtected},
+		{"policy refusal", []netip.Addr{netip.MustParseAddr("192.0.2.11")}, nil, 403, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &fakeEgressPolicy{}
+			p := newTestEgressProxy(t, policy)
+			dial := &fakeEgressDialer{}
+			p.dialer = dial
+			p.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+			p.resolver = func(context.Context, string) ([]netip.Addr, error) { return tc.addrs, tc.err }
+			for range 2 {
+				r := httptest.NewRequest(http.MethodGet, "/private?q=synthetic", nil)
+				r.URL.Host, r.URL.Scheme = r.Host, "http"
+				r.RemoteAddr = "192.0.2.10:12345"
+				w := httptest.NewRecorder()
+				p.DataHandler().ServeHTTP(w, r)
+				body := strings.TrimSpace(w.Body.String())
+				if w.Code != tc.status || w.Header().Get(runner.EgressSyntheticHeader) != runner.EgressSyntheticDenied ||
+					w.Header().Get(runner.EgressSyntheticReasonHeader) != tc.reason ||
+					strings.Contains(body, "synthetic") || (tc.status == 502 && !strings.Contains(body, "DNS")) ||
+					(tc.status == 403 && body != "sandbox egress denied") {
+					t.Fatal("unexpected response or missing synthetic marker")
+				}
+			}
+			if dial.calls != 0 {
+				t.Fatal("failed request dialed upstream")
+			}
+			if tc.category == "" {
+				if len(policy.requests) != 2 || len(policy.reports) != 0 {
+					t.Fatal("policy denial was incorrectly reported as a gateway failure")
+				}
+			} else if len(policy.requests) != 0 || len(policy.reports) != 1 ||
+				policy.reports[0].Category != tc.category || policy.reports[0].TargetPath != "" {
+				t.Fatal("gateway reports must be classified, deduplicated and free of request paths")
+			}
+		})
+	}
+}
+
+func TestEgressForwardsPolicyReasonAndRequestMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		code       string
+		wantReason string
+	}{
+		{"known code", runner.EgressReasonTargetInduced, runner.EgressReasonTargetInduced},
+		{"unknown code", "synthetic-untrusted", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: false, Code: tc.code}}
+			p := newTestEgressProxy(t, policy)
+			p.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+			p.resolver = func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("192.0.2.11")}, nil
+			}
+			r := httptest.NewRequest(http.MethodPost, "/induced?token=synthetic", nil)
+			r.URL.Host, r.URL.Scheme = "registry.example.test", "http"
+			r.RemoteAddr = "192.0.2.10:12345"
+			w := httptest.NewRecorder()
+			p.DataHandler().ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || w.Header().Get(runner.EgressSyntheticHeader) != runner.EgressSyntheticDenied ||
+				w.Header().Get(runner.EgressSyntheticReasonHeader) != tc.wantReason || strings.TrimSpace(w.Body.String()) != "sandbox egress denied" {
+				t.Fatalf("status=%d reason=%q body=%q", w.Code, w.Header().Get(runner.EgressSyntheticReasonHeader), w.Body.String())
+			}
+			policy.mu.Lock()
+			defer policy.mu.Unlock()
+			if len(policy.requests) != 1 {
+				t.Fatalf("policy requests=%d, want 1", len(policy.requests))
+			}
+			got := policy.requests[0]
+			if got.Method != http.MethodPost || got.ResolvedIP != "192.0.2.11" || got.TargetPath != "/induced" || got.TargetFingerprint == "" {
+				t.Fatalf("policy request metadata=%+v", got)
+			}
+		})
+	}
+}
+
+func TestEgressForwardsObservedMethodOnly(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodConnect} {
+		policy := &fakeEgressPolicy{}
+		p := newTestEgressProxy(t, policy)
+		p.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+		r := httptest.NewRequest(http.MethodGet, "/?note=synthetic", nil)
+		r.Method, r.URL.Host, r.URL.Scheme = method, r.Host, "http"
+		r.Header.Set("X-HTTP-Method-Override", "DELETE")
+		r.RemoteAddr = "192.0.2.10:12345"
+		w := httptest.NewRecorder()
+		p.DataHandler().ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden || len(policy.requests) != 1 || policy.requests[0].Method != method {
+			t.Fatalf("method %s was misreported or authorization was bypassed", method)
+		}
+	}
+}
+
+func TestEgressUnresolvedOnTunnelRecheck(t *testing.T) {
+	policy := &fakeEgressPolicy{}
+	p := newTestEgressProxy(t, policy)
+	p.resolver = func(context.Context, string) ([]netip.Addr, error) { return nil, nil }
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Method = http.MethodConnect
+	w := httptest.NewRecorder()
+	p.serveAuthorizedConnect(w, req, sandboxProxyTokenClaims{
+		TaskID: 42, IntentID: 9, Host: req.Host, Port: 443, Scheme: "https", Method: http.MethodConnect,
+	}, func() bool { return false })
+	if w.Code != http.StatusBadGateway || w.Header().Get(runner.EgressSyntheticHeader) != runner.EgressSyntheticDenied ||
+		len(policy.reports) != 1 || policy.reports[0].Category != "destination_unresolved" ||
+		policy.reports[0].IntentID != 9 || len(policy.requests) != 0 {
+		t.Fatal("tunnel DNS failure was not classified at the pre-dial check")
+	}
+}
+
 func TestEgressProxyRejectsUnregisteredAndProtectedDestinationsBeforePolicy(t *testing.T) {
 	t.Parallel()
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}

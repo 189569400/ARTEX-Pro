@@ -106,3 +106,46 @@ func TestReportFindingAtomicContract(t *testing.T) {
 		t.Fatal("failed tool triggered reporter")
 	}
 }
+
+func TestDuplicateFindingNotifiesPlannerForSteering(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTask("duplicate finding", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	assetID, err := d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://127.0.0.1:9443", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Assets().DeleteByIDs([]int64{assetID}); err != nil {
+			t.Errorf("cleanup asset: %v", err)
+		}
+	})
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "")
+	ts.taskID = task.ID
+	ts.worker = "work#1"
+	var notices []string
+	ts.SetNotifyFinding(func(_ int64, summary string) { notices = append(notices, summary) })
+	body := fmt.Sprintf(`{"vulnclass":"未授权访问","severity":"high","summary":"duplicate fixture","vuln_family":"missing_authentication","asset_ids":[%d],"target_endpoint":{"asset_id":%d,"port":9443,"scheme":"https"}}`, assetID, assetID)
+	first, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
+	if err != nil || !strings.HasPrefix(first.Flatten(), "finding recorded: ") {
+		t.Fatalf("first report failed: %v %s", err, first.Flatten())
+	}
+	second, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
+	if err != nil || !strings.HasPrefix(second.Flatten(), "finding merged: ") {
+		t.Fatalf("duplicate report was not merged: %v %s", err, second.Flatten())
+	}
+	if !strings.Contains(second.Flatten(), "已由其它子agent上报过") || !strings.Contains(second.Flatten(), "请勿重复上报") {
+		t.Fatalf("duplicate result missing steering hint: %s", second.Flatten())
+	}
+	if len(notices) != 2 || !strings.HasPrefix(notices[1], DuplicateFindingNoticePrefix) || !strings.Contains(notices[1], "主发现节点 #") {
+		t.Fatalf("planner duplicate notice missing: %#v", notices)
+	}
+}

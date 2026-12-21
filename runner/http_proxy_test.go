@@ -46,16 +46,25 @@ func TestRunnerHTTPRejectsEgressSyntheticResponses(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		marker string
+		reason string
+		body   string
 		status int
 		want   string
 	}{
-		{name: "denied", marker: EgressSyntheticDenied, status: http.StatusForbidden, want: "沙箱出口拒绝"},
-		{name: "isolated", marker: EgressSyntheticIsolated, status: http.StatusUnavailableForLegalReasons, want: "反蜜罐隔离"},
+		{name: "denied", marker: EgressSyntheticDenied, status: http.StatusForbidden, body: "sandbox egress denied", want: "沙箱出口拒绝"},
+		{name: "target scope", marker: EgressSyntheticDenied, reason: EgressReasonTargetScope, status: http.StatusForbidden, body: "sandbox egress denied", want: "目标不在任务授权范围"},
+		{name: "dns reason", marker: EgressSyntheticDenied, reason: EgressReasonDestinationUnresolved, status: http.StatusBadGateway, body: "sandbox egress denied", want: "无法解析目标域名"},
+		{name: "dns legacy body", marker: EgressSyntheticDenied, status: http.StatusBadGateway, body: "sandbox egress: destination name could not be resolved (DNS)", want: "无法解析目标域名"},
+		{name: "unknown reason", marker: EgressSyntheticDenied, reason: "synthetic-untrusted", status: http.StatusForbidden, body: "sandbox egress denied", want: "请求被沙箱出口拒绝"},
+		{name: "isolated", marker: EgressSyntheticIsolated, status: http.StatusUnavailableForLegalReasons, body: "isolated", want: "反蜜罐隔离"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set(EgressSyntheticHeader, test.marker)
-				http.Error(w, "sandbox egress denied", test.status)
+				if test.reason != "" {
+					w.Header().Set(EgressSyntheticReasonHeader, test.reason)
+				}
+				http.Error(w, test.body, test.status)
 			}))
 			defer proxy.Close()
 			server := &Server{proxyAddr: proxy.URL}
@@ -68,6 +77,39 @@ func TestRunnerHTTPRejectsEgressSyntheticResponses(t *testing.T) {
 			}
 			if response.HoneypotSignal != nil || len(response.HoneypotSignals) != 0 || response.HoneypotEvidence != nil {
 				t.Fatalf("synthetic egress response carried honeypot evidence: %+v", response)
+			}
+		})
+	}
+}
+
+func TestRunnerHTTPSProxyConnectReportsEgressClassification(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "dns", reason: EgressReasonDestinationUnresolved, want: "无法解析目标域名"},
+		{name: "target scope", reason: EgressReasonTargetScope, want: "目标不在任务授权范围"},
+		{name: "generic", reason: "", want: "请求被沙箱出口拒绝"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Errorf("proxy method=%q, want CONNECT", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				w.Header().Set(EgressSyntheticHeader, EgressSyntheticDenied)
+				if test.reason != "" {
+					w.Header().Set(EgressSyntheticReasonHeader, test.reason)
+				}
+				http.Error(w, "sandbox egress denied", http.StatusForbidden)
+			}))
+			defer proxy.Close()
+			server := &Server{proxyAddr: proxy.URL}
+			response := server.runHTTP(context.Background(), HTTPRequest{Method: "GET", URL: "https://target.example.test/"})
+			if !response.IsError || !strings.Contains(response.Error, test.want) {
+				t.Fatalf("error=%q, want %q", response.Error, test.want)
 			}
 		})
 	}

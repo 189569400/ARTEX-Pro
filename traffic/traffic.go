@@ -539,17 +539,21 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 		}
 	}
 	if flow.Request.Method != http.MethodConnect {
-		if blocked, reason := s.checkSandboxHoneypotPath(flow); blocked {
+		if blocked, reason, reasonCode := s.checkSandboxHoneypotPath(flow); blocked {
 			if reason == "" {
 				reason = "sandbox HTTPS path check failed; request blocked"
 			}
+			header := http.Header{
+				"Content-Type":               []string{"text/plain; charset=utf-8"},
+				runner.EgressSyntheticHeader: []string{runner.EgressSyntheticDenied},
+			}
+			if runner.ValidEgressSyntheticReason(reasonCode) {
+				header.Set(runner.EgressSyntheticReasonHeader, reasonCode)
+			}
 			flow.Response = &mproxy.Response{
 				StatusCode: http.StatusUnavailableForLegalReasons,
-				Header: http.Header{
-					"Content-Type":               []string{"text/plain; charset=utf-8"},
-					runner.EgressSyntheticHeader: []string{runner.EgressSyntheticDenied},
-				},
-				Body: []byte(reason),
+				Header:     header,
+				Body:       []byte(reason),
 			}
 			return
 		}
@@ -565,14 +569,14 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 	flow.Request.Header.Del("X-Sandbox-Egress-Rule-Blocking")
 }
 
-func (s *sink) checkSandboxHoneypotPath(flow *mproxy.Flow) (bool, string) {
+func (s *sink) checkSandboxHoneypotPath(flow *mproxy.Flow) (bool, string, string) {
 	if s == nil || s.t == nil || flow == nil || flow.Request == nil || flow.Request.URL == nil ||
 		!strings.EqualFold(flow.Request.URL.Scheme, "https") {
-		return false, ""
+		return false, "", ""
 	}
 	token := s.sandboxHoneypotToken(flow)
 	if token == "" {
-		return false, ""
+		return false, "", ""
 	}
 	const policyUnavailable = "sandbox HTTPS path policy unavailable; request blocked"
 	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(flow.Request.URL.Hostname())), ".")
@@ -581,7 +585,7 @@ func (s *sink) checkSandboxHoneypotPath(flow *mproxy.Flow) (bool, string) {
 		parsedPort, err := strconv.Atoi(rawPort)
 		if err != nil || parsedPort < 1 || parsedPort > 65535 {
 			log.Printf("[traffic] sandbox HTTPS path check target port invalid; request blocked")
-			return true, policyUnavailable
+			return true, policyUnavailable, ""
 		}
 		port = parsedPort
 	}
@@ -593,25 +597,26 @@ func (s *sink) checkSandboxHoneypotPath(flow *mproxy.Flow) (bool, string) {
 	fingerprint := db.EgressTargetFingerprint(flow.Request.URL.RequestURI())
 	if host == "" || path == "" || !db.IsValidEgressTargetFingerprint(fingerprint) {
 		log.Printf("[traffic] sandbox HTTPS path check target invalid; request blocked")
-		return true, policyUnavailable
+		return true, policyUnavailable, ""
 	}
 	body, err := json.Marshal(struct {
 		Host              string `json:"host"`
 		Port              int    `json:"port"`
 		Scheme            string `json:"scheme"`
+		Method            string `json:"method,omitempty"`
 		TargetPath        string `json:"target_path"`
 		TargetFingerprint string `json:"target_fingerprint"`
-	}{Host: host, Port: port, Scheme: "https", TargetPath: path, TargetFingerprint: fingerprint})
+	}{Host: host, Port: port, Scheme: "https", Method: flow.Request.Method, TargetPath: path, TargetFingerprint: fingerprint})
 	if err != nil {
 		log.Printf("[traffic] sandbox HTTPS path check payload creation failed: %v", err)
-		return true, policyUnavailable
+		return true, policyUnavailable, ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://sandbox-honeypot.invalid/v1/check-target-path", bytes.NewReader(body))
 	if err != nil {
 		log.Printf("[traffic] sandbox HTTPS path check request creation failed: %v", err)
-		return true, policyUnavailable
+		return true, policyUnavailable, ""
 	}
 	req.Header.Set("Proxy-Authorization", trafficSandboxProxyAuthorization(token))
 	req.Header.Set("Content-Type", "application/json")
@@ -623,18 +628,22 @@ func (s *sink) checkSandboxHoneypotPath(flow *mproxy.Flow) (bool, string) {
 	response, err := client.Do(req)
 	if err != nil {
 		log.Printf("[traffic] sandbox HTTPS path check failed: %v", err)
-		return true, policyUnavailable
+		return true, policyUnavailable, ""
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode == http.StatusUnavailableForLegalReasons {
-		return true, "target-induced external request denied"
+		reasonCode := strings.TrimSpace(response.Header.Get(runner.EgressSyntheticReasonHeader))
+		if !runner.ValidEgressSyntheticReason(reasonCode) {
+			reasonCode = ""
+		}
+		return true, "target-induced external request denied", reasonCode
 	}
 	if response.StatusCode == http.StatusNoContent {
-		return false, ""
+		return false, "", ""
 	}
 	log.Printf("[traffic] sandbox HTTPS path check returned status %d; request blocked", response.StatusCode)
-	return true, policyUnavailable
+	return true, policyUnavailable, ""
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

@@ -20,6 +20,7 @@ import (
 	"github.com/wpsec/ARTEX-local/notify"
 	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/sandbox"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -105,6 +106,13 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求目标无效"})
 		return
 	}
+	// A tunnel authorizes a connection only. It cannot attest to an HTTP
+	// method inside TLS. Older gateways and non-HTTP transports omit Method.
+	if request.Method != "" && (!httpguts.ValidHeaderFieldName(request.Method) || request.Scheme == "tcp" ||
+		(request.Method == http.MethodConnect && request.TargetPath != "")) {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求方法无效"})
+		return
+	}
 	safeTargetPath := db.SanitizeEgressTargetPath(request.TargetPath)
 	if (request.TargetPath != "" && safeTargetPath != request.TargetPath) || (request.Scheme == "tcp" && request.TargetPath != "") ||
 		(request.TargetFingerprint != "" && (request.TargetPath == "" || !db.IsValidEgressTargetFingerprint(request.TargetFingerprint))) {
@@ -117,20 +125,6 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
 		return
 	}
-	inTaskScope := false
-	if task.AntiHoneypotEnabled {
-		var err error
-		inTaskScope, _, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
-		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "任务授权范围无法读取")
-			return
-		}
-		if !inTaskScope {
-			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_scope", "", request.Host, request.Port, "")
-			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标不在任务授权范围"})
-			return
-		}
-	}
 	portPolicy, err := s.m.Assets().TaskPortPolicy(request.TaskID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "任务端口授权范围无法读取")
@@ -138,7 +132,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	if portPolicy.Pending() {
 		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "task_port_scope", "", request.Host, request.Port, "")
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务端口范围尚未确认"})
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Code: runner.EgressReasonTaskPortScope, Reason: "任务端口范围尚未确认"})
 		return
 	}
 	if portPolicy.Explicit() {
@@ -147,17 +141,16 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusServiceUnavailable, "任务目标范围无法读取")
 			return
 		}
-		if !targetHost && !inTaskScope {
-			inTaskScope, _, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
+		if !targetHost {
+			targetHost, _, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
 			if err != nil {
 				writeErr(w, http.StatusServiceUnavailable, "任务授权范围无法读取")
 				return
 			}
 		}
-		targetHost = targetHost || inTaskScope
 		if targetHost && !portPolicy.Allows(request.Port) {
 			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "task_port_scope", "", request.Host, request.Port, "")
-			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标端口不在任务授权范围"})
+			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Code: runner.EgressReasonTaskPortScope, Reason: "目标端口不在任务授权范围"})
 			return
 		}
 	}
@@ -169,7 +162,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		}
 		if avoided {
 			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", "", request.Host, request.Port, "")
-			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "该服务端点已自动规避，停止对此端点的请求并转向其他授权目标"})
+			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Code: runner.EgressReasonTargetHoneypot, Reason: "该服务端点已自动规避，停止对此端点的请求并转向其他授权目标"})
 			return
 		}
 	}
@@ -195,7 +188,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	addEndpoint(request.Host)
 	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, nil, request); !decision.Allowed {
 		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", "", request.Host, request.Port, "")
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Code: runner.EgressReasonIntercept, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
 	targetAsset := false
@@ -235,9 +228,9 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(request.TaskID, intentID, direct.Worker, request.Host, request.Port, request.TargetPath, request.TargetFingerprint, at)
 				if err != nil {
 					log.Printf("[sandbox-egress] task %d intent %d 目标诱导关联失败: %v", request.TaskID, intentID, err)
-				} else if induced {
+				} else if induced && targetInducedEgressRestricted(request) {
 					s.writeSandboxEgressDenied(request.TaskID, intentID, "target_induced_external", "", request.Host, request.Port, request.TargetPath)
-					writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "蜜罐目标响应诱导访问该外部服务，出口已阻止"})
+					writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Code: runner.EgressReasonTargetInduced, Reason: "蜜罐目标响应诱导访问受限目标，出口已阻止"})
 					return
 				}
 			}
@@ -480,6 +473,9 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 
 func validSandboxEgressDenyReport(report sandbox.EgressDenyReport) bool {
 	switch report.Category {
+	case "destination_unresolved":
+		return report.RuleID == "" && report.TargetPath == "" && report.Host != "" &&
+			net.ParseIP(report.Host) == nil && report.Port >= 1 && report.Port <= 65535
 	case "protected_destination":
 		return report.RuleID == ""
 	case "honeypot_rule":
@@ -544,8 +540,13 @@ func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, rule
 	if normalized, err := normalizeSandboxEgressHost(host); err == nil && normalized == host && len(host) <= 253 && port >= 1 && port <= 65535 {
 		detail += "/host=" + host + "/port=" + strconv.Itoa(port)
 	}
+	eventType := "sandbox_egress_denied"
+	if category == "destination_unresolved" {
+		// DNS failures happen before authorization and must not inflate policy denial counts.
+		eventType = "destination_unresolved"
+	}
 	if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-		TaskID: taskID, IntentID: intentID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: detail,
+		TaskID: taskID, IntentID: intentID, Source: "sandbox_egress", EventType: eventType, Severity: "warning", Detail: detail,
 	}); err != nil {
 		// A denial remains fail-closed even if the audit datastore is temporarily unavailable.
 		log.Printf("[sandbox-egress] task %d 写入拒绝审计事件失败: %v", taskID, err)
@@ -593,4 +594,43 @@ func sandboxEgressAssetGate(block, allow []db.AssetInterceptRule, domains, ips, 
 		}
 	}
 	return db.EvaluateAssetGate(block, allow, domains, ips, serviceURLs)
+}
+
+var internalEgressCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+// isInternalEgressAddress reports private, loopback, link-local, CGNAT and
+// related non-public destinations. Autonomous subagents remain unrestricted;
+// this predicate is only used for honeypot-induced requests.
+func isInternalEgressAddress(raw string) bool {
+	raw = strings.Trim(strings.TrimSpace(raw), "[]")
+	if raw == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() || addr.IsMulticast() || internalEgressCGNAT.Contains(addr)
+}
+
+// targetInducedEgressRestricted restricts only destinations reached because a
+// honeypot target response induced the request: hosts/URLs listed in
+// honeypotrules/rules.json or internal IP destinations. Autonomous subagent
+// access is not limited by this predicate.
+func targetInducedEgressRestricted(request sandbox.EgressPolicyRequest) bool {
+	if isInternalEgressAddress(request.Host) || isInternalEgressAddress(request.ResolvedIP) {
+		return true
+	}
+	if _, ok := honeypotrules.MatchHost(request.Host); ok {
+		return true
+	}
+	if request.TargetPath != "" && (request.Scheme == "http" || request.Scheme == "https") {
+		rawURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port)) + request.TargetPath
+		if _, ok := honeypotrules.MatchURL(rawURL); ok {
+			return true
+		}
+	}
+	return false
 }

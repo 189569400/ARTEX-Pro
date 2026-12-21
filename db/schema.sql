@@ -1653,7 +1653,7 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_applicati
 	CHECK (application_protocol IN ('','redis','mysql','postgresql','mongodb','mssql','ssh','smtp','ftp','telnet','dns','ldap','amqp','memcached','kafka','mqtt'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_verification_basis_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_verification_basis_check
-	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','llm_confirmed','legacy_containment'));
+	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','llm_confirmed','llm_high_confidence','legacy_containment'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_status_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_status_check
     CHECK (probe_status IN ('not_applicable','pending','running','observed','no_response','failed'));

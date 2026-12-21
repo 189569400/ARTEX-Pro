@@ -171,6 +171,7 @@ func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
 			Host              string `json:"host"`
 			Port              int    `json:"port"`
 			Scheme            string `json:"scheme"`
+			Method            string `json:"method"`
 			TargetPath        string `json:"target_path"`
 			TargetFingerprint string `json:"target_fingerprint"`
 		}
@@ -178,11 +179,12 @@ func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
 			http.Error(w, "invalid path check request", http.StatusBadRequest)
 			return
 		}
-		if check.Host != "api.example.test" || check.Port != 443 || check.Scheme != "https" || check.TargetPath != "/v1/collect" ||
-			check.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
+		if check.Host != "api.example.test" || check.Port != 443 || check.Scheme != "https" || check.Method != http.MethodGet ||
+			check.TargetPath != "/v1/collect" || check.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
 			http.Error(w, "unexpected path check payload", http.StatusBadRequest)
 			return
 		}
+		w.Header().Set(runner.EgressSyntheticReasonHeader, runner.EgressReasonTargetInduced)
 		w.WriteHeader(http.StatusUnavailableForLegalReasons)
 	}))
 	defer server.Close()
@@ -214,6 +216,9 @@ func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
 	}
 	if got := inner.Response.Header.Get(runner.EgressSyntheticHeader); got != runner.EgressSyntheticDenied {
 		t.Fatalf("path-policy denial synthetic marker=%q", got)
+	}
+	if got := inner.Response.Header.Get(runner.EgressSyntheticReasonHeader); got != runner.EgressReasonTargetInduced {
+		t.Fatalf("path-policy denial reason=%q", got)
 	}
 }
 

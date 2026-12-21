@@ -598,9 +598,9 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if len(want) == 0 {
 			continue
 		}
-		// A failed finding write has no committed finding to report. Keep other
-		// tool-error triggers available for user-defined automation.
-		if e.ToolIsErr && e.Tool == "report_finding" {
+		// A failed finding write has no committed finding to report. Merged duplicates
+		// were not reported as a new finding, so they must not start a new report run.
+		if e.Tool == "report_finding" && (e.ToolIsErr || strings.HasPrefix(strings.TrimSpace(e.ToolOutput), "finding merged")) {
 			continue
 		}
 		errTag := ""

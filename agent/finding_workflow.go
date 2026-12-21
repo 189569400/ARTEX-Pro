@@ -9,6 +9,11 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
+// DuplicateFindingNoticePrefix marks a planner trigger detail that reports a
+// duplicate finding merged into an existing main finding. The planner should
+// steer the reporting worker instead of creating another report.
+const DuplicateFindingNoticePrefix = "【重复上报已合并】"
+
 const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 report_finding 第一行的数字用于证据工具，也不要遇到编号错误后猜测其他数字。"
 
 // The server supplies the persisted setting. A missing setting/host is off.
@@ -84,6 +89,9 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 	guidance := reportGuidance
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
 		guidance += "\n\n**流量证据交接（可选）**：自动绑定默认由报告 Agent 在漏洞入库后、编写报告前完成。上报者应在 evidence 保留验证命令、关键输出、已有真实流量 ID 及其用途，任务中带 intent_id，便于报告 Agent 追溯；不必为了绑定额外查包。Auto / Planner 代为上报时不要丢弃执行者已有的引用。add_hint / add_task_hint 可用 traffic_refs 交接；显式即时绑定仍兼容 report_finding 的 traffic_refs / evidence_hint_id。TCP 或无包时正常登记，不能猜测 ID，也不能仅为补包重复探测。"
+		if has["report_finding"] {
+			guidance += "\n\n**发现去重与合并**：发现报告由主 Agent（Planner）统一管理；调用 report_finding 前先用 list_findings 检查同一 target_endpoint 与同一漏洞家族/根因的已有发现；已存在时不要重复上报，仅在 evidence 补充新证据（服务端按端点+家族+根因确定性合并到主发现并返回 finding merged，不创建新发现、不重复触发报告）。主 Agent 会收到重复上报事件并通过 steer_work 告知该子agent该报告已由其它子agent上报过。建议填写 vuln_family（如 unauthorized_access/default_credentials/rce/file_read/info_disclosure 等）与可选 root_cause_key（不同根因用不同值）以便合并。"
+		}
 		if has["add_task_hint"] && !has["add_hint"] {
 			guidance += "\n平台对话没有任务上下文时，不直接调用 report_finding；通过 add_task_hint 向已有对应任务交接，由任务 Agent 登记，并用 list_task_findings 核对结果。"
 		}

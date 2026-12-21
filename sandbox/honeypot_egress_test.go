@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 type testEgressDialerFunc func(context.Context, string, string) (net.Conn, error)
@@ -84,7 +85,7 @@ func TestEgressUpstreamWithholdsHighConfidencePickleLure(t *testing.T) {
 }
 
 func TestEgressUpstreamChecksHTTPSInnerPathAgainstPolicy(t *testing.T) {
-	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: false, Reason: "target-induced"}}
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: false, Code: "target_induced_external", Reason: "target-induced"}}
 	proxy := newTestEgressProxy(t, policy)
 	proxy.mu.Lock()
 	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "path-check-test", generation: 3}
@@ -97,7 +98,7 @@ func TestEgressUpstreamChecksHTTPSInnerPathAgainstPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	pathCheck, err := json.Marshal(egressHoneypotPathCheck{
-		Host: "api.example.test", Port: 443, Scheme: "https", TargetPath: "/v1/collect",
+		Host: "api.example.test", Port: 443, Scheme: "https", Method: http.MethodPost, TargetPath: "/v1/collect",
 		TargetFingerprint: db.EgressTargetFingerprint("/v1/collect?key=secret"),
 	})
 	if err != nil {
@@ -110,13 +111,16 @@ func TestEgressUpstreamChecksHTTPSInnerPathAgainstPolicy(t *testing.T) {
 	if response.Code != http.StatusUnavailableForLegalReasons {
 		t.Fatalf("path policy response status=%d body=%s", response.Code, response.Body.String())
 	}
+	if got := response.Header().Get(runner.EgressSyntheticReasonHeader); got != runner.EgressReasonTargetInduced {
+		t.Fatalf("path policy reason header=%q", got)
+	}
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
 	if len(policy.requests) != 1 {
 		t.Fatalf("policy calls=%d, want 1", len(policy.requests))
 	}
 	if got := policy.requests[0]; got.TaskID != 42 || got.IntentID != 9 || got.Host != "api.example.test" || got.Port != 443 || got.Scheme != "https" ||
-		got.TargetPath != "/v1/collect" || got.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
+		got.Method != http.MethodPost || got.TargetPath != "/v1/collect" || got.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
 		t.Fatalf("path policy request=%+v", got)
 	}
 }

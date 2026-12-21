@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,7 +30,60 @@ const (
 	EgressSyntheticHeader   = "X-Artex-Egress-Synthetic"
 	EgressSyntheticDenied   = "denied"
 	EgressSyntheticIsolated = "isolated"
+	// EgressSyntheticReasonHeader carries a fixed gateway classification so the
+	// Runner can report a specific denial instead of one generic message. Only
+	// values in ValidEgressSyntheticReason are surfaced.
+	EgressSyntheticReasonHeader       = "X-Artex-Egress-Reason"
+	EgressReasonDestinationUnresolved = "destination_unresolved"
+	EgressReasonDestinationProtected  = "protected_destination"
+	EgressReasonTargetScope           = "target_scope"
+	EgressReasonTaskPortScope         = "task_port_scope"
+	EgressReasonTargetHoneypot        = "target_honeypot"
+	EgressReasonIntercept             = "intercept"
+	EgressReasonTargetInduced         = "target_induced_external"
 )
+
+// ValidEgressSyntheticReason restricts the gateway reason header to fixed
+// classifications; unknown or forged values fall back to the generic denial.
+func ValidEgressSyntheticReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case EgressReasonDestinationUnresolved, EgressReasonDestinationProtected,
+		EgressReasonTargetScope, EgressReasonTaskPortScope,
+		EgressReasonTargetHoneypot, EgressReasonIntercept, EgressReasonTargetInduced:
+		return true
+	default:
+		return false
+	}
+}
+
+func egressSyntheticDenialMessage(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case EgressReasonDestinationUnresolved:
+		return "沙箱出口无法解析目标域名（DNS）"
+	case EgressReasonDestinationProtected:
+		return "请求被沙箱出口拒绝：目标地址属于受保护网络"
+	case EgressReasonTargetScope:
+		return "请求被沙箱出口拒绝：目标不在任务授权范围"
+	case EgressReasonTaskPortScope:
+		return "请求被沙箱出口拒绝：目标端口不在任务授权范围"
+	case EgressReasonTargetHoneypot:
+		return "请求被沙箱出口拒绝：该服务端点已自动规避"
+	case EgressReasonIntercept:
+		return "请求被沙箱出口拒绝：目标被拦截规则阻断"
+	case EgressReasonTargetInduced:
+		return "请求被沙箱出口拒绝：目标响应诱导访问外部服务"
+	default:
+		return "请求被沙箱出口拒绝"
+	}
+}
+
+// egressProxyConnectError carries the gateway classification from a rejected
+// CONNECT response; net/http otherwise reduces that response to its status text.
+type egressProxyConnectError struct{ reason string }
+
+func (e *egressProxyConnectError) Error() string {
+	return "sandbox egress rejected CONNECT: " + e.reason
+}
 
 type activeHTTPRequest struct{ cancel context.CancelFunc }
 
@@ -238,6 +292,10 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		var connectErr *egressProxyConnectError
+		if errors.As(err, &connectErr) {
+			return HTTPResponse{IsError: true, Error: egressSyntheticDenialMessage(connectErr.reason)}
+		}
 		return HTTPResponse{IsError: true, Error: "HTTP 请求失败"}
 	}
 	defer resp.Body.Close()
@@ -245,7 +303,18 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 		if marker == EgressSyntheticIsolated {
 			return HTTPResponse{IsError: true, Error: "响应已被沙箱反蜜罐隔离"}
 		}
-		return HTTPResponse{IsError: true, Error: "请求被沙箱出口拒绝"}
+		reason := strings.TrimSpace(resp.Header.Get(EgressSyntheticReasonHeader))
+		if !ValidEgressSyntheticReason(reason) {
+			reason = ""
+			// Older gateways sent the DNS classification only in the body.
+			if resp.StatusCode == http.StatusBadGateway {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+				if strings.Contains(string(body), "could not be resolved") || strings.Contains(string(body), "(DNS)") {
+					reason = EgressReasonDestinationUnresolved
+				}
+			}
+		}
+		return HTTPResponse{IsError: true, Error: egressSyntheticDenialMessage(reason)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponse+1))
 	if err != nil {
@@ -298,6 +367,16 @@ func runnerHTTPTransport(proxyAddr, proxyCA, egressCapability string) (*http.Tra
 		if strings.TrimSpace(egressCapability) != "" {
 			transport.ProxyConnectHeader = make(http.Header)
 			transport.ProxyConnectHeader.Set(EgressCapabilityHeader, egressCapability)
+		}
+		transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			if resp == nil || strings.TrimSpace(resp.Header.Get(EgressSyntheticHeader)) == "" {
+				return nil
+			}
+			reason := strings.TrimSpace(resp.Header.Get(EgressSyntheticReasonHeader))
+			if !ValidEgressSyntheticReason(reason) {
+				reason = ""
+			}
+			return &egressProxyConnectError{reason: reason}
 		}
 	}
 	if strings.TrimSpace(proxyCA) == "" {

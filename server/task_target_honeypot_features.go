@@ -230,8 +230,11 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 	}
 	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
 		probeProtocolMatches := left.ProbeApplicationProtocol == right.ProbeApplicationProtocol
-		requestContextMatches := probeProtocolMatches && (left.ApplicationRequestSent == nil && right.ApplicationRequestSent == nil ||
-			left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil && *left.ApplicationRequestSent == *right.ApplicationRequestSent)
+		// Legacy observations without ApplicationRequestSent stay usable for phase
+		// consistency checks, but an unknown request context must never corroborate
+		// a response fingerprint as if both sides shared a known context.
+		requestContextMatches := probeProtocolMatches && left.ApplicationRequestSent != nil && right.ApplicationRequestSent != nil &&
+			*left.ApplicationRequestSent == *right.ApplicationRequestSent
 		responsePhaseMatches := targetHoneypotTCPResponsePhaseMatches(left.ResponsePhase, right.ResponsePhase) &&
 			targetHoneypotTCPResponsePhaseConsistent(left.ResponsePhase, left.ApplicationRequestSent) &&
 			targetHoneypotTCPResponsePhaseConsistent(right.ResponsePhase, right.ApplicationRequestSent)

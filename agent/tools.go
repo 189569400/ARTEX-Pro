@@ -1304,6 +1304,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		if exists {
 			return 0, fmt.Errorf("该蜜罐风险记录已有验证意图，不重复派发")
 		}
+		candidates, err := t.ts.ListSuspectedTargetHoneypots(1000)
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐候选项分级读取失败：%w", err)
+		}
+		for _, candidate := range candidates {
+			if candidate.RiskID == it.TargetHoneypotRiskID && !candidate.AutoVerify {
+				return 0, fmt.Errorf("该蜜罐线索当前为低置信待观察候选（auto_verify=false），不自动派发核验；请保持待观察或等待新的独立证据")
+			}
+		}
 	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
@@ -1483,7 +1492,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}
 	return writeTool("report_finding", description, obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
-		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"vuln_family":    str("可选：规范化漏洞家族；建议使用 unauthorized_access/default_credentials/rce/file_read/info_disclosure/idor 等稳定值，便于同端点同根因合并"),
+		"root_cause_key": str("可选：同一端点区分不同根因的稳定短键；相同端点、家族和根因的重复上报会合并到主发现"),
+		"intent_id":      idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"target_endpoint": obj(map[string]any{
 			"asset_id": idp("受影响服务的资产 id，必须包含在 asset_ids 中"),
 			"port":     intp("受影响服务端口"),
@@ -1498,6 +1509,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			VulnFamily                                   string                    `json:"vuln_family"`
+			RootCauseKey                                 string                    `json:"root_cause_key"`
 			Counterevidence                              string                    `json:"counterevidence"`
 			IntentID                                     json.RawMessage           `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage         `json:"asset_ids"`
@@ -1530,7 +1543,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, VulnFamily: a.VulnFamily, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1547,7 +1560,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
-			t.notifyFinding(iid, a.Summary)
+			summary := a.Summary
+			if recorded.Merged {
+				summary = fmt.Sprintf("%s主发现节点 #%d：%s", DuplicateFindingNoticePrefix, recorded.NodeID, a.Summary)
+			}
+			t.notifyFinding(iid, summary)
 		} else if t.notify != nil {
 			t.notify()
 		}
@@ -1569,8 +1586,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
 			}
 		}
+		if recorded.Merged {
+			result.EvidenceNote = fmt.Sprintf("该报告已由其它子agent上报过（主发现节点 #%d）；已合并证据，请勿重复上报。", recorded.NodeID)
+		}
 		raw, _ := json.Marshal(result)
-		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
+		prefix := "finding recorded"
+		if recorded.Merged {
+			prefix = "finding merged"
+		}
+		return actool.Text(fmt.Sprintf("%s: %d\n%s", prefix, recorded.NodeID, raw)), nil
 	})
 }
 
