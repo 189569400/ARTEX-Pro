@@ -72,6 +72,7 @@ type Task struct {
 	notify               chan struct{}
 	portScopeMu          sync.Mutex
 	lifecycleMu          sync.RWMutex
+	startupPauseFailedAt time.Time
 	llmMu                sync.RWMutex
 	runWindowMu          sync.RWMutex
 	integrityInProgress  atomic.Int32
@@ -90,6 +91,8 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
+	startupPauseFailedAt time.Time
+
 	TokenPauseKind string
 	TokenLimit     int64
 
@@ -121,6 +124,8 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
+		startupPauseFailedAt: t.startupPauseFailedAt,
+
 		TokenPauseKind: t.TokenPauseKind,
 		TokenLimit:     t.TokenLimit,
 
@@ -156,6 +161,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.Status = state.Status
 	t.Paused = state.Paused
 	t.SandboxError = state.SandboxError
+	t.startupPauseFailedAt = state.startupPauseFailedAt
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode

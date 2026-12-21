@@ -160,6 +160,7 @@ type Server struct {
 	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
 	workerCommandRunner agent.WorkerCommandRunner
 	taskRunners         atomic.Pointer[taskRunnerSnapshot]
+	startupPauseBusy    atomic.Bool
 	systemMonitor       atomic.Pointer[systemMonitorSample]
 	systemWorkspace     atomic.Pointer[systemWorkspaceSample]
 	taskBoundMu         sync.Mutex
@@ -580,7 +581,7 @@ func (s *Server) restoreTaskRuntimes() {
 					"任务在服务重启后仍处于等待队列，沙箱保持冻结直到获得运行槽")
 			}
 			s.engine.Pause(t.ID, cause)
-			if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+			if err := s.pauseTaskSandboxWithOrigin(context.Background(), t, true); err != nil {
 				log.Printf("[task] task %s startup pause could not freeze sandbox: %v", t.ID, err)
 			}
 		}
@@ -4194,6 +4195,7 @@ func (s *Server) collectSandboxMetrics() {
 	if !s.observeTaskRunners(metrics, time.Now()) {
 		return
 	}
+	s.checkStartupPauses(s.taskRunnerSnapshotAt(time.Now()))
 	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
 	for _, metric := range metrics.Tasks {
 		inputs = append(inputs, db.TaskSandboxMetricInput{

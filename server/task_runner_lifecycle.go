@@ -332,6 +332,10 @@ func (s *Server) pauseTaskRunner(ctx context.Context, taskID int64) error {
 }
 
 func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
+	return s.pauseTaskSandboxWithOrigin(ctx, task, false)
+}
+
+func (s *Server) pauseTaskSandboxWithOrigin(ctx context.Context, task *Task, startup bool) error {
 	if task == nil {
 		return nil
 	}
@@ -359,7 +363,9 @@ func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
 	if err == nil {
 		err = s.confirmTaskRunnerPause(ctx, taskID, task)
 	}
-	setTaskSandboxError(task, err)
+	// 缺少暂停控制能力是配置错误，看到冻结容器也不能替代控制能力。
+	_, canPause := s.workerCommandRunner.(agent.TaskCommandPauser)
+	recordTaskSandboxResult(task, err, startup && canPause)
 	return err
 }
 
@@ -456,15 +462,77 @@ func (s *Server) refreshTaskRunnerSnapshot(parent context.Context) (*taskRunnerS
 }
 
 func setTaskSandboxError(task *Task, err error) {
+	recordTaskSandboxResult(task, err, false)
+}
+
+func recordTaskSandboxResult(task *Task, err error, startup bool) {
 	if task == nil {
 		return
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
+		// 后续控制操作即便报出相同错误，也不能被启动时的冻结复核覆盖。
+		state.startupPauseFailedAt = time.Time{}
+		state.SandboxError = ""
 		if err != nil {
 			state.SandboxError = err.Error()
-		} else {
-			state.SandboxError = ""
+			if startup {
+				state.startupPauseFailedAt = time.Now()
+			}
 		}
+	})
+}
+
+// 只复用定时采集的冻结证据，不重发暂停命令，也不重复中断报告或触发通知。
+func (s *Server) checkStartupPauses(snapshot *taskRunnerSnapshot) {
+	if snapshot == nil || snapshot.partial != nil || len(snapshot.active) == 0 ||
+		snapshot.metrics.ActiveRunners != len(snapshot.active) || s.engine == nil {
+		return
+	}
+	if !s.startupPauseBusy.CompareAndSwap(false, true) {
+		return
+	}
+	if !s.goBackground(func() {
+		defer s.startupPauseBusy.Store(false)
+		for id, metric := range snapshot.active {
+			if s.taskRunners.Load() != snapshot {
+				return
+			}
+			if !taskRunnerFrozen(metric) {
+				continue
+			}
+			task, ok := s.m.Task(strconv.FormatInt(id, 10))
+			if !ok || task.lifecycleSnapshot().startupPauseFailedAt.IsZero() {
+				continue
+			}
+			s.confirmStartupPause(task, snapshot)
+		}
+	}) {
+		s.startupPauseBusy.Store(false)
+	}
+}
+
+func (s *Server) confirmStartupPause(task *Task, snapshot *taskRunnerSnapshot) {
+	// 控制操作优先，锁忙时等待下一轮采样。
+	if !s.concMu.TryLock() {
+		return
+	}
+	defer s.concMu.Unlock()
+	current, ok := s.m.Task(task.ID)
+	if !ok || current != task || s.engine.IsDeleting(task.ID) || !s.engine.IsPaused(task.ID) {
+		return
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		if state.startupPauseFailedAt.IsZero() || state.SandboxError == "" ||
+			(!state.Paused && !state.Queued) || isTerminalStatus(state.Status) || db.IsTaskStopState(state.Status) ||
+			task.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(task.ID) {
+			return
+		}
+		// 排队等待期间可能收到缺项、更新或互相矛盾的采样，旧证据不能再用于清错。
+		if !snapshot.metrics.CollectedAt.After(state.startupPauseFailedAt) || s.taskRunnerSnapshotAt(time.Now()) != snapshot {
+			return
+		}
+		state.SandboxError = ""
+		state.startupPauseFailedAt = time.Time{}
 	})
 }
 
