@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"time"
 )
@@ -19,10 +20,35 @@ type TaskTargetHoneypotPlannerCandidate struct {
 	Signal                  string `json:"signal"`
 	Confidence              string `json:"confidence"`
 	NeedsDirectProbe        bool   `json:"needs_direct_probe"`
+	AutoVerify              bool   `json:"auto_verify"`
+	Assessment              string `json:"assessment,omitempty"`
+	AssessmentConfidence    string `json:"assessment_confidence,omitempty"`
+	AssessmentState         string `json:"assessment_state,omitempty"`
 	IntentID                *int64 `json:"intent_id,omitempty"`
 	VerificationIntentID    *int64 `json:"verification_intent_id,omitempty"`
 	VerificationIntentState string `json:"verification_intent_state,omitempty"`
 	VerificationAttempts    int    `json:"verification_attempts"`
+}
+
+// taskTargetHoneypotAutoVerify limits automatic offline verification to
+// candidates with meaningful independent signal. Low-confidence raw service
+// observations wait for stronger evidence instead of consuming a verification
+// round. The same eligibility is exposed to Planner as auto_verify.
+func taskTargetHoneypotAutoVerify(signal, assessment, confidence, state string) bool {
+	if signal != "service_observation" {
+		return true
+	}
+	if state != TaskTargetHoneypotLLMAssessmentDisplayed {
+		return false
+	}
+	switch assessment {
+	case "needs_verification":
+		return true
+	case "suspected":
+		return confidence == "high"
+	default:
+		return false
+	}
 }
 
 type TaskTargetHoneypotVerificationEndpoint struct {
@@ -314,7 +340,8 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	rows, err := s.db.Query(fmt.Sprintf(`
 		SELECT risk.id, risk.asset_id, risk.target_port, risk.target_scheme,
 		       risk.source, risk.signal, risk.confidence, risk.intent_id,
-		       COALESCE(verifier.id,0), COALESCE(verifier.state,''), COALESCE(verifier.attempts,0)
+		       COALESCE(verifier.id,0), COALESCE(verifier.state,''), COALESCE(verifier.attempts,0),
+		       COALESCE(llm.assessment,''), COALESCE(llm.confidence,''), COALESCE(llm.state,'')
 	FROM task_target_honeypots risk
 	JOIN tasks task ON task.id=risk.task_id
 	 AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
@@ -325,6 +352,12 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	   AND node.payload->>'target_honeypot_risk_id'=risk.id::text
 	 ORDER BY node.id DESC LIMIT 1
 	) verifier ON true
+	LEFT JOIN LATERAL (
+	 SELECT assessment, confidence, state
+	 FROM task_target_honeypot_llm_assessments
+	 WHERE task_id=risk.task_id AND risk_id=risk.id
+	 ORDER BY created_at DESC, id DESC LIMIT 1
+	) llm ON true
 		WHERE %s
 	ORDER BY risk.updated_at DESC, risk.id DESC
 	LIMIT $%d`, where, len(args)), args...)
@@ -342,10 +375,12 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 			&candidate.RiskID, &candidate.AssetID, &candidate.Port, &candidate.Scheme,
 			&candidate.Source, &candidate.Signal, &candidate.Confidence, &intentID,
 			&verifierID, &candidate.VerificationIntentState, &candidate.VerificationAttempts,
+			&candidate.Assessment, &candidate.AssessmentConfidence, &candidate.AssessmentState,
 		); err != nil {
 			return nil, err
 		}
 		candidate.NeedsDirectProbe = true
+		candidate.AutoVerify = taskTargetHoneypotAutoVerify(candidate.Signal, candidate.Assessment, candidate.AssessmentConfidence, candidate.AssessmentState)
 		if intentID.Valid {
 			candidate.IntentID = &intentID.Int64
 		}
@@ -354,7 +389,11 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 		}
 		out = append(out, candidate)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].AutoVerify && !out[j].AutoVerify })
+	return out, nil
 }
 
 // TargetHoneypotVerificationAllowed binds a planner-created verifier to the

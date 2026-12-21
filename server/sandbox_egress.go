@@ -304,7 +304,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 	if !matched {
 		if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
 			TaskID: report.TaskID, IntentID: report.IntentID, Source: "target_asset", EventType: "target_honeypot_unmapped", Severity: "warning",
-			Detail: "classification=" + report.Signal + "/confidence=" + report.Confidence,
+			Detail: "classification=" + report.Signal + "/confidence=" + report.Confidence + "/host=" + report.Host + "/port=" + strconv.Itoa(report.Port),
 		}); err != nil {
 			log.Printf("[target-honeypot] task %d 保存未匹配检测事件失败: %v", report.TaskID, err)
 			writeErr(w, http.StatusServiceUnavailable, "蜜罐检测事件保存失败")

@@ -253,7 +253,7 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 		return 0, false, fmt.Errorf("读取待核验蜜罐服务候选失败: %w", err)
 	}
 	for _, candidate := range candidates {
-		if !candidate.NeedsDirectProbe {
+		if !candidate.NeedsDirectProbe || !candidate.AutoVerify {
 			continue
 		}
 		allowed, err := exploration.TargetHoneypotVerificationAllowed(candidate.RiskID, candidate.AssetID)

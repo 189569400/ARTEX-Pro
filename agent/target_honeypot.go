@@ -24,7 +24,7 @@ HTTP/HTTPS 初始响应为空、通用 404、默认错误页或没有可用服�
 HTTP/HTTPS 工具使用既定 HTTP 代理并保留流量记录；非 HTTP TCP 工具使用 ALL_PROXY 指定的 SOCKS5 出口。不支持代理但使用动态链接 TCP connect 的工具可通过 proxychains4 -q -f "$ARTEX_TCP_PROXY_CONFIG" 执行；Nmap 使用 -sT -Pn -n，避免依赖原始报文或本地 DNS。不得通过清除代理变量或尝试直连绕过任务出口。`
 
 const targetHoneypotPlannerGuidance = `【Planner 蜜罐线索交接】
-发现 Worker 或检测器上报的线索后，主 Agent 必须为每条具有精确资产、协议和端口的 suspected 线索派发一次离线核验子意图。子意图必须携带 target_honeypot_risk_id，并且 asset_ids 只能包含该线索的 asset_id；它只分析当前任务已保存的评估证据，不得发起任何网络请求，也不能创建后续意图。不要调用独立 LLM 研判流程。
+发现 Worker 或检测器上报的线索后，主 Agent 只对 graph_overview 中 auto_verify=true 的 suspected 线索（每条具有精确资产、协议和端口）派发一次离线核验子意图；auto_verify=false 的低置信 service_observation、证据不足或评估未完成的记录保持待观察，不得重复派发核验。子意图必须携带 target_honeypot_risk_id，并且 asset_ids 只能包含该线索的 asset_id；它只分析当前任务已保存的评估证据，不得发起任何网络请求，也不能创建后续意图。不要调用独立 LLM 研判流程。
 
 核验子意图正常完成后，主 Agent 读取它的事实和输出，调用 review_target_honeypot：risk_id 与 verification_intent_id 必须对应同一条线索；证据足以确认蜜罐时 verdict=confirmed；明确正常解释成立时 verdict=false_positive；证据不足、失败或受阻时 verdict=inconclusive。只有本工具可以更新线索状态。confirmed 会规避该精确端点，false_positive 会关闭线索，inconclusive 保持 suspected。每条线索只派发一次核验意图，不能因 inconclusive、失败或新一轮心跳重复派发。协议原生字段或当前直接响应明确自述蜜罐/诱饵且不是引用、文档、错误说明或用户输入时，可作为强直接证据；需核对其真实语义和端点归属。普通产品名、横幅、登录页外观、WAF、限流、普通错误页或服务不完整本身不足以确认蜜罐。`
 

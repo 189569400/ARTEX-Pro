@@ -784,7 +784,7 @@ func (s *AssetStore) MatchIntentTargetURL(taskID, intentID int64, rawURL string)
 		return 0, false, err
 	}
 	rows, err := s.db.Query(`
-	SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+	SELECT asset.id, asset.type, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
 	FROM tasks task
 	JOIN exploration_nodes intent
 	  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
@@ -799,11 +799,11 @@ func (s *AssetStore) MatchIntentTargetURL(taskID, intentID int64, rawURL string)
 	bestID, bestScore, bestCount := int64(0), 0, 0
 	for rows.Next() {
 		var assetID int64
-		var assetURL, domain, ip string
-		if err := rows.Scan(&assetID, &assetURL, &domain, &ip); err != nil {
+		var assetType, assetURL, domain, ip string
+		if err := rows.Scan(&assetID, &assetType, &assetURL, &domain, &ip); err != nil {
 			return 0, false, err
 		}
-		score := honeypotTargetMatchScore(target, assetURL, domain, ip)
+		score := honeypotTargetAssetScore(target, assetType, assetURL, domain, ip)
 		if score > bestScore {
 			bestID, bestScore, bestCount = assetID, score, 1
 		} else if score > 0 && score == bestScore {
@@ -828,7 +828,7 @@ func (s *AssetStore) MatchTaskTargetAuthority(taskID int64, rawURL string) (int6
 		return 0, false, err
 	}
 	rows, err := s.db.Query(`
-	SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+	SELECT asset.id, asset.type, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
 	FROM tasks task
 	JOIN assets asset ON task.id=ANY(asset.task_ids)
 	WHERE task.id=$1 AND task.deleted_at IS NULL`, taskID)
@@ -840,11 +840,11 @@ func (s *AssetStore) MatchTaskTargetAuthority(taskID int64, rawURL string) (int6
 	bestID, bestScore, bestCount := int64(0), 0, 0
 	for rows.Next() {
 		var assetID int64
-		var assetURL, domain, ip string
-		if err := rows.Scan(&assetID, &assetURL, &domain, &ip); err != nil {
+		var assetType, assetURL, domain, ip string
+		if err := rows.Scan(&assetID, &assetType, &assetURL, &domain, &ip); err != nil {
 			return 0, false, err
 		}
-		score := honeypotTargetMatchScore(target, assetURL, domain, ip)
+		score := honeypotTargetAssetScore(target, assetType, assetURL, domain, ip)
 		if score > bestScore {
 			bestID, bestScore, bestCount = assetID, score, 1
 		} else if score > 0 && score == bestScore {
@@ -889,6 +889,48 @@ func honeypotTargetHostPort(host, port string) string {
 		return "[" + host + "]"
 	}
 	return host
+}
+
+// honeypotTargetAssetScore ranks how specifically one task asset identifies the
+// observed origin: exact URL first, then a matching service origin, then the
+// host-level anchor (subdomain/IP), and only then generic same-origin endpoint or
+// domain rows. The type-aware ordering prevents an IP task's many endpoint rows
+// from tying with the host asset and losing attribution as "unmapped".
+func honeypotTargetAssetScore(target honeypotTargetURL, assetType, assetURL, domain, ip string) int {
+	assetType = strings.ToLower(strings.TrimSpace(assetType))
+	if asset, err := parseHoneypotTargetURL(assetURL); err == nil {
+		switch {
+		case asset.full == target.full:
+			return 6
+		case asset.origin == target.origin && assetType == "service":
+			return 5
+		case asset.origin == target.origin:
+			return 2
+		case asset.host == target.host:
+			return 1
+		}
+	}
+	best := 0
+	if host := normalizeHoneypotTargetHost(domain); host != "" && host == target.host {
+		switch assetType {
+		case "subdomain":
+			best = 4
+		case "root_domain":
+			best = 2
+		default:
+			best = 1
+		}
+	}
+	if host := normalizeHoneypotTargetHost(ip); host != "" && host == target.host {
+		score := 1
+		if assetType == "ip" {
+			score = 3
+		}
+		if score > best {
+			best = score
+		}
+	}
+	return best
 }
 
 func honeypotTargetMatchScore(target honeypotTargetURL, assetURL, domain, ip string) int {
