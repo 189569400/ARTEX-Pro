@@ -125,6 +125,100 @@ test("task list removes the active star and stops a paused task", async ({ page 
   expect(actions).toEqual(["stop"]);
 });
 
+test("task names identify the running and frozen sandboxes counted in the header", async ({ page }) => {
+  const tasks = [
+    { ...task, name: "运行样本", runner_exists: true, runner_active: true },
+    {
+      ...task,
+      id: "72",
+      name: "冻结样本的长任务名称用于检查置顶图标和沙箱标记是否对齐",
+      pinned: true,
+      status: "paused",
+      honeypot_avoidance_enabled: true,
+      runner_exists: true,
+      runner_paused: true,
+    },
+    { ...task, id: "71", name: "仅启用隔离", honeypot_avoidance_enabled: true, runner_exists: false },
+    { ...task, id: "70", name: "释放样本", status: "stopped", runner_released: true },
+  ];
+  await page.route("**/api/tasks", (route) => route.fulfill({ json: { tasks, active: task.id } }));
+  await page.route("**/api/system-monitor", (route) => route.fulfill({ json: { sandbox_count: 2 } }));
+  await page.setViewportSize({ width: 1512, height: 900 });
+  await page.goto("/function/tasks");
+  const monitor = page.getByRole("group", { name: "系统监控" });
+  await expect(monitor).toContainText("沙箱 2");
+  await monitor.getByText("沙箱 2", { exact: true }).hover();
+  await expect(page.getByRole("tooltip")).toContainText("占用沙箱");
+  const nameCell = (name: string) => page.getByRole("cell").filter({ has: page.getByRole("link", { name }) });
+  const running = nameCell("运行样本").getByText("沙箱运行中", { exact: true });
+  const frozen = nameCell("冻结样本").getByText("沙箱已冻结", { exact: true });
+  await expect(running).toBeInViewport();
+  await expect(frozen).toBeInViewport();
+  const [activeBadge, frozenBadge, name] = await Promise.all([
+    running.boundingBox(),
+    frozen.boundingBox(),
+    nameCell("冻结样本").getByRole("link").boundingBox(),
+  ]);
+  if (!activeBadge || !frozenBadge || !name) throw new Error("Missing task name or sandbox badge");
+  expect(Math.abs(activeBadge.x - frozenBadge.x)).toBeLessThanOrEqual(1);
+  expect(name.x + name.width).toBeLessThan(frozenBadge.x);
+  expect(Math.abs(name.y + name.height / 2 - (frozenBadge.y + frozenBadge.height / 2))).toBeLessThanOrEqual(1);
+  await expect(nameCell("仅启用隔离").getByRole("img", { name: "已启用沙箱隔离与蜜罐识别" })).toBeVisible();
+  await expect(nameCell("仅启用隔离").getByText(/沙箱/)).toHaveCount(0);
+  await expect(nameCell("释放样本").getByText(/沙箱/)).toHaveCount(0);
+  const toggle = page.getByRole("button", { name: "占用沙箱", exact: true });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("2/4 条", { exact: true })).toBeVisible();
+  await expect(nameCell("仅启用隔离")).toHaveCount(0);
+  const search = page.getByPlaceholder("搜索描述 / 目标 / ID");
+  await search.fill("冻结样本");
+  await expect(frozen).toBeVisible();
+  await expect(running).toHaveCount(0);
+  await search.clear();
+  await toggle.click();
+  await expect(page.getByText("4/4 条", { exact: true })).toBeVisible();
+});
+
+test("sandbox filter respects explicit absence and release over older runner flags", async ({ page }) => {
+  const tasks = [
+    { ...task, name: "旧版运行记录", runner_active: true },
+    { ...task, id: "72", name: "旧版冻结记录", status: "paused", runner_paused: true },
+    { ...task, id: "71", name: "容器不存在", runner_exists: false, runner_active: true },
+    { ...task, id: "70", name: "已确认释放", runner_released: true, runner_active: true },
+  ];
+  await page.route("**/api/tasks", (route) => route.fulfill({ json: { tasks, active: task.id } }));
+  await page.goto("/function/tasks");
+  await expect(page.getByText("4/4 条", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "占用沙箱", exact: true }).click();
+  await expect(page.getByText("2/4 条", { exact: true })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: "旧版运行记录" })).toContainText("沙箱运行中");
+  await expect(page.getByRole("row").filter({ hasText: "旧版冻结记录" })).toContainText("沙箱已冻结");
+});
+
+test("sandbox filter finds a retained container across pages and follows release", async ({ page }) => {
+  const others = Array.from({ length: 20 }, (_, i) => ({ ...task, id: String(i + 2), name: `任务 ${i + 2}` }));
+  let released = false;
+  await page.route("**/api/tasks", (route) => {
+    const retained = { ...task, id: "1", name: "待确认样本", runner_exists: !released, runner_released: released };
+    return route.fulfill({ json: { tasks: [...others, retained] } });
+  });
+  await page.route("**/api/tasks/1/control", (route) => {
+    expect(route.request().postDataJSON().action).toBe("stop");
+    released = true;
+    return route.fulfill({ json: { id: "1", status: "stopped" } });
+  });
+  await page.goto("/function/tasks");
+  await page.getByRole("button", { name: "下一页" }).click();
+  await page.getByRole("button", { name: "占用沙箱", exact: true }).click();
+  await expect(page.getByText("1/21 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("沙箱待确认", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "停止任务 #1", exact: true }).click();
+  await page.getByRole("button", { name: "确认停止", exact: true }).click();
+  await expect(page.getByText("0/21 条", { exact: true })).toBeVisible();
+  await expect(page.getByText("沙箱待确认", { exact: true })).toHaveCount(0);
+});
+
 test("paused task and frozen sandbox badges stay aligned in the detail toolbar", async ({ page }) => {
   const paused = { ...task, status: "paused", paused: true, runner_exists: true, runner_paused: true };
   await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: paused }));

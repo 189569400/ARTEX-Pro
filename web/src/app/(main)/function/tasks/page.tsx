@@ -21,6 +21,7 @@ import {
   ArrowDownIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
+  BoxIcon,
   ChevronRightIcon,
   EyeIcon,
   FilePenLineIcon,
@@ -312,6 +313,14 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
   return -compareTaskIDs(left.id, right.id);
 }
 
+// 隔离开关只表示配置。旧接口可能只返回运行或冻结标记。
+function taskSandboxState(task: Task) {
+  if (task.runner_released || !(task.runner_exists ?? (task.runner_active || task.runner_paused))) return null;
+  if (task.runner_paused) return "frozen";
+  if (task.runner_active) return "active";
+  return "unknown";
+}
+
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
@@ -320,6 +329,7 @@ export default function TasksPage() {
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [sandboxOnly, setSandboxOnly] = React.useState(false);
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
@@ -366,6 +376,7 @@ export default function TasksPage() {
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
+      if (sandboxOnly && !taskSandboxState(t)) return false;
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
@@ -383,7 +394,7 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [tasks, query, statusFilter, categoryFilter, sandboxOnly]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
   const ordered = React.useMemo(() => {
@@ -401,10 +412,10 @@ export default function TasksPage() {
   );
 
   // reset to page 1 whenever filters or ordering change
-  // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: filters and ordering intentionally reset pagination.
   React.useEffect(() => {
     setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
+  }, [query, statusFilter, categoryFilter, sandboxOnly, sortField, sortDirection]);
 
   const paginated = React.useMemo(
     () => ordered.slice((page - 1) * pageSize, page * pageSize),
@@ -867,6 +878,16 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              <Button
+                type="button"
+                variant={sandboxOnly ? "default" : "outline"}
+                aria-pressed={sandboxOnly}
+                title="仅显示仍占用沙箱的任务，包含已冻结的容器"
+                onClick={() => setSandboxOnly((current) => !current)}
+              >
+                <BoxIcon aria-hidden="true" />
+                占用沙箱
+              </Button>
               <span className="text-muted-foreground text-xs tabular-nums">
                 {filtered.length}/{tasks.length} 条
               </span>
@@ -1185,6 +1206,41 @@ function ConcurrencySettingsDialog() {
   );
 }
 
+const SANDBOX_BADGES = {
+  active: {
+    label: "沙箱运行中",
+    hint: "任务沙箱容器正在运行",
+    color: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  },
+  frozen: {
+    label: "沙箱已冻结",
+    hint: "任务沙箱容器仍保留，进程已冻结",
+    color: "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  },
+  unknown: {
+    label: "沙箱待确认",
+    hint: "任务沙箱容器仍存在，运行或冻结状态暂未确认",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+};
+
+function TaskSandboxBadge({ task }: { task: Task }) {
+  const state = taskSandboxState(task);
+  if (!state) return null;
+  const badge = SANDBOX_BADGES[state];
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge variant="outline" className={cn("ml-auto rounded-md px-1.5", badge.color)}>
+          <BoxIcon aria-hidden="true" />
+          {badge.label}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent>{badge.hint}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 // TaskRow renders one row of the task table. Memoized so the per-second 运行时长 tick and
 // the POLL_MS list refresh only re-render the rows whose data actually moved — a table page
 // is 20 rows × (StatusBadge + Link + a Radix AlertDialog tree), far too heavy to rebuild
@@ -1240,6 +1296,7 @@ const TaskRow = React.memo(function TaskRow({
           )}
           <TaskNameEditor task={task} onRename={onRename} />
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
+          <TaskSandboxBadge task={task} />
         </div>
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
@@ -1269,15 +1326,6 @@ const TaskRow = React.memo(function TaskRow({
             dot
           />
         </span>
-        {task.runner_paused && (
-          <Badge
-            variant="outline"
-            className="ml-1 text-muted-foreground"
-            title="沙箱容器保留，进程已冻结；恢复任务后继续运行"
-          >
-            沙箱已冻结
-          </Badge>
-        )}
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">

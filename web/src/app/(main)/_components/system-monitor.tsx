@@ -65,7 +65,12 @@ export function SystemMonitor() {
       hint: "公共工作空间与全部任务工作目录的磁盘占用，流量库和归档包另存",
       Icon: HardDriveIcon,
     },
-    { label: "沙箱", value: sandboxes ?? "—", hint: "当前实例所有任务的活动沙箱总数", Icon: BoxIcon },
+    {
+      label: "沙箱",
+      value: sandboxes ?? "—",
+      hint: "包含已冻结的沙箱。可在任务列表点击「占用沙箱」查看对应任务。",
+      Icon: BoxIcon,
+    },
   ];
 
   const values = metrics.map(({ label, value, hint, Icon }) => (
