@@ -1591,11 +1591,9 @@ type TaskListMetrics struct {
 	IncompleteFindingReports int
 }
 
-// TaskListMetricsAll returns list aggregates for every live task in one query.
-// The lateral lookups use per-task/per-exploration indexes instead of grouping
-// the complete usage and activity histories on every poll.
-func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
-	rows, err := d.Query(`
+// The lateral lookups use per-task/per-exploration indexes for both the list
+// and a single task. Keep the filters and ledger totals identical in both views.
+var taskListMetricsSQL = `
 		SELECT task.exploration_id,
 		       COALESCE(token_metrics.input_tokens,0),
 		       COALESCE(token_metrics.output_tokens,0),
@@ -1652,31 +1650,50 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 			WHERE f.task_id=task.id AND ` + findingTargetHoneypotNotSuppressedSQL + `
 		) finding_metrics ON true
-		WHERE task.deleted_at IS NULL`)
+		WHERE task.deleted_at IS NULL`
+
+func scanTaskListMetrics(row interface{ Scan(...any) error }) (int64, TaskListMetrics, error) {
+	var explorationID int64
+	var metrics TaskListMetrics
+	err := row.Scan(
+		&explorationID,
+		&metrics.Tokens.InputTokens,
+		&metrics.Tokens.OutputTokens,
+		&metrics.Tokens.CacheReadTokens,
+		&metrics.Tokens.CacheWriteTokens,
+		&metrics.LastActivity,
+		&metrics.Goals.Total,
+		&metrics.Goals.Met,
+		&metrics.RunningIntents,
+		&metrics.Findings.Critical,
+		&metrics.Findings.High,
+		&metrics.Findings.Medium,
+		&metrics.Findings.Low,
+		&metrics.IncompleteFindingReports,
+	)
+	if err != nil {
+		return 0, TaskListMetrics{}, err
+	}
+	return explorationID, metrics, nil
+}
+
+// TaskListMetricsForTask restricts the outer query before aggregating its history.
+func (d *DB) TaskListMetricsForTask(taskID int64) (TaskListMetrics, error) {
+	_, metrics, err := scanTaskListMetrics(d.QueryRow(taskListMetricsSQL+" AND task.id=$1", taskID))
+	return metrics, err
+}
+
+// TaskListMetricsAll returns list aggregates for every live task in one query.
+func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
+	rows, err := d.Query(taskListMetricsSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[int64]TaskListMetrics{}
 	for rows.Next() {
-		var explorationID int64
-		var metrics TaskListMetrics
-		if err := rows.Scan(
-			&explorationID,
-			&metrics.Tokens.InputTokens,
-			&metrics.Tokens.OutputTokens,
-			&metrics.Tokens.CacheReadTokens,
-			&metrics.Tokens.CacheWriteTokens,
-			&metrics.LastActivity,
-			&metrics.Goals.Total,
-			&metrics.Goals.Met,
-			&metrics.RunningIntents,
-			&metrics.Findings.Critical,
-			&metrics.Findings.High,
-			&metrics.Findings.Medium,
-			&metrics.Findings.Low,
-			&metrics.IncompleteFindingReports,
-		); err != nil {
+		explorationID, metrics, err := scanTaskListMetrics(rows)
+		if err != nil {
 			return nil, err
 		}
 		out[explorationID] = metrics

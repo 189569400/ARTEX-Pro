@@ -1431,28 +1431,28 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric, hasMetrics := metrics[t.ExpID]
-		if metricsErr == nil && hasMetrics && dto.Status == "paused" && dto.RunWindowStatus == "closed" {
+		if metricsErr == nil && hasMetrics {
 			setPausedTaskReportStatus(&dto, metric.IncompleteFindingReports)
 		}
-		dto.Tokens = tokenTotalDTO(metric.Tokens)
-		// prefer the live in-memory heartbeat (fresher) and fall back to the
-		// persisted max activity time (survives restarts) for run-duration display.
-		dto.LastActivity = metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
-			dto.LastActivity = live
-		}
-		dto.GoalsTotal = metric.Goals.Total
-		dto.GoalsMet = metric.Goals.Met
-		dto.InFlight = metric.RunningIntents
-		dto.Findings = FindingSeverityDTO{
-			Critical: metric.Findings.Critical,
-			High:     metric.Findings.High,
-			Medium:   metric.Findings.Medium,
-			Low:      metric.Findings.Low,
-		}
+		s.applyTaskMetrics(&dto, metric)
 		dtos = append(dtos, dto)
 	}
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
+}
+
+func (s *Server) applyTaskMetrics(dto *TaskDTO, metric db.TaskListMetrics) {
+	dto.Tokens = tokenTotalDTO(metric.Tokens)
+	// A heartbeat can be newer than persisted activity, which survives restarts.
+	dto.LastActivity = max(metric.LastActivity, s.engine.LastActivity(dto.ID))
+	dto.GoalsTotal = metric.Goals.Total
+	dto.GoalsMet = metric.Goals.Met
+	dto.InFlight = metric.RunningIntents
+	dto.Findings = FindingSeverityDTO{
+		Critical: metric.Findings.Critical,
+		High:     metric.Findings.High,
+		Medium:   metric.Findings.Medium,
+		Low:      metric.Findings.Low,
+	}
 }
 
 func setPausedTaskReportStatus(dto *TaskDTO, incompleteReports int) {
@@ -2296,19 +2296,28 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	s.applyTaskRunnerLifecycle(&dto, t, time.Now())
-	if _, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-		if pg := s.m.PG(); pg != nil {
+	pg := s.m.PG()
+	var metric db.TaskListMetrics
+	taskID, metricsErr := strconv.ParseInt(t.ID, 10, 64)
+	if metricsErr == nil && pg != nil {
+		metric, metricsErr = pg.TaskListMetricsForTask(taskID)
+		if metricsErr != nil {
+			// An unrelated aggregate failure must not hide the task's token ledger.
+			log.Printf("[tasks] metrics task=%s: %v", t.ID, metricsErr)
 			usage, usageErr := pg.TaskLLMTokenUsage(t.ID)
 			if usageErr != nil {
 				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
 			} else {
-				dto.Tokens = tokenTotalDTO(usage)
+				metric.Tokens = usage
 			}
 		}
 	}
+	s.applyTaskMetrics(&dto, metric)
 	s.fillWindowDrainState(&dto, t)
-	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
-		incompleteReports, err := s.m.PG().IncompleteFindingReportsForExploration(t.ExpID)
+	if metricsErr == nil {
+		setPausedTaskReportStatus(&dto, metric.IncompleteFindingReports)
+	} else if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
+		incompleteReports, err := pg.IncompleteFindingReportsForExploration(t.ExpID)
 		if err != nil {
 			log.Printf("[tasks] report status task=%s: %v", t.ID, err)
 		} else {
