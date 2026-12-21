@@ -115,20 +115,31 @@ func scanTaskSecurityEvent(sc interface{ Scan(...any) error }, extra ...any) (*T
 }
 
 func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
-	if event == nil || (event.Source != "sandbox_egress" && event.Source != "task_egress") || event.EventType != "sandbox_egress_denied" {
+	if event == nil || (event.Source != "sandbox_egress" && event.Source != "task_egress") {
+		return
+	}
+	unresolved := event.EventType == "destination_unresolved"
+	if unresolved {
+		event.Category = event.EventType
+		event.Reason = "无法解析目标域名"
+	} else if event.EventType != "sandbox_egress_denied" {
 		return
 	}
 	ruleID := ""
 	event.Occurrence = 1
 	for _, field := range strings.Split(event.Detail, "/") {
 		key, value, ok := strings.Cut(field, "=")
-		if !ok {
+		if !ok || (unresolved && key != "host" && key != "port") {
 			continue
 		}
 		switch key {
 		case "category":
-			if value == "task_port_scope" {
+			switch value {
+			case "task_port_scope":
 				event.Reason = "目标端口不在任务授权范围"
+				value = "scope"
+			case "target_scope":
+				event.Reason = "目标不在任务授权范围"
 				value = "scope"
 			}
 			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "target_induced_external" || value == "honeypot_rule" {
@@ -607,7 +618,9 @@ func (d *DB) TaskSecurityEventPage(taskID int64, offset, limit int, environmentO
 			(source='sandbox_egress' AND strpos('沙箱出口', %[1]s) > 0) OR
 			(source='task_egress' AND strpos('任务出口', %[1]s) > 0) OR
 			strpos(lower(CASE
-					WHEN strpos(detail, 'category=task_port_scope') > 0 THEN '目标端口不在任务授权范围 未命中任务授权范围'
+				WHEN event_type='destination_unresolved' AND source IN ('sandbox_egress','task_egress') THEN 'DNS 解析失败 无法解析目标域名'
+				WHEN strpos(detail, 'category=task_port_scope') > 0 THEN '目标端口不在任务授权范围 未命中任务授权范围'
+				WHEN strpos(detail, 'category=target_scope') > 0 THEN '目标不在任务授权范围'
 				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'

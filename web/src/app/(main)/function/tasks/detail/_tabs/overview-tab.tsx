@@ -175,13 +175,20 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   honeypot_rule: "命中蜜罐捕获特征",
   public_service_collection: "已阻断公开服务身份信息采集",
   target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",
-	target_induced_external: "已阻止蜜罐目标诱导外连",
+  target_induced_external: "已阻止蜜罐目标诱导外连",
 };
+
+function isEgressError(event: TaskSecurityEvent): boolean {
+  return (
+    (event.source === "sandbox_egress" || event.source === "task_egress") &&
+    (event.event_type === "sandbox_egress_denied" || event.event_type === "destination_unresolved")
+  );
+}
 
 function securityEventTitle(event: TaskSecurityEvent): string {
   if (isTargetHoneypotAvoidanceEvent(event)) return "蜜罐目标已规避";
-  if ((event.source === "sandbox_egress" || event.source === "task_egress") && event.event_type === "sandbox_egress_denied") {
-    return "网络出口访问被拒绝";
+  if (isEgressError(event)) {
+    return event.event_type === "destination_unresolved" ? "DNS 解析失败" : "网络出口访问被拒绝";
   }
   return event.event_type;
 }
@@ -193,7 +200,7 @@ function securityEventSourceLabel(source: string): string {
 }
 
 function securityEventDetail(event: TaskSecurityEvent): string {
-  if ((event.source !== "sandbox_egress" && event.source !== "task_egress") || event.event_type !== "sandbox_egress_denied") {
+  if (!isEgressError(event)) {
     return event.detail ?? "";
   }
 

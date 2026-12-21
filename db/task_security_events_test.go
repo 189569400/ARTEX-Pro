@@ -66,6 +66,65 @@ func TestPopulateTaskEgressEventFieldsForTaskPortScope(t *testing.T) {
 	}
 }
 
+func TestPopulateTaskEgressEventFieldsForTargetScope(t *testing.T) {
+	scope := &TaskSecurityEvent{
+		Source: "sandbox_egress", EventType: "sandbox_egress_denied",
+		Detail: "category=target_scope/host=172.29.205.10/port=80",
+	}
+	populateSandboxEgressEventFields(scope)
+	if scope.Category != "scope" || scope.Reason != "目标不在任务授权范围" || scope.TargetHost != "172.29.205.10" || scope.TargetPort != 80 {
+		t.Fatalf("parsed target scope denial = %+v", scope)
+	}
+}
+
+func TestDNSEventShowsOnlyHostAndPort(t *testing.T) {
+	event := &TaskSecurityEvent{
+		Source: "sandbox_egress", EventType: "destination_unresolved",
+		Detail: "category=target_scope/host=fixture.invalid/port=443/path_b64=L2ZpeHR1cmU",
+	}
+	populateSandboxEgressEventFields(event)
+	if event.Category != "destination_unresolved" || event.Reason != "无法解析目标域名" ||
+		event.TargetHost != "fixture.invalid" || event.TargetPort != 443 || event.TargetPath != "" {
+		t.Fatal("unexpected DNS event detail or policy label")
+	}
+}
+
+func TestDNSEventSearchSeparatesAuthorizationFailures(t *testing.T) {
+	d, _, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("合成任务", "事件检索", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	for kind, category := range map[string]string{"destination_unresolved": "destination_unresolved", "sandbox_egress_denied": "target_scope"} {
+		_, err := d.AppendTaskSecurityEvent(TaskSecurityEventInput{
+			TaskID: task.ID, Source: "sandbox_egress", EventType: kind, Severity: "warning",
+			Detail: "category=" + category + "/host=fixture.invalid/port=443",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for search, want := range map[string]string{
+		"dns": "destination_unresolved", "解析失败": "destination_unresolved", "无法解析目标域名": "destination_unresolved",
+		"目标不在任务授权范围": "sandbox_egress_denied", "网络出口访问被拒绝": "sandbox_egress_denied",
+	} {
+		events, total, err := d.ListTaskSecurityEventsSearchPage(task.ID, 0, 10, true, search)
+		if err != nil || total != 1 || len(events) != 1 || events[0].EventType != want || events[0].TargetPort != 443 {
+			t.Fatalf("search %q: total=%d, err=%v", search, total, err)
+		}
+	}
+}
+
 func TestSanitizeEgressTargetPath(t *testing.T) {
 	tests := []struct {
 		name  string

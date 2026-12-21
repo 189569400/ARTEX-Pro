@@ -211,7 +211,8 @@ export interface TaskTargetHoneypot {
     | "operator_review"
     | "automatic_verified"
     | "legacy_containment"
-    | "llm_confirmed";
+    | "llm_confirmed"
+    | "llm_high_confidence";
   block_rule_id?: number;
   created_at: string;
   updated_at: string;
