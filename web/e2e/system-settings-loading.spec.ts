@@ -53,6 +53,47 @@ test("系统配置等待接口响应时不显示默认开关值", async ({ page 
   expect(settingsRequests).toBe(1);
 });
 
+test("无新增发现提醒默认关闭，保存和刷新后保持选择", async ({ page }) => {
+  const settings: Record<string, unknown> = {};
+  const writes: unknown[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/settings") {
+      if (request.method() === "PUT") {
+        const patch = request.postDataJSON();
+        writes.push(patch);
+        Object.assign(settings, patch);
+      }
+      await route.fulfill({ json: settings });
+      return;
+    }
+    await route.fulfill({ json: path === "/api/intercept/pending" ? [] : {} });
+  });
+  await page.goto("/system/settings?section=agent");
+  const minutes = page.getByLabel("提醒窗口（分钟）");
+  const pause = page.getByRole("switch", { name: "提醒时自动暂停任务并冻结沙箱" });
+  const save = page.getByRole("button", { name: "保存提醒设置" });
+  await expect(minutes).toHaveValue("0");
+  await expect(pause).toBeDisabled();
+  await minutes.fill("-1");
+  await expect(save).toBeDisabled();
+  await minutes.fill("30");
+  await expect(pause).not.toBeChecked();
+  await pause.click();
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toEqual({ low_yield_minutes: 30, low_yield_auto_pause: true });
+  await page.reload();
+  await expect(minutes).toHaveValue("30");
+  await expect(pause).toBeChecked();
+  await minutes.fill("0");
+  await expect(pause).toBeDisabled();
+  await save.click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ low_yield_minutes: 0, low_yield_auto_pause: false });
+});
+
 async function mockSections(page: Page) {
   const writes: string[] = [];
   const providers: { id: string; name: string; configured: boolean }[] = [];

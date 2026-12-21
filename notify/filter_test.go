@@ -170,6 +170,13 @@ func TestMatchLLMErrorRequiresOptInAndRespectsTaskScope(t *testing.T) {
 	}
 }
 
+func TestMatchLowYieldAlertRespectsTaskScope(t *testing.T) {
+	ev := Snapshot{Kind: EventTaskLLMError, LLMErrorKind: LowYieldAlert, TaskID: 7}
+	if !Match(Filter{}, ev) || !Match(Filter{TaskIDs: []int64{7}}, ev) || Match(Filter{TaskIDs: []int64{8}}, ev) {
+		t.Fatal("无新增发现提醒应遵循任务范围")
+	}
+}
+
 func TestMatchTokenBudgetPauseNotifiesByDefaultAndRespectsTaskScope(t *testing.T) {
 	for _, kind := range []string{"token_limit_reached", "token_usage_unavailable", "token_budget_insufficient"} {
 		t.Run(kind, func(t *testing.T) {

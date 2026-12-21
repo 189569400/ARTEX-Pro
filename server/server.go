@@ -4007,7 +4007,29 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
+const settingLowYield = "low_yield"
+
+type lowYieldSettings struct {
+	Minutes   int  `json:"minutes"`
+	AutoPause bool `json:"auto_pause"`
+}
+
+func validLowYieldMinutes(n int) bool {
+	return n >= 0 && int64(n) <= int64((1<<63-1)/time.Minute)
+}
+
+func readLowYieldSettings(pg *db.DB) lowYieldSettings {
+	var cfg lowYieldSettings
+	raw, ok, err := pg.GetSetting(settingLowYield)
+	if err != nil || (ok && (json.Unmarshal([]byte(raw), &cfg) != nil || !validLowYieldMinutes(cfg.Minutes))) {
+		log.Print("[settings] 无法读取无新增发现提醒配置，本次检查已关闭")
+		return lowYieldSettings{}
+	}
+	return cfg
+}
+
 func (s *Server) settingsPayload() map[string]any {
+	lowYield := readLowYieldSettings(s.m.pg)
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	isolationEnabled := s.m.AntiHoneypotEnabled()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
@@ -4051,6 +4073,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		"low_yield_minutes":          lowYield.Minutes,
+		"low_yield_auto_pause":       lowYield.AutoPause,
 	}
 }
 
@@ -4249,9 +4273,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyBaseURL    *string                `json:"notify_public_base_url"`
 		NotifyDigestMins *int                   `json:"notify_digest_interval_min"`
 		SandboxProfile   *runner.SandboxProfile `json:"sandbox_profile"`
+		LowYieldMinutes  *int                   `json:"low_yield_minutes"`
+		LowYieldPause    *bool                  `json:"low_yield_auto_pause"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.LowYieldMinutes != nil && !validLowYieldMinutes(*req.LowYieldMinutes) {
+		writeErr(w, http.StatusBadRequest, "无新增发现的提醒窗口必须是有效的非负整数分钟数")
 		return
 	}
 	if req.SandboxProfile != nil {
@@ -4300,6 +4330,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
+	if req.LowYieldMinutes != nil || req.LowYieldPause != nil {
+		// Merge partial edits atomically. A full replacement also repairs an unreadable setting.
+		_, err := s.m.pg.ExecContext(r.Context(), `INSERT INTO settings(key, value)
+			VALUES ($1, jsonb_strip_nulls(jsonb_build_object('minutes', $2::bigint, 'auto_pause', $3::boolean))::text)
+			ON CONFLICT (key) DO UPDATE SET value=CASE
+				WHEN $2 IS NOT NULL AND $3 IS NOT NULL THEN EXCLUDED.value
+				ELSE (settings.value::jsonb || EXCLUDED.value::jsonb)::text
+			END, updated_at=now()`,
+			settingLowYield, req.LowYieldMinutes, req.LowYieldPause)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存无新增发现提醒配置失败")
+			return
+		}
+	}
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
 			writeErr(w, 500, err.Error())

@@ -1434,6 +1434,8 @@ export interface Settings {
   constraints_inject_worker?: boolean;
   // 默认开启，服务端保留已保存的选择。切换只影响之后启动的运行。
   noa_compaction?: boolean;
+  low_yield_minutes?: number;
+  low_yield_auto_pause?: boolean;
   // 总开关默认开启，显式关闭会保留。已有任务继续使用创建时保存的快照。
   honeypot_avoidance_enabled?: boolean;
   honeypot_avoidance_runner_available?: boolean;

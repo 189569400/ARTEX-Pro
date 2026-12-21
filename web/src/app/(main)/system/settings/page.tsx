@@ -5,6 +5,7 @@ import * as React from "react";
 import { useSearchParams } from "next/navigation";
 
 import {
+  BellIcon,
   CableIcon,
   ChevronRight,
   CpuIcon,
@@ -123,6 +124,9 @@ function RuntimeSettings({ section }: { section: SettingsSection["id"] }) {
   const [pythonDraft, setPythonDraft] = React.useState<string>();
   const [workersDraft, setWorkersDraft] = React.useState<string>();
   const [savingWorkers, setSavingWorkers] = React.useState(false);
+  const [yieldMinutesDraft, setYieldMinutesDraft] = React.useState<string>();
+  const [yieldPauseDraft, setYieldPauseDraft] = React.useState<boolean>();
+  const [savingYield, setSavingYield] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -137,6 +141,10 @@ function RuntimeSettings({ section }: { section: SettingsSection["id"] }) {
   const globalProxyInput = globalProxyDraft ?? snapshot?.global_proxy ?? "";
   const pyInterp = pythonDraft ?? snapshot?.python_interpreter ?? "";
   const workers = workersDraft ?? String(snapshot?.workers ?? 3);
+  const yieldMinutes = yieldMinutesDraft ?? String(snapshot?.low_yield_minutes ?? 0);
+  const yieldMinutesValid = /^\d+$/.test(yieldMinutes) && Number.isSafeInteger(Number(yieldMinutes));
+  const yieldEnabled = yieldMinutesValid && Number(yieldMinutes) > 0;
+  const yieldPause = yieldEnabled && (yieldPauseDraft ?? snapshot?.low_yield_auto_pause ?? false);
   const sandboxProfile = sandboxDraft ?? snapshot?.sandbox_profile ?? defaultSandboxProfile;
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
@@ -332,6 +340,25 @@ function RuntimeSettings({ section }: { section: SettingsSection["id"] }) {
       .setSettings({ constraints_inject_worker: v })
       .then(apply)
       .catch(() => setInjectWorker(!v)); // revert on failure
+  };
+
+  const saveLowYield = async () => {
+    if (!yieldMinutesValid || savingYield) return;
+    setSavingYield(true);
+    try {
+      const updated = await api.setSettings({
+        low_yield_minutes: Number(yieldMinutes),
+        low_yield_auto_pause: yieldPause,
+      });
+      apply(updated);
+      setYieldMinutesDraft(undefined);
+      setYieldPauseDraft(undefined);
+      toast.success(yieldEnabled ? "已保存无新增发现提醒" : "已关闭无新增发现提醒和自动暂停");
+    } catch (error) {
+      toast.error(`保存失败：${(error as Error).message}`);
+    } finally {
+      setSavingYield(false);
+    }
   };
 
   const toggleNoaCompaction = (v: boolean) => {
@@ -972,6 +999,52 @@ function RuntimeSettings({ section }: { section: SettingsSection["id"] }) {
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
                 保存
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 font-semibold text-base [&_svg]:text-muted-foreground">
+              <BellIcon className="size-4" />
+              无新增发现提醒
+            </CardTitle>
+            <CardDescription>
+              任务持续运行达到设定时长且没有新增发现时，通过已启用的通知渠道提醒一次。新增发现后重新计时。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Label htmlFor="low-yield-minutes">提醒窗口（分钟）</Label>
+              <Input
+                id="low-yield-minutes"
+                className="w-32 font-mono text-sm"
+                type="number"
+                min={0}
+                step={1}
+                value={yieldMinutes}
+                aria-describedby="low-yield-help"
+                aria-invalid={!yieldMinutesValid}
+                disabled={!loaded || savingYield}
+                onChange={(event) => setYieldMinutesDraft(event.target.value)}
+              />
+            </div>
+            <p id="low-yield-help" className="text-muted-foreground text-xs">
+              请输入整数。设为 0 可关闭提醒和自动暂停，默认关闭。
+            </p>
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="low-yield-pause">提醒时自动暂停任务并冻结沙箱</Label>
+              <Switch
+                id="low-yield-pause"
+                checked={yieldPause}
+                disabled={!loaded || !yieldEnabled || savingYield}
+                onCheckedChange={setYieldPauseDraft}
+              />
+            </div>
+            <div className="flex justify-end">
+              <Button onClick={saveLowYield} disabled={!loaded || !yieldMinutesValid || savingYield}>
+                保存提醒设置
               </Button>
             </div>
           </CardContent>

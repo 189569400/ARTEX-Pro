@@ -24,6 +24,51 @@ type settingsMetricsRunner struct {
 	calls atomic.Int32
 }
 
+func TestLowYieldSettings(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	pg.SetMaxOpenConns(1)
+	if _, err := pg.Exec("CREATE TEMP TABLE settings (LIKE public.settings INCLUDING ALL)"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: pg}}
+	check := func(minutes int, pause bool) {
+		t.Helper()
+		body := s.settingsPayload()
+		if body["low_yield_minutes"] != minutes || body["low_yield_auto_pause"] != pause {
+			t.Fatalf("expected low-yield settings (%d, %t)", minutes, pause)
+		}
+	}
+	put := func(input string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.putSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(input)))
+		if w.Code != want {
+			t.Fatalf("settings status = %d, want %d", w.Code, want)
+		}
+	}
+	check(0, false)
+	put(`{"low_yield_minutes":30}`, 200)
+	check(30, false)
+	put(`{"low_yield_auto_pause":true}`, 200)
+	check(30, true)
+	put(`{"low_yield_minutes":-1,"low_yield_auto_pause":false}`, 400)
+	put(`{"low_yield_minutes":1.5}`, 400)
+	put(`{"low_yield_minutes":999999999}`, 400)
+	check(30, true)
+	put(`{"low_yield_minutes":0,"low_yield_auto_pause":false}`, 200)
+	check(0, false)
+	if err := pg.SetSetting(settingLowYield, `{"minutes":-1,"auto_pause":true}`); err != nil {
+		t.Fatal(err)
+	}
+	check(0, false)
+	if err := pg.SetSetting(settingLowYield, "{"); err != nil {
+		t.Fatal(err)
+	}
+	check(0, false)
+	put(`{"low_yield_minutes":15,"low_yield_auto_pause":false}`, 200)
+	check(15, false)
+}
+
 func TestSettingsDefaultNoaAndSandboxQuotas(t *testing.T) {
 	pg := openSandboxIntegrationDB(t)
 	// 临时表只在本连接可见，模拟升级前未保存过这些设置的库。

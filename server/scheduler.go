@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/notify"
 )
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and
@@ -44,6 +47,20 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	if sc.pg == nil {
 		return
 	}
+	// Freezing a Runner can take several seconds. Keep this check independent
+	// of trigger leases and do not overlap consecutive sweeps.
+	sc.s.goBackground(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sc.checkLowYield(ctx, time.Now())
+			}
+		}
+	})
 	initialized := false
 	if err := sc.init(ctx); err != nil {
 		log.Printf("[scheduler] 初始化 Trigger 投递状态失败，将重试: %v", err)
@@ -68,6 +85,108 @@ func (sc *Scheduler) Run(ctx context.Context) {
 			sc.step()
 		}
 	}
+}
+
+var errTaskLowYield = errors.New("任务在设置的时间窗口内没有新增发现，已触发自动暂停")
+
+func (sc *Scheduler) checkLowYield(ctx context.Context, now time.Time) {
+	cfg := readLowYieldSettings(sc.pg)
+	if cfg.Minutes == 0 {
+		return
+	}
+	cutoff := now.Add(-time.Duration(cfg.Minutes) * time.Minute)
+	for _, task := range sc.s.m.List() {
+		if ctx.Err() != nil {
+			return
+		}
+		// A newly admitted task can keep the persisted "created" state for
+		// its entire run. Use the same live status shown to operators.
+		if !sc.s.engine.Started(task.ID) || sc.s.engine.IsDeleting(task.ID) || sc.s.resolvedTaskStatus(task) != "running" {
+			continue
+		}
+		id, err := parseTaskID(task.ID)
+		if err != nil {
+			continue
+		}
+		claimed, err := sc.recordLowYield(ctx, id, cutoff, cfg)
+		if err != nil {
+			log.Printf("[scheduler] 任务 %d 无新增发现提醒保存失败，将在下轮重试", id)
+			continue
+		}
+		if !claimed || !cfg.AutoPause {
+			continue
+		}
+		result, err := sc.s.applyTaskControlWithCause(task, "pause", errTaskLowYield)
+		summary := fmt.Sprintf("连续 %d 分钟没有新增发现，任务已自动暂停。", cfg.Minutes)
+		if err != nil || !result.Paused {
+			summary = "无新增发现触发自动暂停，未能确认暂停和沙箱冻结状态，请检查任务。"
+		}
+		sc.s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text", Summary: summary, IsError: err != nil})
+	}
+}
+
+func (sc *Scheduler) recordLowYield(parent context.Context, taskID int64, cutoff time.Time, cfg lowYieldSettings) (bool, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	tx, err := sc.pg.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	// Admission and resume update the task row, including tasks without a
+	// first_run_at. Never count time spent queued or paused toward this window.
+	// Never act on a pause switch that was disabled while earlier tasks were
+	// checked. A concurrent settings save takes priority over this sweep.
+	var lastID int64
+	var currentSettings string
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(f.last_id, 0), cfg.value
+		FROM tasks t
+		JOIN settings cfg ON cfg.key=$3
+		CROSS JOIN LATERAL (
+			SELECT MAX(id) AS last_id, MAX(created_at) AS last_at FROM findings WHERE task_id=t.id
+		) f
+		WHERE t.id=$1 AND t.status IN ('created','running') AND NOT t.paused AND NOT t.queued
+		  AND t.deleted_at IS NULL AND t.archived_at IS NULL
+		  AND GREATEST(t.first_run_at, t.updated_at, t.created_at, f.last_at) <= $2
+		FOR UPDATE OF t SKIP LOCKED FOR SHARE OF cfg SKIP LOCKED`, taskID, cutoff, settingLowYield).Scan(&lastID, &currentSettings)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var current lowYieldSettings
+	if json.Unmarshal([]byte(currentSettings), &current) != nil || current != cfg || current.Minutes <= 0 {
+		return false, nil
+	}
+
+	// Deleting a finding, restarting the scheduler or editing a report must
+	// not re-arm a notification. Only a newly created finding advances the key.
+	key := "low_yield/" + strconv.FormatInt(taskID, 10)
+	var claimed string
+	err = tx.QueryRowContext(ctx, `INSERT INTO scheduler_state(key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value
+		WHERE scheduler_state.value::bigint < EXCLUDED.value::bigint
+		RETURNING value`, key, strconv.FormatInt(lastID, 10)).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	summary := fmt.Sprintf("任务连续 %d 分钟没有新增发现。", cfg.Minutes)
+	if cfg.AutoPause {
+		summary += "已触发自动暂停，请核对任务与沙箱状态。"
+	}
+	if !db.RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
+		Kind: notify.EventTaskLLMError, LLMErrorKind: notify.LowYieldAlert, TaskID: taskID,
+		Name: fmt.Sprintf("任务 #%d 无新增发现", taskID), VulnClass: "任务用量提醒", Severity: "medium", Summary: summary,
+	}) {
+		return false, errors.New("无新增发现通知写入失败")
+	}
+	return true, tx.Commit()
 }
 
 // init seeds missing watermarks so a first deployment does not replay historical

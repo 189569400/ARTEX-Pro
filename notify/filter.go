@@ -78,7 +78,7 @@ func Match(f Filter, s Snapshot) bool {
 			return false
 		}
 		switch s.LLMErrorKind {
-		case "token_limit_reached", "token_budget_insufficient", "token_usage_unavailable":
+		case "token_limit_reached", "token_budget_insufficient", "token_usage_unavailable", LowYieldAlert:
 			return true
 		default:
 			return f.OnLLMError

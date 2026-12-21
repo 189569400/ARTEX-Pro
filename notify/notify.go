@@ -29,6 +29,9 @@ const (
 	EventTaskHoneypotDetected = "task_honeypot_detected"
 )
 
+// LowYieldAlert uses the same task-scoped delivery path as token budget alerts.
+const LowYieldAlert = "low_yield"
+
 // InitKind 是 config 里为空的 kind 的兜底值。
 const InitKind = KindDingTalk
 
