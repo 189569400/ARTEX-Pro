@@ -335,11 +335,18 @@ func (s *Server) pauseTaskSandbox(ctx context.Context, task *Task) error {
 	if task == nil {
 		return nil
 	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if s != nil && err == nil && taskID > 0 {
+		// The pause applies even without a Runner or when the freeze fails.
+		s.pauseTaskReports(taskID)
+		if task.lifecycleSnapshot().Paused && s.m != nil && s.m.pg != nil {
+			defer s.deferInterruptedReports(taskID)
+		}
+	}
 	if err := s.requireDedicatedSandboxLifecycle(task, "冻结"); err != nil {
 		setTaskSandboxError(task, err)
 		return err
 	}
-	taskID, err := strconv.ParseInt(task.ID, 10, 64)
 	if s == nil || (s.workerCommandRunner == nil && !s.taskRunnerExists(taskID, time.Now())) {
 		setTaskSandboxError(task, nil)
 		return nil

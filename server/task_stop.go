@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -119,23 +120,45 @@ func (s *Server) stopTask(t *Task) (taskControlResult, error) {
 }
 
 type taskBoundRun struct {
-	cancel context.CancelCauseFunc
+	cancel    context.CancelCauseFunc
+	automatic bool
 }
 
-// Task-related report/trigger runs may run during an ordinary pause. They have a
-// dedicated cancellation scope, but join the same drain barrier as the engine.
+// An operator can request work while paused. Stop and deletion still drain it.
 func (s *Server) startTaskBoundRun(parent context.Context, taskID int64) (context.Context, func(), bool) {
+	return s.registerTaskBoundRun(parent, taskID, nil)
+}
+
+// Reaching the goal cancels the workers but leaves their reports to finish.
+// A pause (including a closed window) must invalidate the queued execution.
+func reportExecutionCancelled(execution context.Context) bool {
+	return execution.Err() != nil && !errors.Is(context.Cause(execution), agent.AbortGoalMet)
+}
+
+func (s *Server) registerTaskBoundRun(parent context.Context, taskID int64, execution context.Context) (context.Context, func(), bool) {
 	if taskID <= 0 {
 		return parent, func() {}, true
 	}
 	s.taskBoundMu.Lock()
 	defer s.taskBoundMu.Unlock()
 	key := strconv.FormatInt(taskID, 10)
+	if execution != nil && (reportExecutionCancelled(execution) || s.reportPaused(taskID)) {
+		return parent, func() {}, false
+	}
 	if _, found := s.m.Task(key); !found || !s.engine.beginTaskOperation(key) {
 		return parent, func() {}, false
 	}
 	ctx, cancel := context.WithCancelCause(parent)
-	run := &taskBoundRun{cancel: cancel}
+	run := &taskBoundRun{cancel: cancel, automatic: execution != nil}
+	var stopWatch func() bool
+	if execution != nil {
+		// Engine-only pauses and window deadlines can precede the Runner freeze.
+		stopWatch = context.AfterFunc(execution, func() {
+			if reportExecutionCancelled(execution) {
+				cancel(context.Cause(execution))
+			}
+		})
+	}
 	if s.taskBoundRuns == nil {
 		s.taskBoundRuns = make(map[int64]map[*taskBoundRun]struct{})
 	}
@@ -144,6 +167,9 @@ func (s *Server) startTaskBoundRun(parent context.Context, taskID int64) (contex
 	}
 	s.taskBoundRuns[taskID][run] = struct{}{}
 	return ctx, func() {
+		if stopWatch != nil {
+			stopWatch()
+		}
 		cancel(agent.AbortChatTurnFinished)
 		s.taskBoundMu.Lock()
 		defer s.taskBoundMu.Unlock()
@@ -153,6 +179,23 @@ func (s *Server) startTaskBoundRun(parent context.Context, taskID int64) (contex
 		}
 		s.engine.decInflight(key)
 	}, true
+}
+
+func (s *Server) pauseTaskReports(taskID int64) {
+	// Do not wait for the asynchronous execution callback before confirming pause.
+	s.taskBoundMu.Lock()
+	for run := range s.taskBoundRuns[taskID] {
+		if run.automatic {
+			run.cancel(agent.AbortChatPausedWithTask)
+		}
+	}
+	s.taskBoundMu.Unlock()
+
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	for key := range s.triggerQ {
+		s.dropQueuedReportsLocked(key, taskID)
+	}
 }
 
 func (s *Server) cancelTaskBoundRuns(taskID int64) {
@@ -165,6 +208,15 @@ func (s *Server) cancelTaskBoundRuns(taskID int64) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	for key, queue := range s.triggerQ {
+		delete(s.triggerCfg[key].reportParents, taskID)
+		maps.DeleteFunc(s.triggerCfg[key].recovering, func(_, owner int64) bool { return owner == taskID })
 		s.triggerQ[key] = slices.DeleteFunc(queue, func(item triggeredRun) bool { return item.taskID == taskID })
 	}
+}
+
+func (s *Server) dropQueuedReportsLocked(key string, taskID int64) {
+	delete(s.triggerCfg[key].reportParents, taskID)
+	s.triggerQ[key] = slices.DeleteFunc(s.triggerQ[key], func(item triggeredRun) bool {
+		return item.taskID == taskID && item.automaticReport()
+	})
 }

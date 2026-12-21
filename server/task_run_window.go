@@ -249,12 +249,10 @@ func (s *Server) pauseOutsideRunWindows() bool {
 		if lifecycle.Paused || window.waitingToStart(now) || isTerminalStatus(lifecycle.Status) || s.engine.IsDeleting(task.ID) {
 			continue
 		}
-		// Reporter runs in independent trigger conversations; stopping exploration must not cancel report work for findings already recorded.
 		s.engine.Pause(task.ID, errRunWindowClosed)
 		s.cancelTaskChat(task.ID, agent.AbortChatPausedWithTask)
-		persistErr := s.m.ApplyTaskPause(task.ID)
-		if persistErr != nil {
-			log.Printf("[run-window] task %s 暂停状态保存失败: %v", task.ID, persistErr)
+		if err := s.m.ApplyTaskPause(task.ID); err != nil {
+			log.Printf("[run-window] task %s 暂停状态保存失败: %v", task.ID, err)
 		}
 		if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
 			log.Printf("[run-window] task %s 定时暂停后冻结沙箱失败: %v", task.ID, err)
@@ -262,10 +260,6 @@ func (s *Server) pauseOutsideRunWindows() bool {
 				Summary: "定时暂停未完成，沙箱冻结未确认；后续任务工作已停止派发，请重试暂停或停止任务。"})
 		}
 		changed = true
-		if persistErr != nil {
-			continue
-		}
-		s.startScheduledTaskReportRecovery(task)
 	}
 	return changed
 }

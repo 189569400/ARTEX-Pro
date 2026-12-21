@@ -32,7 +32,6 @@ const (
 	triggerDispatchBatch   = 100
 	triggerDispatchLease   = 30 * time.Second
 	candidateApprovalLease = 2 * time.Minute
-	reportRecoveryBatch    = 1
 	reportRecoveryLease    = 20 * time.Minute
 )
 
@@ -206,6 +205,10 @@ func (sc *Scheduler) dispatchTriggerRuns() {
 		return
 	}
 	for _, dispatch := range dispatches {
+		item := triggeredRun{agentKey: dispatch.AgentKey, taskID: dispatch.TaskID}
+		if item.automaticReport() && sc.s.reportPaused(item.taskID) {
+			continue
+		}
 		if sc.s.StartTriggeredDispatchRun(dispatch) {
 			continue
 		}
@@ -226,16 +229,11 @@ func (sc *Scheduler) schedulerContext() context.Context {
 // the reporter with every historical missing report on each restart.
 func (sc *Scheduler) recoverIncompleteFindingReports(triggers []*db.AgentTrigger) {
 	reporterTrigger := reporterRecoveryTrigger(triggers)
-	if reporterTrigger == nil {
+	if reporterTrigger == nil || sc.s == nil || sc.pg == nil {
 		return
 	}
-	if _, err := sc.pg.EnqueueIncompleteFindingReportRecoveries(sc.schedulerContext()); err != nil {
-		log.Printf("[reporter] 写入未完成漏洞报告恢复队列失败: %v", err)
-		return
-	}
-	_, err := sc.s.startFindingReportRecoveries(sc.schedulerContext(), reporterTrigger, 0, reportRecoveryBatch)
-	if err != nil {
-		log.Printf("[reporter] 启动定时任务未完成报告恢复失败: %v", err)
+	if err := sc.s.startResumedReportRecovery(sc.schedulerContext(), reporterTrigger); err != nil {
+		log.Printf("[reporter] 启动已恢复任务的报告补写失败: %v", err)
 	}
 }
 

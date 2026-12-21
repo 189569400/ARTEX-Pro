@@ -760,6 +760,21 @@ type triggerBehavior struct {
 	runMode     string // serial | parallel
 	mergeMode   string // by_task | all | none (serial 用;parallel 忽略,每条各自一个会话)
 	maxParallel int    // parallel 用的每 agent 并发上限;<=0=不限
+	// A task can pause and resume while its report waits behind another task.
+	// The old queue must never pick up the new execution context.
+	reportParents map[int64]context.Context
+	// A local recovery can still be live when its durable crash-recovery lease expires.
+	recovering map[int64]int64 // finding -> task
+}
+
+func (cfg triggerBehavior) limit() int {
+	if cfg.runMode != "parallel" {
+		return 1
+	}
+	if cfg.maxParallel <= 0 {
+		return math.MaxInt
+	}
+	return cfg.maxParallel
 }
 
 // readTriggerBehavior loads an agent's策略, falling back to safe defaults
@@ -791,19 +806,14 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	return s.startTriggeredRun(triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 }
 
-// StartFindingReportRecovery keeps one recovery isolated from trigger merging: its
-// completion must be checked against the exact recovery lease, not merely against
-// the conversation being created successfully.
-func (s *Server) StartFindingReportRecovery(recovery *db.FindingReportRecovery, trigger *db.AgentTrigger) bool {
-	if recovery == nil || trigger == nil {
-		return false
-	}
+// Recovery completion belongs to one evidence lease and must never be merged.
+func (s *Server) reportRecoveryRun(recovery *db.FindingReportRecovery, trigger *db.AgentTrigger) triggeredRun {
 	result := fmt.Sprintf("finding recorded: %d\n{\"finding_id\":\"%d\",\"finding_node_id\":\"%d\"}",
 		recovery.NodeID, recovery.FindingID, recovery.NodeID)
 	message := trigger.ToolCallMessage +
 		"\n\n【报告恢复】以下漏洞记录已保存，但详细报告和交付报告尚未同时完成。请勿再次调用 report_finding；重新读取该任务的漏洞证据、执行过程和流量版本，再按报告流程一次保存两份报告。" +
 		"\n\n【恢复记录】\n工具: report_finding\n工具输出（根据已保存记录恢复）: " + result
-	return s.startTriggeredRun(triggeredRun{
+	return triggeredRun{
 		agentKey:  trigger.AgentKey,
 		title:     fmt.Sprintf("报告恢复 · task#%d · finding#%d", recovery.TaskID, recovery.FindingID),
 		message:   message,
@@ -824,7 +834,7 @@ func (s *Server) StartFindingReportRecovery(recovery *db.FindingReportRecovery, 
 			}
 			log.Printf("[reporter] 报告恢复已达重试上限 task=%d finding=%d", recovery.TaskID, recovery.FindingID)
 		},
-	})
+	}
 }
 
 func (s *Server) StartTriggeredDispatchRun(dispatch *db.TriggerDispatch) bool {
@@ -838,17 +848,82 @@ func (s *Server) StartTriggeredDispatchRun(dispatch *db.TriggerDispatch) bool {
 	})
 }
 
-// startTriggeredRun queues one fire after the caller has decided how it is
-// persisted. It returns false only when this process cannot retain the fire; the
-// scheduler then releases its durable lease rather than treating memory as success.
+// Only the manual report endpoint queues a recovery callback. Scheduled recovery
+// takes an idle slot directly, with the same pause fence as a fresh trigger.
+func (item triggeredRun) automaticReport() bool {
+	if item.taskID <= 0 {
+		return false
+	}
+	if strings.EqualFold(item.agentKey, "judge") {
+		return true
+	}
+	return strings.EqualFold(item.agentKey, "reporter") &&
+		(item.afterRun == nil || item.mergeable || len(item.dispatchIDs) != 0)
+}
+
+func (s *Server) reportPaused(taskID int64) bool {
+	key := strconv.FormatInt(taskID, 10)
+	task, ok := s.m.Task(key)
+	if !ok || s.engine == nil || s.engine.IsPaused(key) {
+		return true
+	}
+	state := task.lifecycleSnapshot()
+	return state.Paused || state.Queued || db.IsTaskStopState(state.Status)
+}
+
+// A dispatch that has not created a conversation remains durable until its
+// lease expires. Only the local queue is discarded on pause.
 func (s *Server) startTriggeredRun(item triggeredRun) bool {
-	if s.m == nil || s.m.pg == nil || s.chatAgentForAgent(item.agentKey, nil) == nil || s.ctx.Err() != nil {
+	return s.enqueueTrigger(item, nil)
+}
+
+func (s *Server) enqueueTrigger(item triggeredRun, manual *db.FindingReportRecovery) bool {
+	if s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return false
+	}
+	// Only a manual lease may enter the shared queue with a completion hook.
+	if (manual != nil) != (item.afterRun != nil) {
 		return false
 	}
 	agentKey := item.agentKey
+	var parent context.Context
+	if item.automaticReport() {
+		if s.reportPaused(item.taskID) {
+			return false
+		}
+		parent = s.engine.execContextFor(s.ctx, strconv.FormatInt(item.taskID, 10))
+	}
+	if s.chatAgentForAgent(agentKey, nil) == nil {
+		return false
+	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
+	cfg.reportParents = s.triggerCfg[agentKey].reportParents
+	cfg.recovering = s.triggerCfg[agentKey].recovering
+	if manual != nil {
+		release := s.reserveReportLocked(&cfg, manual)
+		if release == nil {
+			return false
+		}
+		finish := item.afterRun
+		item.afterRun = func() {
+			defer release()
+			finish()
+		}
+	}
+	if parent != nil {
+		if reportExecutionCancelled(parent) || s.reportPaused(item.taskID) {
+			return false
+		}
+		if cfg.reportParents == nil {
+			cfg.reportParents = make(map[int64]context.Context)
+		}
+		if old := cfg.reportParents[item.taskID]; old != nil && reportExecutionCancelled(old) {
+			s.dropQueuedReportsLocked(agentKey, item.taskID)
+		}
+		cfg.reportParents[item.taskID] = parent
+	}
 	s.triggerCfg[agentKey] = cfg
 	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], item)
 	return s.pumpLocked(agentKey)
@@ -863,20 +938,20 @@ func (s *Server) pumpLocked(agentKey string) bool {
 		return false
 	}
 	cfg := s.triggerCfg[agentKey]
-	limit := 1
-	if cfg.runMode == "parallel" {
-		if cfg.maxParallel <= 0 {
-			limit = math.MaxInt
-		} else {
-			limit = cfg.maxParallel
-		}
-	}
+	limit := cfg.limit()
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
 		item := s.nextTriggerRun(agentKey, cfg)
+		var execution context.Context
+		if item.automaticReport() {
+			execution = cfg.reportParents[item.taskID]
+			if execution == nil || reportExecutionCancelled(execution) || s.reportPaused(item.taskID) {
+				continue
+			}
+		}
 		s.triggerActive[agentKey]++
-		if !s.goBackground(func() { s.runAndPump(agentKey, item) }) {
-			s.triggerQ[agentKey] = nil
+		if !s.goBackground(func() { s.runAndPump(execution, item) }) {
 			s.triggerActive[agentKey]--
+			s.triggerQ[agentKey] = nil
 			if s.triggerActive[agentKey] <= 0 {
 				delete(s.triggerActive, agentKey)
 				delete(s.triggerQ, agentKey)
@@ -885,13 +960,17 @@ func (s *Server) pumpLocked(agentKey string) bool {
 			return false
 		}
 	}
+	if len(s.triggerQ[agentKey]) == 0 {
+		clear(cfg.reportParents)
+	}
 	return true
 }
 
 // runAndPump runs one fire to completion, then decrements the active counter and
 // re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
-func (s *Server) runAndPump(agentKey string, item triggeredRun) {
-	s.runTriggeredRun(item)
+func (s *Server) runAndPump(execution context.Context, item triggeredRun) {
+	defer s.finishTrigger(item.agentKey)
+	s.runTriggeredRun(execution, item)
 	if item.afterRun != nil {
 		func() {
 			defer func() {
@@ -902,14 +981,16 @@ func (s *Server) runAndPump(agentKey string, item triggeredRun) {
 			item.afterRun()
 		}()
 	}
+}
+
+func (s *Server) finishTrigger(agentKey string) {
 	s.queueMu.Lock()
 	s.triggerActive[agentKey]--
+	s.pumpLocked(agentKey)
 	if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
 		delete(s.triggerActive, agentKey)
 		delete(s.triggerQ, agentKey)
 		delete(s.triggerCfg, agentKey)
-	} else {
-		s.pumpLocked(agentKey)
 	}
 	s.queueMu.Unlock()
 }
@@ -1063,17 +1144,23 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 // runTriggeredRun creates the conversation for one queued fire, records the human
 // turn, and runs it synchronously (blocks until the run ends). recover keeps a
 // panic from killing the drain loop and wedging the agent's queue.
-func (s *Server) runTriggeredRun(item triggeredRun) {
+func (s *Server) runTriggeredRun(execution context.Context, item triggeredRun) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
-	ctx, finish, ok := s.startTaskBoundRun(s.ctx, item.taskID)
+	if s.ctx.Err() != nil {
+		return
+	}
+	ctx, finish, ok := s.registerTaskBoundRun(s.ctx, item.taskID, execution)
 	if !ok {
 		return
 	}
 	defer finish()
+	if ctx.Err() != nil {
+		return
+	}
 	ctx = triggeredRunContext(ctx, item)
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	pg := s.m.pg

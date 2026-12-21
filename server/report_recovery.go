@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -28,7 +30,7 @@ func reporterRecoveryTrigger(triggers []*db.AgentTrigger) *db.AgentTrigger {
 	return nil
 }
 
-func (s *Server) startFindingReportRecoveries(ctx context.Context, trigger *db.AgentTrigger, taskID int64, limit int) (int, error) {
+func (s *Server) startManualReportRecoveries(ctx context.Context, trigger *db.AgentTrigger, taskID int64, limit int) (int, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return 0, fmt.Errorf("报告恢复服务不可用")
 	}
@@ -42,12 +44,7 @@ func (s *Server) startFindingReportRecoveries(ctx context.Context, trigger *db.A
 	if !hasWork || s.chatAgentForAgent(trigger.AgentKey, nil) == nil {
 		return 0, nil
 	}
-	var recoveries []*db.FindingReportRecovery
-	if taskID > 0 {
-		recoveries, err = s.m.pg.ClaimTaskFindingReportRecoveries(ctx, taskID, limit, reportRecoveryLease)
-	} else {
-		recoveries, err = s.m.pg.ClaimFindingReportRecoveries(ctx, limit, reportRecoveryLease)
-	}
+	recoveries, err := s.m.pg.ClaimTaskFindingReportRecoveries(ctx, taskID, limit, reportRecoveryLease)
 	if err != nil {
 		return 0, err
 	}
@@ -62,6 +59,19 @@ func (s *Server) startFindingReportRecoveries(ctx context.Context, trigger *db.A
 		}
 	}
 	return started, nil
+}
+
+// StartFindingReportRecovery queues a manually claimed lease only. The scheduler
+// must use startResumedReportRecovery so it cannot inherit the operator exception.
+func (s *Server) StartFindingReportRecovery(recovery *db.FindingReportRecovery, trigger *db.AgentTrigger) bool {
+	if recovery == nil || trigger == nil || !strings.EqualFold(trigger.AgentKey, "reporter") || s.m == nil {
+		return false
+	}
+	task, ok := s.m.Task(strconv.FormatInt(recovery.TaskID, 10))
+	if !ok || manualReportRecoveryAllowed(task) != nil {
+		return false
+	}
+	return s.enqueueTrigger(s.reportRecoveryRun(recovery, trigger), recovery)
 }
 
 func manualReportRecoveryAllowed(task *Task) error {
@@ -117,7 +127,7 @@ func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	started, err := s.startFindingReportRecoveries(ctx, trigger, taskID, manualReportRecoveryBatch)
+	started, err := s.startManualReportRecoveries(ctx, trigger, taskID, manualReportRecoveryBatch)
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
@@ -125,36 +135,131 @@ func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, taskReportRecoveryResult{Queued: queued, Started: started})
 }
 
-// startScheduledTaskReportRecovery immediately starts report-only work after a
-// run-window pause. Scheduler reconciliation remains the durable fallback after a
-// process restart; this path removes the normal scheduler-tick delay.
-func (s *Server) startScheduledTaskReportRecovery(task *Task) {
-	if s == nil || s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil || task == nil {
-		return
+// Snapshot interrupted conversations while the persisted pause is still visible.
+// This only records missing reports, without claiming a lease or calling an LLM.
+func (s *Server) deferInterruptedReports(taskID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.m.pg.EnqueueTaskIncompleteFindingReportRecoveries(ctx, taskID); err != nil {
+		log.Printf("[reporter] 记录暂停任务的未完成报告失败 task=%d: %v", taskID, err)
 	}
-	taskID, err := strconv.ParseInt(task.ID, 10, 64)
-	if err != nil || taskID <= 0 {
-		return
+}
+
+// A manual report can still be writing when the operator resumes the task.
+// Both paths reserve the same finding until its completion check has run.
+func (s *Server) reserveReportLocked(cfg *triggerBehavior, recovery *db.FindingReportRecovery) func() {
+	if cfg.recovering[recovery.FindingID] != 0 {
+		return nil
 	}
-	s.goBackground(func() {
-		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-		defer cancel()
-		triggers, err := s.m.pg.ListEnabledTriggers()
-		if err != nil {
-			log.Printf("[reporter] 读取定时任务报告恢复 Trigger 失败 task=%d: %v", taskID, err)
-			return
+	if cfg.recovering == nil {
+		cfg.recovering = make(map[int64]int64)
+	}
+	cfg.recovering[recovery.FindingID] = recovery.TaskID
+	return func() {
+		s.queueMu.Lock()
+		delete(cfg.recovering, recovery.FindingID)
+		s.queueMu.Unlock()
+	}
+}
+
+// An in-memory hold can precede its database update. Skip it without blocking
+// another task's ready report or spending an attempt on the paused task.
+func (s *Server) nextResumedReport(ctx context.Context, key string) (*db.FindingReportRecovery, error) {
+	rows, err := s.m.pg.QueryContext(ctx, `
+SELECT r.finding_id,r.task_id,r.evidence_version
+FROM finding_report_recoveries r
+JOIN tasks t ON t.id=r.task_id
+WHERE r.state IN ('pending','running') AND r.next_attempt_at<=now() AND r.attempts<$1
+  AND t.deleted_at IS NULL AND NOT t.paused AND NOT t.queued AND t.status IN ('running','created')
+ORDER BY r.next_attempt_at,r.finding_id`, db.FindingReportRecoveryMaxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r db.FindingReportRecovery
+		if err := rows.Scan(&r.FindingID, &r.TaskID, &r.EvidenceVersion); err != nil {
+			return nil, err
 		}
-		trigger := reporterRecoveryTrigger(triggers)
-		if trigger == nil {
-			log.Printf("[reporter] Reporter 的 report_finding 触发器未启用，跳过定时任务报告恢复 task=%d", taskID)
-			return
+		s.queueMu.Lock()
+		busy := s.triggerCfg[key].recovering[r.FindingID] != 0
+		s.queueMu.Unlock()
+		if !busy && !s.reportPaused(r.TaskID) {
+			return &r, nil
 		}
-		if _, err := s.m.pg.EnqueueScheduledTaskIncompleteFindingReportRecoveries(ctx, taskID); err != nil {
-			log.Printf("[reporter] 写入定时任务报告恢复队列失败 task=%d: %v", taskID, err)
-			return
+	}
+	return nil, rows.Err()
+}
+
+// The legacy claim API is for paused tasks only. Automatic recovery consumes
+// the same ledger after resume, pending a free Reporter slot.
+func (s *Server) startResumedReportRecovery(ctx context.Context, trigger *db.AgentTrigger) error {
+	key := trigger.AgentKey
+	recovery, err := s.nextResumedReport(ctx, key)
+	if err != nil || recovery == nil {
+		return err
+	}
+	if s.chatAgentForAgent(key, nil) == nil {
+		return nil
+	}
+	parent := s.engine.execContextFor(s.ctx, strconv.FormatInt(recovery.TaskID, 10))
+	limit := s.readTriggerBehavior(key).limit()
+	s.queueMu.Lock()
+	cfg := s.triggerCfg[key]
+	if parent.Err() != nil || s.triggerActive[key] >= limit || len(s.triggerQ[key]) != 0 {
+		s.queueMu.Unlock()
+		return nil
+	}
+	release := s.reserveReportLocked(&cfg, recovery)
+	if release == nil {
+		s.queueMu.Unlock()
+		return nil
+	}
+	s.triggerCfg[key] = cfg
+	s.triggerActive[key]++
+	s.queueMu.Unlock()
+
+	// Reserve before leasing, so a busy reporter never consumes a retry. A
+	// competing scheduler or a manual restart can win the conditional update.
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+			s.finishTrigger(key)
 		}
-		if _, err := s.startFindingReportRecoveries(ctx, trigger, taskID, reportRecoveryBatch); err != nil {
-			log.Printf("[reporter] 启动定时任务报告恢复失败 task=%d: %v", taskID, err)
-		}
-	})
+	}()
+	var needsReport bool
+	pg := s.m.pg
+	err = pg.QueryRowContext(parent, `
+UPDATE finding_report_recoveries r
+SET state='running', attempts=r.attempts+1, next_attempt_at=now()+make_interval(secs=>$1), last_error=''
+FROM tasks t, findings f LEFT JOIN finding_delivery_reports d ON d.task_id=f.task_id AND d.finding_id=f.id
+WHERE r.finding_id=$2 AND r.task_id=$3 AND r.evidence_version=$4
+  AND r.state IN ('pending','running') AND r.next_attempt_at<=now() AND r.attempts<$5
+  AND t.id=r.task_id AND t.deleted_at IS NULL AND NOT t.paused AND NOT t.queued AND t.status IN ('running','created')
+  AND f.id=r.finding_id AND f.task_id=r.task_id
+RETURNING r.attempts,r.node_id,t.description,t.goal, f.evidence_version=r.evidence_version AND (
+  NULLIF(btrim(f.report),'') IS NULL OR f.report_evidence_version IS DISTINCT FROM f.evidence_version
+  OR NULLIF(btrim(d.content),'') IS NULL OR d.evidence_version IS DISTINCT FROM f.evidence_version)`,
+		reportRecoveryLease.Seconds(), recovery.FindingID, recovery.TaskID, recovery.EvidenceVersion,
+		db.FindingReportRecoveryMaxAttempts).Scan(&recovery.Attempts, &recovery.NodeID,
+		&recovery.TaskDescription, &recovery.TaskGoal, &needsReport)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	item := s.reportRecoveryRun(recovery, trigger)
+	suppressed, err := pg.FindingTargetHoneypotSuppressed(recovery.FindingID)
+	if err == nil && !suppressed && needsReport && !reportExecutionCancelled(parent) {
+		launched = s.goBackground(func() {
+			defer release()
+			s.runAndPump(parent, item)
+		})
+	}
+	if !launched {
+		item.afterRun()
+	}
+	return err
 }
