@@ -55,21 +55,41 @@ type findingTargetHoneypotQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// findingTargetHoneypotSuppressedSQL hides findings only after the exact
-// endpoint has been confirmed for avoidance or isolation. A suspected endpoint
-// remains deliverable with an explicit warning so its evidence can be reviewed.
-const findingTargetHoneypotSuppressedSQL = `EXISTS (
-	SELECT 1
-	FROM task_target_honeypots risk
-	JOIN exploration_nodes node ON node.id=f.node_id
-	WHERE risk.task_id=f.task_id
-	  AND risk.status IN ('avoided','isolated')
-	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
-	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
-	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
-)`
+// targetHoneypotAssetHostSQL extracts a normalized host key for an assets
+// alias. It follows targetHoneypotAssetHostKey's precedence (URL hostname,
+// domain, then IP) so finding endpoint checks match the scheme://host:port
+// rules used by avoidance and egress containment.
+func targetHoneypotAssetHostSQL(alias string) string {
+	return `lower(rtrim(btrim(COALESCE(
+		NULLIF(substring(COALESCE(` + alias + `.url,'') from '^[A-Za-z][A-Za-z0-9+.-]*://(\[[^]]+\]|[^/:]+)'), ''),
+		NULLIF(btrim(` + alias + `.domain), ''),
+		NULLIF(btrim(` + alias + `.ip), '')
+	), '[]'), '.'))`
+}
 
-const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
+// findingTargetHoneypotSuppressedSQL hides findings only after the exact
+// scheme://host:port endpoint has been confirmed for avoidance or isolation.
+// A suspected endpoint remains deliverable with an explicit warning so its
+// evidence can be reviewed.
+var findingTargetHoneypotSuppressedSQL = func() string {
+	epHost := targetHoneypotAssetHostSQL("ep_asset")
+	riskHost := targetHoneypotAssetHostSQL("risk_asset")
+	return `EXISTS (
+	SELECT 1
+	FROM exploration_nodes suppressed_node
+	JOIN assets ep_asset ON ep_asset.id::text=(suppressed_node.payload #>> '{target_endpoint,asset_id}')
+	JOIN task_target_honeypots risk ON risk.task_id=f.task_id
+	  AND risk.status IN ('avoided','isolated')
+	  AND risk.target_port::text=(suppressed_node.payload #>> '{target_endpoint,port}')
+	  AND risk.target_scheme=(suppressed_node.payload #>> '{target_endpoint,scheme}')
+	JOIN assets risk_asset ON risk_asset.id=risk.asset_id
+	WHERE suppressed_node.id=f.node_id
+	  AND ` + riskHost + ` <> ''
+	  AND ` + epHost + ` = ` + riskHost + `
+)`
+}()
+
+var findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
 
 // A routine service observation is not a warning unless the endpoint has an
 // explicit containment decision or the latest LLM assessment identifies it as
@@ -93,46 +113,36 @@ const findingTargetHoneypotWarningSQL = `(risk.status IN ('avoided','isolated')
 		)
 	)))`
 
-func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+func findingTargetEndpointHoneypotExists(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint, predicate string) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
 		return false, nil
 	}
-	var avoided bool
-	err := queryer.QueryRow(`SELECT EXISTS(
-		SELECT 1
-		FROM task_target_honeypots
-		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
-		  AND status IN ('avoided','isolated')
-	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&avoided)
-	return avoided, err
-}
-
-func findingTargetEndpointSuppressed(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
-	if taskID <= 0 || endpoint == nil {
-		return false, nil
-	}
-	var suppressed bool
-	err := queryer.QueryRow(`SELECT EXISTS(
-		SELECT 1
-		FROM task_target_honeypots
-		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
-		  AND status IN ('avoided','isolated')
-	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suppressed)
-	return suppressed, err
-}
-
-func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
-	if taskID <= 0 || endpoint == nil {
-		return false, nil
-	}
-	var suspected bool
+	epHost := targetHoneypotAssetHostSQL("ep_asset")
+	riskHost := targetHoneypotAssetHostSQL("risk_asset")
+	var found bool
 	err := queryer.QueryRow(`SELECT EXISTS(
 		SELECT 1
 		FROM task_target_honeypots risk
-		WHERE risk.task_id=$1 AND risk.asset_id=$2 AND risk.target_port=$3 AND risk.target_scheme=$4
-		  AND `+findingTargetHoneypotWarningSQL+`
-	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suspected)
-	return suspected, err
+		JOIN assets risk_asset ON risk_asset.id=risk.asset_id
+		JOIN assets ep_asset ON ep_asset.id=$2
+		WHERE risk.task_id=$1 AND risk.target_port=$3 AND risk.target_scheme=$4
+		  AND `+riskHost+` <> ''
+		  AND `+epHost+` = `+riskHost+`
+		  AND `+predicate+`
+	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&found)
+	return found, err
+}
+
+func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	return findingTargetEndpointHoneypotExists(queryer, taskID, endpoint, `risk.status IN ('avoided','isolated')`)
+}
+
+func findingTargetEndpointSuppressed(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	return findingTargetEndpointHoneypotExists(queryer, taskID, endpoint, `risk.status IN ('avoided','isolated')`)
+}
+
+func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	return findingTargetEndpointHoneypotExists(queryer, taskID, endpoint, findingTargetHoneypotWarningSQL)
 }
 
 func findingTargetEndpointForFinding(queryer findingTargetHoneypotQueryer, findingID int64) (int64, *FindingTargetEndpoint, error) {
@@ -236,13 +246,18 @@ func (d *DB) FindingHoneypotWarningSignals(taskID int64) (map[int64]string, erro
 	if taskID <= 0 {
 		return result, nil
 	}
+	epHost := targetHoneypotAssetHostSQL("ep_asset")
+	riskHost := targetHoneypotAssetHostSQL("risk_asset")
 	rows, err := d.Query(`SELECT f.node_id, risk.signal
 		FROM findings f
 		JOIN exploration_nodes node ON node.id=f.node_id
+		JOIN assets ep_asset ON ep_asset.id::text=(node.payload #>> '{target_endpoint,asset_id}')
 		JOIN task_target_honeypots risk ON risk.task_id=f.task_id
-		  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 		  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 		  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+		JOIN assets risk_asset ON risk_asset.id=risk.asset_id
+		  AND `+riskHost+` <> ''
+		  AND `+epHost+` = `+riskHost+`
 		WHERE f.task_id=$1 AND `+findingTargetHoneypotWarningSQL, taskID)
 	if err != nil {
 		return nil, err
@@ -266,14 +281,19 @@ func (d *DB) FindingHoneypotWarningLabels(taskID int64) (map[int64]string, error
 	if taskID <= 0 {
 		return result, nil
 	}
+	epHost := targetHoneypotAssetHostSQL("ep_asset")
+	riskHost := targetHoneypotAssetHostSQL("risk_asset")
 	rows, err := d.Query(`SELECT f.node_id, risk.signal, risk.confidence, risk.status,
 		COALESCE(assessment.assessment,'')
 		FROM findings f
 		JOIN exploration_nodes node ON node.id=f.node_id
+		JOIN assets ep_asset ON ep_asset.id::text=(node.payload #>> '{target_endpoint,asset_id}')
 		JOIN task_target_honeypots risk ON risk.task_id=f.task_id
-		  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 		  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 		  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+		JOIN assets risk_asset ON risk_asset.id=risk.asset_id
+		  AND `+riskHost+` <> ''
+		  AND `+epHost+` = `+riskHost+`
 		LEFT JOIN LATERAL (
 			SELECT assessment
 			FROM task_target_honeypot_llm_assessments

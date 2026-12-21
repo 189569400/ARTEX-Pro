@@ -672,18 +672,23 @@ func (d *DB) SkipFindingNotificationsForTargetHoneypot(ctx context.Context, task
 	if err != nil {
 		return 0, err
 	}
+	epHost := targetHoneypotAssetHostSQL("ep_asset")
+	riskHost := targetHoneypotAssetHostSQL("risk_asset")
 	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries delivery
 	SET state=$1, last_error=$2
 	FROM notification_events event
-	JOIN findings finding ON finding.id=event.finding_id
-	JOIN exploration_nodes node ON node.id=finding.node_id
+	JOIN findings f ON f.id=event.finding_id
+	JOIN exploration_nodes node ON node.id=f.node_id
+	JOIN assets ep_asset ON ep_asset.id::text=(node.payload #>> '{target_endpoint,asset_id}')
+	JOIN assets risk_asset ON risk_asset.id=$8
 	WHERE delivery.event_id=event.id
 	  AND delivery.state IN ($3,$4)
 	  AND event.kind IN ($5,$6)
-	  AND finding.task_id=$7
-	  AND node.payload #>> '{target_endpoint,asset_id}'=$8
+	  AND f.task_id=$7
 	  AND node.payload #>> '{target_endpoint,port}'=$9
-	  AND node.payload #>> '{target_endpoint,scheme}'=$10`,
+	  AND node.payload #>> '{target_endpoint,scheme}'=$10
+	  AND `+riskHost+` <> ''
+	  AND `+epHost+` = `+riskHost,
 		NotifyStateSkipped, honeypotSuppressedDeliveryReason, NotifyStatePending, NotifyStateSending,
 		notify.EventFindingCreated, notify.EventFindingStatusChanged, taskID,
 		strconv.FormatInt(endpoint.AssetID, 10), strconv.Itoa(endpoint.Port), endpoint.Scheme)
