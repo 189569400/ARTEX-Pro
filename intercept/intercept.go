@@ -457,7 +457,16 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
 	}
 	if err != nil {
-		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
+		// Provider errors may contain request details. Decision messages are
+		// persisted in both approval history and pending human reviews.
+		reason := "模型审批失败"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = "模型审批超时"
+		case errors.Is(err, context.Canceled):
+			reason = "模型审批已取消"
+		}
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: reason + "，按失败策略处理"}
 	}
 	switch out.Action {
 	case "allow", "ask", "deny":
