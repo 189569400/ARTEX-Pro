@@ -3783,7 +3783,7 @@ function CreateTaskSheet({
                 disabled={!runWindowEnabled || creating}
               />
               <FieldDescription>
-                指定年月日自动启动和自动暂停，各执行一次。开启时自动启动时间填为当前时间；暂停后任务进入暂停状态，已有漏洞报告会继续补全。
+                指定年月日自动启动和自动暂停，各执行一次。开启时，启动时间默认为当前时间。任务暂停时，自动撰写报告也会暂停。暂停期间仍可手动撰写报告，恢复任务后可继续自动补写。
               </FieldDescription>
             </Field>
 

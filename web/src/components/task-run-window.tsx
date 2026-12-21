@@ -325,9 +325,7 @@ function RunWindowDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>设置任务定时计划</DialogTitle>
-          <DialogDescription>
-            指定日期自动启动一次，到暂停时间后任务改为暂停；暂停后仍会继续完善已有漏洞报告。
-          </DialogDescription>
+          <DialogDescription>指定年月日自动启动和自动暂停，各执行一次。</DialogDescription>
         </DialogHeader>
         {!request.taskId && (
           <Label className="grid gap-1.5">
@@ -362,7 +360,9 @@ function RunWindowDialog({
             {enabled && (
               <>
                 <TaskRunWindowFields value={value} onChange={setValue} />
-                <p className="text-muted-foreground text-sm">自动暂停后任务进入暂停状态；已登记漏洞的报告会继续撰写并补全。</p>
+                <p className="text-muted-foreground text-sm">
+                  任务暂停时，自动撰写报告也会暂停。暂停期间仍可手动撰写报告，恢复任务后可继续自动补写。
+                </p>
               </>
             )}
             <p className="text-muted-foreground text-sm">新定时安排 {runWindowText(enabled ? value : undefined)}</p>
