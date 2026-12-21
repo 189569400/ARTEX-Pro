@@ -88,6 +88,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM finding_candidates WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -292,6 +295,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err := insertArchiveRows(tx, "finding_delivery_reports", remappedTables["finding_delivery_reports"]); err != nil {
 		return nil, fmt.Errorf("restore finding_delivery_reports: %w", err)
 	}
+	if err := restoreCandidatesTx(tx, snapshot, expID, assetMap); err != nil {
+		return nil, err
+	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
@@ -433,7 +439,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
-		"finding_delivery_reports": true,
+		"finding_delivery_reports": true, "finding_candidates": true, "finding_candidate_traffic": true,
 		"task_cyberspace_evidence": true, "task_cyberspace_candidates": true, "task_cyberspace_reviews": true,
 		"task_redteam_authorization_scopes": true,
 		"llm_records":                       true, "llm_usage": true, "task_llm_usage_reservations": true,

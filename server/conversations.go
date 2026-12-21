@@ -1205,6 +1205,9 @@ func (s *Server) runTriggeredRun(execution context.Context, item triggeredRun) {
 func triggeredRunContext(ctx context.Context, item triggeredRun) context.Context {
 	if item.taskID > 0 {
 		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(item.taskID, 10))
+		// Keep task ownership visible to task-scoped tool checks after Chat
+		// preserves incoming RunInfo and adds only its session id.
+		ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: item.taskID})
 	}
 	if key := strings.TrimSpace(item.agentKey); key != "" {
 		ctx = llmrec.WithWorker(ctx, key)

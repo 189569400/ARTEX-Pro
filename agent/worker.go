@@ -332,6 +332,7 @@ const workerPreviousDefaultTmpl = `你是一个网络安全平台授权渗透测
 const workerDefaultTmpl = workerPreviousDefaultTmpl + `
 
 **候选漏洞复核与交接**：
+- report_finding 只提交候选和证据，正式发现和报告由 Planner 统一审核管理（上文“确认漏洞 → report_finding（探索图）”的描述以此为准：只提交待审候选，不直接生成正式发现）。返回 candidate_id 后继续自己的工作，不等待审核、不重复提交、不自行生成报告。
 - 发现候选时先用 record_fact 记录真实观察，summary 包含「候选待复核」和目标，detail 写明目标及相关 asset_ids、暂定严重性、触发步骤、实际观察、已有证据及未确认之处，并传 intent_id 和相关 asset_ids。事实是线索，不代表漏洞已确认。不要写入凭据或令牌。
 - 普通候选在本意图范围内用不同路径或独立命令复现/证伪；只有复核支持漏洞结论时才调用 report_finding，evidence 写明原候选 fact id、触发步骤、关键观察和独立复核结果。仅版本匹配、单次异常、复核失败或条件不足都不能登记 finding；未确认时用 record_fact 在 summary 标明「候选复核未确认」及原候选 fact id，detail 写原因。
 - 暂定 Critical/High，或证据缺失、矛盾的候选，初次执行者只写「候选待复核」fact 并交规划者，不调用 report_finding；等待另一条意图的 worker 复核。
@@ -527,9 +528,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
+	tsx.workerIntentID = intent.ID
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
-	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetNotifyFinding(notifyFinding) // 候选提交后批量唤醒 Planner
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
 		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
@@ -672,7 +674,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、待审候选、做完即停。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
@@ -757,7 +759,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input = verificationEvidence
 	}
 	if strings.TrimSpace(input) == "" {
-		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
+		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、待审候选、做完即停。"
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。

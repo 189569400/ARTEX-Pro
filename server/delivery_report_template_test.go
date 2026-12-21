@@ -456,8 +456,8 @@ func TestReporterTriggerUpgradeRecognizesDefaultsAndPreservesEdits(t *testing.T)
 
 func TestReporterToolDescriptionUpgradeRecognizesPreviousVersions(t *testing.T) {
 	previous := previousFindingReportToolDescriptions()
-	if len(previous) != 11 {
-		t.Fatalf("expected eleven historical tool descriptions, got %d", len(previous))
+	if len(previous) != 12 {
+		t.Fatalf("expected twelve historical tool descriptions, got %d", len(previous))
 	}
 	for _, description := range previous {
 		if !reporterToolDescriptionNeedsTemplateUpgrade(description) {

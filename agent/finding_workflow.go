@@ -14,7 +14,7 @@ import (
 // steer the reporting worker instead of creating another report.
 const DuplicateFindingNoticePrefix = "【重复上报已合并】"
 
-const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 report_finding 第一行的数字用于证据工具，也不要遇到编号错误后猜测其他数字。"
+const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 candidate_id 用于证据工具，也不要遇到编号错误后猜测其他数字。"
 
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session
@@ -29,17 +29,38 @@ func IsFindingTrafficBindingEnabled() bool {
 	return findingTrafficBindingEnabled()
 }
 
+const CandidateNoticePrefix = "【发现候选待审】"
+
+const candidateSubmissionGuidance = "\n\n**发现候选交接**：report_finding 仅提交待审候选和证据。正式发现和报告由主 Agent（Planner）统一管理。先用 list_findings 查重，仅提交有实质增量的证据，填写 vuln_family 和可选 root_cause_key。candidate_id 不能充当 finding_id 或 finding_node_id。提交后无需等待，不要重复上报，不要自行生成报告。"
+
 // Applied after ToolResolve: user descriptions and prompts remain intact, while
 // all actual reporters (including Planner and custom chat agents) see the same
 // API contract. Disabled/unbound tools are never reintroduced here.
 func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
+	if agentKey != "planner" {
+		tools = toolsExcept(tools, "list_finding_candidates", "review_finding_candidate")
+	}
+	if agentKey == "worker" {
+		tools = toolsExcept(tools, "update_finding_report")
+	}
 	tools = append([]actool.CoreTool(nil), tools...)
 	reportGuidance := ""
 	for i, tool := range tools {
+		if tool.Name() == "report_finding" {
+			reportGuidance += candidateSubmissionGuidance
+			description := strings.Replace(tool.Description(), "返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", "返回待审核的 candidate_id。", 1)
+			if description != tool.Description() {
+				tools[i] = DecorateTool(tool, description, tool.InputSchema())
+			}
+		}
 		if tool.Name() == "update_finding_report" {
-			reportGuidance = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + deliveryReportFieldContinuationGuidance
-			if !strings.Contains(tool.Description(), DeliveryReportSaveGuidance) {
-				tools[i] = DecorateTool(tool, tool.Description()+"\n"+DeliveryReportSaveGuidance, tool.InputSchema())
+			reportGuidance += DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + deliveryReportFieldContinuationGuidance
+			description := strings.Replace(tool.Description(), "report_finding 第一行的数字", "正式发现触发消息中的节点编号", 1)
+			if !strings.Contains(description, DeliveryReportSaveGuidance) {
+				description += "\n" + DeliveryReportSaveGuidance
+			}
+			if description != tool.Description() {
+				tools[i] = DecorateTool(tool, description, tool.InputSchema())
 			}
 		}
 	}
@@ -76,7 +97,7 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 		note := ""
 		switch tool.Name() {
 		case "report_finding":
-			note = "\n默认由报告 Agent 在编写报告前核对并绑定流量。上报者在 evidence 中保留验证命令、关键输出、已有的真实流量 ID 及其用途，供报告 Agent 对照执行记录核实；无需为绑定额外查包。兼容显式即时绑定：traffic_refs 或 evidence_hint_id 可提交已核实的引用，后者读取本任务指定 hint 的结构化引用；任一无效则本次上报全部失败。TCP/无包不需要这些可选参数。返回 finding_id 与 finding_node_id 分别表示独立记录和探索节点。"
+			note = "\n默认由报告 Agent 在编写报告前核对并绑定流量。上报者在 evidence 中保留验证命令、关键输出、已有的真实流量 ID 及其用途，供报告 Agent 对照执行记录核实；无需为绑定额外查包。兼容显式即时绑定：traffic_refs 或 evidence_hint_id 可提交已核实的引用，后者读取本任务指定 hint 的结构化引用；任一无效则本次上报全部失败。TCP/无包不需要这些可选参数。返回 candidate_id 供审核。"
 		case "add_hint", "add_task_hint":
 			note = "\n交接已确认漏洞时，在对应提示的 traffic_refs 中保留已核实流量的 ID、用途、说明和顺序（单条放顶层，批量放对应 hints 元素），并在 text 中说明它证明的具体漏洞。调用方不能只交接文字而丢弃已有流量引用。未核实的候选不能作为证据传递。"
 		case "get_finding_traffic", "bind_finding_traffic", "list_findings", "list_task_findings", "node_detail", "get_task_node_detail", "update_finding_report":
@@ -89,9 +110,6 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 	guidance := reportGuidance
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
 		guidance += "\n\n**流量证据交接（可选）**：自动绑定默认由报告 Agent 在漏洞入库后、编写报告前完成。上报者应在 evidence 保留验证命令、关键输出、已有真实流量 ID 及其用途，任务中带 intent_id，便于报告 Agent 追溯；不必为了绑定额外查包。Auto / Planner 代为上报时不要丢弃执行者已有的引用。add_hint / add_task_hint 可用 traffic_refs 交接；显式即时绑定仍兼容 report_finding 的 traffic_refs / evidence_hint_id。TCP 或无包时正常登记，不能猜测 ID，也不能仅为补包重复探测。"
-		if has["report_finding"] {
-			guidance += "\n\n**发现去重与合并**：发现报告由主 Agent（Planner）统一管理；调用 report_finding 前先用 list_findings 检查同一 target_endpoint 与同一漏洞家族/根因的已有发现；已存在时不要重复上报，仅在 evidence 补充新证据（服务端按端点+家族+根因确定性合并到主发现并返回 finding merged，不创建新发现、不重复触发报告）。主 Agent 会收到重复上报事件并通过 steer_work 告知该子agent该报告已由其它子agent上报过。建议填写 vuln_family（如 unauthorized_access/default_credentials/rce/file_read/info_disclosure 等）与可选 root_cause_key（不同根因用不同值）以便合并。"
-		}
 		if has["add_task_hint"] && !has["add_hint"] {
 			guidance += "\n平台对话没有任务上下文时，不直接调用 report_finding；通过 add_task_hint 向已有对应任务交接，由任务 Agent 登记，并用 list_task_findings 核对结果。"
 		}
@@ -100,7 +118,7 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 		}
 	}
 	if has["update_finding_report"] && has["bind_finding_traffic"] && has["get_finding_traffic"] {
-		guidance += "\n\n**报告前自动关联流量（已开启）**：你负责为本次触发的漏洞核对并绑定流量，再撰写报告。先从 report_finding 返回 JSON 或 get_task_node_detail / list_task_findings 取得明确的 finding_id 与 finding_node_id。读取漏洞详情、对应意图的执行记录及已有证据清单，优先使用上报者交接的真实 ID。若本次验证为 HTTP 且流量工具可用，用 traffic_search 筛选候选，再用 traffic_get 逐条核实请求/响应确实支持该漏洞；域名和时间只用于筛选，不证明归属。将确认的流量用 bind_finding_traffic(finding_id, traffic_refs) 关联：组成漏洞利用或触发链路、需要按顺序核对的请求标记为 proof；baseline、verification、supporting 用于对照和报告证据。每个 proof 的 note 写明该步骤的实际作用。绑定关系仅用于证据核对，不会导出或写入交付报告的 Burp 原始请求。只能操作本次漏洞，不重复创建漏洞或重新探测目标。绑定成功后重新调用 get_finding_traffic 获取最新 version，读取所需正文，再将实际读取的 version 作为 evidence_version 传给 update_finding_report（其 finding_id 参数仍用 finding_node_id）。已有绑定不必重复追加。TCP、未采集、工具不可用或没有确切匹配时，跳过自动绑定，依据文字/命令证据正常写报告并说明原因，不得为凑齐流量而猜测。绑定失败不宣称成功；保留已有证据并在报告说明未绑定原因。"
+		guidance += "\n\n**报告前自动关联流量（已开启）**：你负责为本次触发的漏洞核对并绑定流量，再撰写报告。先从正式发现触发消息或 get_task_node_detail / list_task_findings 取得明确的 finding_id 与 finding_node_id。读取漏洞详情、对应意图的执行记录及已有证据清单，优先使用上报者交接的真实 ID。若本次验证为 HTTP 且流量工具可用，用 traffic_search 筛选候选，再用 traffic_get 逐条核实请求/响应确实支持该漏洞；域名和时间只用于筛选，不证明归属。将确认的流量用 bind_finding_traffic(finding_id, traffic_refs) 关联：组成漏洞利用或触发链路、需要按顺序核对的请求标记为 proof；baseline、verification、supporting 用于对照和报告证据。每个 proof 的 note 写明该步骤的实际作用。绑定关系仅用于证据核对，不会导出或写入交付报告的 Burp 原始请求。只能操作本次漏洞，不重复创建漏洞或重新探测目标。绑定成功后重新调用 get_finding_traffic 获取最新 version，读取所需正文，再将实际读取的 version 作为 evidence_version 传给 update_finding_report（其 finding_id 参数仍用 finding_node_id）。已有绑定不必重复追加。TCP、未采集、工具不可用或没有确切匹配时，跳过自动绑定，依据文字/命令证据正常写报告并说明原因，不得为凑齐流量而猜测。绑定失败不宣称成功；保留已有证据并在报告说明未绑定原因。"
 	}
 	if guidance != "" || has["get_finding_traffic"] || has["update_finding_report"] {
 		guidance += findingIDGuidance

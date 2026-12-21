@@ -606,10 +606,33 @@ UPDATE tasks
 
 // SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
 // terminal, so a completed↔timeout race resolves to the first writer (won=true).
-// Returns won=false (no error) when another terminal status already stuck — the
-// caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
+// A pending review also blocks done. A deadline may still settle as timeout.
+// Non-terminal transitions and re-runs use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
-	res, err := d.Exec(`
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Serialize with a late submission. Read pending in a fresh statement after
+	// acquiring the task row, even if the submitter committed while we waited.
+	if status == "done" {
+		var expID int64
+		if err := tx.QueryRow("SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE", id).Scan(&expID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		var pending bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM finding_candidates WHERE exploration_id=$1 AND status='pending')", expID).Scan(&pending); err != nil {
+			return false, err
+		}
+		if pending {
+			return false, nil
+		}
+	}
+	res, err := tx.Exec(`
 UPDATE tasks
    SET status = $1,
        completed_at = COALESCE(completed_at, now())
@@ -617,8 +640,11 @@ UPDATE tasks
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, tx.Commit()
 }
 
 // StampFirstRun records a task's first-real-run moment and computes its absolute

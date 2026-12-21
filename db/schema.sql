@@ -1469,6 +1469,52 @@ CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_order ON finding_traffic_bindings(finding_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_snapshot ON finding_traffic_bindings(snapshot_id);
 
+-- 一份提交对应一份不可覆盖的原文。正式发现删除后仍可追溯当时的审核决定。
+CREATE TABLE IF NOT EXISTS finding_candidates (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    intent_id BIGINT NOT NULL DEFAULT 0,
+    worker TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    root_cause_key TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    traffic_refs JSONB NOT NULL,
+    checked_quotes JSONB NOT NULL,
+    check_status TEXT NOT NULL,
+    check_note TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    finding_node_id BIGINT,
+    finding_id BIGINT,
+    review_action TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reject_reason TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id,submission_id),
+    CHECK (
+      (status='pending' AND review_action='' AND reviewed_by='' AND reject_reason=''
+          AND finding_node_id IS NULL AND finding_id IS NULL)
+      OR (status='rejected' AND review_action='reject' AND reviewed_by='planner'
+          AND reject_reason IN ('insufficient_evidence','false_positive','out_of_scope','needs_rework')
+          AND finding_node_id IS NULL AND finding_id IS NULL)
+      OR (reviewed_by='planner' AND reject_reason='' AND finding_node_id IS NOT NULL AND finding_id IS NOT NULL
+          AND ((status='accepted' AND review_action='accept') OR (status='merged' AND review_action IN ('accept','merge'))))
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_finding_identity_lookup ON exploration_nodes(exploration_id,(payload->'finding_identity'->>'key'),id) WHERE kind='finding';
+CREATE INDEX IF NOT EXISTS idx_finding_candidates_queue ON finding_candidates(exploration_id,status,id);
+CREATE INDEX IF NOT EXISTS idx_finding_candidates_identity ON finding_candidates(task_id,dedupe_key,id) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS finding_candidate_traffic (
+    candidate_id BIGINT NOT NULL REFERENCES finding_candidates(id) ON DELETE CASCADE,
+    snapshot_id TEXT NOT NULL REFERENCES traffic_evidence_snapshots(id),
+    position INTEGER NOT NULL CHECK (position>=0),
+    PRIMARY KEY(candidate_id,position),
+    UNIQUE(candidate_id,snapshot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_traffic_snapshot ON finding_candidate_traffic(snapshot_id);
+
 -- =====================================================================
 -- M. 后端日志持久化
 -- =====================================================================

@@ -98,13 +98,24 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	}
 	report := workflowTool(t, tools, "report_finding")
 	result := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "Planner handoff fixture", "evidence_hint_id": hints.IDs[0]}, false)
-	var recorded db.RecordedFinding
-	if err := json.Unmarshal([]byte(strings.SplitN(result, "\n", 2)[1]), &recorded); err != nil {
+	var candidate db.FindingCandidate
+	if err := json.Unmarshal([]byte(result), &candidate); err != nil || candidate.ID <= 0 || candidate.FindingID != 0 || candidate.TrafficCount != 3 || notices != 1 {
+		t.Fatal("bad candidate", err)
+	}
+	if err := s.m.SetTaskPaused(task.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	if recorded.FindingID == recorded.NodeID || len(recorded.Traffic.Bindings) != 3 || notices != 1 {
-		t.Fatal("bad finding/traffic result", result)
+	review := workflowTool(t, tools, "review_finding_candidate")
+	accepted := workflowCall(t, ctx, review, map[string]any{"candidate_id": candidate.ID, "action": "accept"}, false)
+	var recorded db.RecordedFinding
+	if err := json.Unmarshal([]byte(accepted), &recorded); err != nil {
+		t.Fatal(err)
 	}
+	traffic, err := pg.GetFindingTraffic(ctx, recorded.FindingID)
+	if err != nil || recorded.FindingID == recorded.NodeID || len(traffic.Bindings) != 3 {
+		t.Fatal("bad finding/traffic result", err)
+	}
+	recorded.Traffic = traffic
 	for i, b := range recorded.Traffic.Bindings {
 		if b.Snapshot.SourceTrafficID != refs[i].TrafficID || b.Role != refs[i].Role || b.Note != refs[i].Note {
 			t.Fatalf("handoff mismatch: %+v", b)
@@ -158,25 +169,27 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	t.Cleanup(func() { pg.DeleteTask(childRow.ID) })
 	childCtx := agent.WithRunInfo(ctx, agent.RunInfo{TaskID: childRow.ID})
 	workflowCall(t, childCtx, bind, input, true)
+	update := s.toolUpdateFindingReport()
+	reportInput := map[string]any{"finding_id": recorded.NodeID, "report": "fixture", "evidence_version": recorded.Traffic.Version}
+	workflowCall(t, childCtx, update, reportInput, true)
+	workflowCall(t, agent.WithRunInfo(ctx, agent.RunInfo{TaskID: *f.TaskID, IntentID: 1}), update, reportInput, true)
 	workflowCall(t, childCtx, s.toolGetFindingTraffic(), map[string]any{"finding_id": recorded.FindingID}, false)
 	// Existing, already assembled tools must honor a later switch-off.
 	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
 	}
 	workflowCall(t, ctx, bind, input, true)
-	// Turning binding off must still save a confirmed finding from an already
-	// assembled tool, even if the model sends the old optional evidence fields.
-	offResult := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "off", "evidence_hint_id": hints.IDs[0]}, false)
-	var offRecord struct {
-		db.RecordedFinding
-		EvidenceStatus string `json:"evidence_status"`
-		EvidenceNote   string `json:"evidence_note"`
+	// A stale schema may still send hints and quotes. Keep the hint id for audit
+	// without reading traffic or persisting unverified quotes while disabled.
+	offResult := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "off", "evidence_hint_id": hints.IDs[0],
+		"evidence_quotes": []map[string]any{{"traffic_id": refs[0].TrafficID, "side": "response", "quote": "quoted response body"}}}, false)
+	var offRecord db.FindingCandidate
+	if err := json.Unmarshal([]byte(offResult), &offRecord); err != nil || offRecord.ID <= 0 || offRecord.TrafficCount != 0 || !strings.Contains(offResult, "已关闭") {
+		t.Fatal("disabled binding discarded candidate or bound evidence", err)
 	}
-	if err := json.Unmarshal([]byte(strings.SplitN(offResult, "\n", 2)[1]), &offRecord); err != nil {
-		t.Fatal(err)
-	}
-	if offRecord.FindingID <= 0 || len(offRecord.Traffic.Bindings) != 0 || offRecord.EvidenceStatus != "not_bound" || !strings.Contains(offRecord.EvidenceNote, "已关闭") {
-		t.Fatal("disabled binding discarded finding or bound evidence", offResult)
+	rows, err := task.Store.FindingCandidates(ctx, "", offRecord.ID, 0)
+	if err != nil || len(rows) != 1 || rows[0].Detail.EvidenceHintID != hints.IDs[0] || len(rows[0].Detail.EvidenceQuotes) != 0 || len(rows[0].CheckedQuotes) != 0 {
+		t.Fatal("lost hint provenance or kept disabled quotes", err)
 	}
 	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TCP", "severity": "low", "summary": "no packet needed"}, false)
 	if notices != 3 {

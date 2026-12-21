@@ -289,12 +289,20 @@ func (sc *Scheduler) step() {
 	if len(triggers) == 0 {
 		return
 	}
-	sc.fireIntervals(triggers)
-	sc.fireFindings(triggers)
-	sc.fireGoals(triggers)
-	sc.fireTaskTimeouts(triggers)
-	sc.fireToolCalls(triggers)
-	sc.fireTaskCreates(triggers)
+	// Reporter work must identify a committed finding. Timers, task events and
+	// arbitrary tool output cannot authorize a new report.
+	ordinary := make([]*db.AgentTrigger, 0, len(triggers))
+	for _, tr := range triggers {
+		if !strings.EqualFold(tr.AgentKey, "reporter") {
+			ordinary = append(ordinary, tr)
+		}
+	}
+	sc.fireIntervals(ordinary)
+	sc.fireFindings(ordinary)
+	sc.fireGoals(ordinary)
+	sc.fireTaskTimeouts(ordinary)
+	sc.fireToolCalls(ordinary)
+	sc.fireTaskCreates(ordinary)
 	sc.recoverIncompleteFindingReports(triggers)
 	sc.dispatchTriggerRuns()
 }
@@ -384,7 +392,7 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
-		if tr.OnFinding {
+		if tr.OnFinding && !strings.EqualFold(tr.AgentKey, "reporter") {
 			want = append(want, tr)
 		}
 	}
@@ -572,7 +580,7 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
-		if tr.OnToolCall && len(tr.ToolNames) > 0 {
+		if tr.OnToolCall && len(tr.ToolNames) > 0 && !strings.EqualFold(tr.AgentKey, "reporter") {
 			want = append(want, tr)
 		}
 	}
@@ -596,11 +604,6 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			maxID = e.NodeID
 		}
 		if len(want) == 0 {
-			continue
-		}
-		// A failed finding write has no committed finding to report. Merged duplicates
-		// were not reported as a new finding, so they must not start a new report run.
-		if e.Tool == "report_finding" && (e.ToolIsErr || strings.HasPrefix(strings.TrimSpace(e.ToolOutput), "finding merged")) {
 			continue
 		}
 		errTag := ""

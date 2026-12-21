@@ -4916,6 +4916,14 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		HoneypotWarningSignals: warnings, HoneypotWarningLabels: warningLabels,
 		HoneypotSignals: honeypotSignals, HoneypotCaptures: honeypotCaptures,
 	})
+	pending, err := t.Store.PendingFindingCandidates(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法核对待审候选数量")
+		return
+	}
+	if pending > 0 {
+		md += fmt.Sprintf("\n\n当前仍有 %d 条发现候选待审核（pending），未计入正式发现。\n", pending)
+	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))

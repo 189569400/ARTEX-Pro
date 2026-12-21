@@ -97,7 +97,7 @@ func TestReportFindingRejectsAvoidedTargetEndpoint(t *testing.T) {
 		"target_endpoint": map[string]any{"asset_id": otherAssetID, "port": 9443, "scheme": "https"},
 	})
 	otherResult, err := tools.addFinding().Call(context.Background(), otherPayload, nil)
-	if err != nil || !strings.HasPrefix(otherResult.Flatten(), "finding recorded: ") {
+	if err != nil || !strings.Contains(otherResult.Flatten(), `"status":"pending"`) {
 		t.Fatalf("other service should remain reportable: err=%v result=%s", err, otherResult.Flatten())
 	}
 }

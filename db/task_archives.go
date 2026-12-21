@@ -566,6 +566,10 @@ func archiveAssetIDsQuery() string {
 UNION SELECT link.asset_id FROM task_asset_links link WHERE link.task_id=$1
 UNION SELECT anchor.asset_id FROM exploration_anchors anchor
       JOIN exploration_nodes node ON node.id=anchor.node_id WHERE node.exploration_id=$2
+UNION SELECT value::bigint FROM finding_candidates c
+      CROSS JOIN LATERAL jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(c.payload->'AssetIDs')='array' THEN c.payload->'AssetIDs' ELSE '[]'::jsonb END
+      ) value WHERE c.task_id=$1 AND value ~ '^[0-9]+$'
 UNION SELECT value::bigint FROM findings finding
       CROSS JOIN LATERAL jsonb_array_elements_text(
         CASE WHEN jsonb_typeof(finding.asset_ids)='array' THEN finding.asset_ids ELSE '[]'::jsonb END
@@ -628,8 +632,10 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_delivery_reports", `SELECT * FROM finding_delivery_reports WHERE task_id=$1 ORDER BY finding_id`, []any{taskID}},
+		{"finding_candidates", `SELECT * FROM finding_candidates WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_candidate_traffic", `SELECT b.* FROM finding_candidate_traffic b JOIN finding_candidates c ON c.id=b.candidate_id WHERE c.task_id=$1 ORDER BY b.candidate_id,b.position`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
-		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
+		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) OR EXISTS(SELECT 1 FROM finding_candidate_traffic b JOIN finding_candidates c ON c.id=b.candidate_id WHERE b.snapshot_id=s.id AND c.task_id=$1) ORDER BY s.id`, []any{taskID}},
 		{"llm_records", `SELECT * FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
 		{"llm_usage", `SELECT * FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2 ORDER BY id`, []any{strconv.FormatInt(taskID, 10), expID}},
 		{"task_llm_usage_reservations", `SELECT id,task_id,reserved_tokens,'uncertain' AS state,created_at FROM task_llm_usage_reservations WHERE task_id=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},

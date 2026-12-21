@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -425,7 +427,7 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 
 func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 	return roTool("get_task_node_detail",
-		"读指定任务里某个探索图节点的完整内容(发现/事实/意图/目标：摘要 + 详情/证据/PoC)。id 为探索节点 id(如 report_finding 返回、或 list_task_findings 里的 id)。写漏洞报告前用它取该漏洞的完整证据。",
+		"读指定任务里某个探索图节点的完整内容(发现/事实/意图/目标：摘要 + 详情/证据/PoC)。id 为探索节点 id(使用正式发现触发消息或 list_task_findings 里的 id)。写漏洞报告前用它取该漏洞的完整证据。",
 		objSchema(map[string]any{
 			"task_id": strParam("任务 id"),
 			"id":      map[string]any{"type": "integer", "description": "探索图节点 id(非资产 id)"},
@@ -468,10 +470,13 @@ const previousDeliveryReportSaveGuidanceV10 = `以下结构和写作要求只适
 复现步骤和攻击链只使用记录中的身份条件、工具、命令、请求行、次数与结果；未记录时明确写未记录，不添加命令、工具、认证动作或测试结果。`
 const previousFindingReportToolDescriptionTemplateV10 = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + previousDeliveryReportSaveGuidanceV10 + "保存时 ARTEX 会在证据说明内成对附加全部已绑定 HTTP 请求和响应。正文按材料用途称呼，不抄写内部证据 ID 或重复报文。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
 
-const findingReportToolDescription = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + agent.DeliveryReportSaveGuidance + "交付报告的“Burp 复现”必须按漏洞利用顺序包含完整 HTTP 请求；下载包只从该章节生成，不读取、不关联已绑定 HTTP 流量或内部证据编号。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
+const previousFindingReportToolDescriptionV11 = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + agent.DeliveryReportSaveGuidance + "交付报告的“Burp 复现”必须按漏洞利用顺序包含完整 HTTP 请求；下载包只从该章节生成，不读取、不关联已绑定 HTTP 流量或内部证据编号。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
+
+const findingReportToolDescription = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（正式发现触发消息中的节点编号）。" + agent.DeliveryReportSaveGuidance + "交付报告的“Burp 复现”必须按漏洞利用顺序包含完整 HTTP 请求；下载包只从该章节生成，不读取、不关联已绑定 HTTP 流量或内部证据编号。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
 
 func previousFindingReportToolDescriptions() []string {
 	return []string{
+		previousFindingReportToolDescriptionV11,
 		previousFindingReportToolDescription,
 		previousFindingReportToolDescriptionTemplateV1,
 		previousFindingReportToolDescriptionTemplateV2,
@@ -503,7 +508,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
 		findingReportToolDescription,
 		objSchema(map[string]any{
-			"finding_id":       map[string]any{"type": "integer", "description": "目标漏洞 id(report_finding 返回的 id)"},
+			"finding_id":       map[string]any{"type": "integer", "description": "正式发现的 finding_node_id，禁止使用 candidate_id"},
 			"report":           strParam("详细报告全文,Markdown 格式"),
 			"delivery_report":  strParam("与详细报告同次撰写的开发交付报告全文，Markdown 格式；固定二级标题依次为：" + agent.DeliveryReportSectionOrder),
 			"cvss_vector":      strParam("AI 根据证据给出的完整 CVSS 4.0 Base 向量，按 AV/AC/AT/PR/UI/VC/VI/VA/SC/SI/SA 顺序"),
@@ -531,6 +536,24 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
+			run := agent.RunInfoFrom(ctx)
+			if run.IntentID > 0 {
+				return actool.Errorf("Worker 只能提交候选，不能写入正式报告"), nil
+			}
+			var resolvedFindingID int64
+			if run.TaskID > 0 {
+				findingID, err := s.m.pg.FindingIDByNodeID(nodeID)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(仅允许更新正式发现)", nodeID)), nil
+					}
+					return actool.Errorf(err.Error()), nil
+				}
+				resolvedFindingID = findingID
+				if err := s.agentFindingTrafficAccess(ctx, findingID, true); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			}
 			var n int64
 			var err error
 			if a.DeliveryReport != "" || a.CVSSVector != "" {
@@ -553,12 +576,16 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
-				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
+				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(仅允许更新正式发现)", nodeID)), nil
 			}
 			if a.EvidenceQuotes != nil || a.Counterevidence != nil {
-				findingID, findErr := s.m.pg.FindingIDByNodeID(nodeID)
-				if findErr != nil {
-					return actool.Errorf(findErr.Error()), nil
+				findingID := resolvedFindingID
+				if findingID == 0 {
+					var findErr error
+					findingID, findErr = s.m.pg.FindingIDByNodeID(nodeID)
+					if findErr != nil {
+						return actool.Errorf(findErr.Error()), nil
+					}
 				}
 				if err := s.evidenceStore().UpdateFindingEvidence(ctx, findingID, a.EvidenceQuotes, a.Counterevidence); err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -672,6 +699,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessageV11() // 移除触发消息中重复的报告写作规则
 	s.seedFindingTrafficTools()          // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
+	s.upgradeFindingCandidateToolSurface() // 候选审核后编号说明同步，保留用户编辑
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -805,6 +833,71 @@ func (s *Server) upgradeFindingReportToolDescriptionV3() {
 	}
 	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
 		log.Printf("[reporter] 保存 Burp 复现包工具说明迁移标记失败: %v", err)
+	}
+}
+
+// upgradeFindingCandidateToolSurface replaces only known default descriptions
+// and schema hints that still point models at report_finding returning a formal
+// finding id. User-edited descriptions and other schema changes survive.
+func (s *Server) upgradeFindingCandidateToolSurface() {
+	const flag = "finding_candidate_tool_surface_v1"
+	if v, _, err := s.m.pg.GetSetting(flag); err != nil {
+		log.Printf("[tools] 读取发现候选工具说明迁移标记失败: %v", err)
+		return
+	} else if v == "true" {
+		return
+	}
+	report := s.toolUpdateFindingReport()
+	reportSchema, err := json.Marshal(report.InputSchema())
+	if err != nil {
+		log.Printf("[tools] 编码报告工具 schema 失败: %v", err)
+		return
+	}
+	if current, err := s.m.pg.GetTool(report.Name()); err != nil {
+		log.Printf("[tools] 读取报告工具配置失败: %v", err)
+		return
+	} else if current != nil && current.System {
+		if reporterToolDescriptionNeedsTemplateUpgrade(current.Description) {
+			if err := s.m.pg.RefreshToolDefaults(report.Name(), report.Description(), reportSchema); err != nil {
+				log.Printf("[tools] 刷新报告工具说明失败: %v", err)
+				return
+			}
+		} else if _, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,'{properties,finding_id,description}',to_jsonb($2::text)),updated_at=now()
+WHERE key=$1 AND system AND schema->'properties'->'finding_id'->>'description'=$3`,
+			report.Name(), "正式发现的 finding_node_id，禁止使用 candidate_id", "目标漏洞 id(report_finding 返回的 id)"); err != nil {
+			log.Printf("[tools] 更新报告工具 finding_id 说明失败: %v", err)
+			return
+		}
+	}
+	const previousNodeDetail = "读指定任务里某个探索图节点的完整内容(发现/事实/意图/目标：摘要 + 详情/证据/PoC)。id 为探索节点 id(如 report_finding 返回、或 list_task_findings 里的 id)。写漏洞报告前用它取该漏洞的完整证据。"
+	if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='get_task_node_detail' AND system AND description=$2`,
+		s.toolGetTaskNodeDetail().Description(), previousNodeDetail); err != nil {
+		log.Printf("[tools] 更新节点详情工具说明失败: %v", err)
+		return
+	}
+	const previousFindingTraffic = "读取漏洞已绑定的真实流量证据，不依赖捕获开关。finding_id 使用 report_finding JSON 返回的独立漏洞记录 ID（不是第一行的探索节点 ID）。先不传 binding_id 获取清单及 version；空清单是正常情况，TCP 等非 HTTP 漏洞或未采集时仍可依据文字/命令证据编写报告，不强制绑定。有绑定时按 binding_id、side(request/response)、offset 分段读取正文。写报告时将读取的 version 作为 evidence_version 传给 update_finding_report，后者 finding_id 仍使用探索节点 ID。"
+	if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='get_finding_traffic' AND system AND description=$2`,
+		s.toolGetFindingTraffic().Description(), previousFindingTraffic); err != nil {
+		log.Printf("[tools] 更新流量证据工具说明失败: %v", err)
+		return
+	}
+	const previousReportFinding = "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。"
+	var reportFindingDesc string
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if seed.Key == "report_finding" {
+			reportFindingDesc = seed.Desc
+			break
+		}
+	}
+	if reportFindingDesc != "" {
+		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='report_finding' AND system AND description=$2`,
+			reportFindingDesc, previousReportFinding); err != nil {
+			log.Printf("[tools] 更新漏洞候选工具说明失败: %v", err)
+			return
+		}
+	}
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[tools] 保存发现候选工具说明迁移标记失败: %v", err)
 	}
 }
 
@@ -1966,7 +2059,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 }
 
 // seedReporterAgent 预置一个「报告撰写」自定义 agent(builtin=false，可在 UI 编辑/删除)：
-// 绑定 update_finding_report + 任务查询工具，并挂一个「report_finding 被调用即触发」的
+// 绑定 update_finding_report 和任务查询工具，沿用 report_finding 订阅配置的
 // 触发器 —— 每登记一个漏洞就唤起它写详细报告和交付报告。一次性(settings flag 守卫)：用户删掉后不再重建。
 // 依赖：orchestration 工具已在本函数上方 SeedTool 入库，故绑定得上。
 func (s *Server) seedReporterAgent() {
@@ -2002,8 +2095,7 @@ func (s *Server) seedReporterAgent() {
 	}); err != nil {
 		log.Printf("[reporter] 绑定工具失败: %v", err)
 	}
-	// 触发器：report_finding 被调用即触发（工具返回 "finding recorded: <id>" 带上 finding_id，
-	// 任务 id 也在触发消息里）。
+	// 保留旧订阅及恢复开关。仅在审核接受新正式发现的事务中入队。
 	if _, err := s.m.pg.CreateTrigger(&db.AgentTrigger{
 		AgentKey:        "reporter",
 		Enabled:         true,

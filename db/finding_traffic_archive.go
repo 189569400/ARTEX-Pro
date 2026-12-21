@@ -64,7 +64,49 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 		if _, err = tx.Exec(`INSERT INTO finding_traffic_bindings SELECT * FROM json_populate_recordset(NULL::finding_traffic_bindings,$1::json)`, string(raw)); err != nil {
 			return err
 		}
-		_, err = tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`)
+	}
+	bindings, err := decodeArchiveRows(snapshot.Tables["finding_candidate_traffic"])
+	if err != nil {
+		return err
+	}
+	for _, row := range bindings {
+		id, ok := jsonInt64(row["candidate_id"])
+		sid, _ := row["snapshot_id"].(string)
+		if !ok || !allowed[sid] {
+			return errors.New("invalid archived candidate evidence")
+		}
+		var owned bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_candidates WHERE id=$1 AND task_id=$2)`, id, snapshot.TaskID).Scan(&owned); err != nil {
+			return err
+		}
+		if !owned {
+			return errors.New("candidate outside archived task")
+		}
+	}
+	if err := insertArchiveRows(tx, "finding_candidate_traffic", snapshot.Tables["finding_candidate_traffic"]); err != nil {
+		return err
+	}
+	// A missing or extra binding would otherwise surface only when the Planner
+	// reviewed the restored candidate, after the archive had already been consumed.
+	var invalid bool
+	if err := tx.QueryRow(`SELECT EXISTS(
+  SELECT 1 FROM finding_candidates c
+  WHERE c.task_id=$1 AND (
+    jsonb_array_length(c.traffic_refs) <> (SELECT count(*) FROM finding_candidate_traffic b WHERE b.candidate_id=c.id)
+    OR EXISTS (
+      SELECT 1 FROM finding_candidate_traffic b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
+      WHERE b.candidate_id=c.id
+        AND (b.position >= jsonb_array_length(c.traffic_refs)
+             OR c.traffic_refs->b.position->>'traffic_id' IS DISTINCT FROM s.source_traffic_id)
+    )
+  ))`, snapshot.TaskID).Scan(&invalid); err != nil {
+		return err
+	}
+	if invalid {
+		return errors.New("incomplete archived candidate evidence")
+	}
+	if len(rows) > 0 || len(bindings) > 0 {
+		_, err = tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id) OR EXISTS(SELECT 1 FROM finding_candidate_traffic b WHERE b.snapshot_id=s.id)`)
 	}
 	return err
 }
@@ -82,4 +124,66 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 		}
 	}
 	return json.Marshal(rows)
+}
+
+// Remap only structured IDs. Original free-text evidence must survive a restore verbatim.
+func restoreCandidatesTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot, expID int64, mapping map[int64]int64) error {
+	rows, err := decodeArchiveRows(snapshot.Tables["finding_candidates"])
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+	for _, row := range rows {
+		task, _ := jsonInt64(row["task_id"])
+		exp, _ := jsonInt64(row["exploration_id"])
+		if task != snapshot.TaskID || exp != expID {
+			return errors.New("candidate outside archived task")
+		}
+		var in RecordFindingInput
+		var refs []TrafficRef
+		raw, err := json.Marshal(row["payload"])
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &in); err != nil {
+			return err
+		}
+		intent, _ := jsonInt64(row["intent_id"])
+		if in.TaskID != task || in.ExplorationID != exp || in.IntentID != intent || in.Worker != row["worker"] {
+			return errors.New("invalid archived candidate source")
+		}
+		raw, err = json.Marshal(row["traffic_refs"])
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &refs); err != nil {
+			return err
+		}
+		key, err := candidateSubmissionID(in, refs)
+		if err != nil {
+			return err
+		}
+		if key != row["submission_id"] {
+			return errors.New("invalid archived candidate submission")
+		}
+		for i, id := range in.AssetIDs {
+			if mapped, ok := mapping[id]; ok {
+				in.AssetIDs[i] = mapped
+			}
+		}
+		if in.TargetEndpoint != nil {
+			if mapped, ok := mapping[in.TargetEndpoint.AssetID]; ok {
+				in.TargetEndpoint.AssetID = mapped
+			}
+		}
+		row["payload"] = in
+		row["submission_id"], err = candidateSubmissionID(in, refs)
+		if err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	return insertArchiveRows(tx, "finding_candidates", raw)
 }

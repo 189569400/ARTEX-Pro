@@ -97,10 +97,11 @@ type ToolSet struct {
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
-	ownerNode int64
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	ownerNode      int64
+	workerIntentID int64
+	GoalMet        bool
+	Reason         string
+	writes         WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -240,20 +241,25 @@ type EnrichTrigger interface {
 // WriteCounts breaks down what a worker persisted this run, by node kind, so the
 // engine can log an accurate "wrote back" summary instead of lumping assets and
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
-// report_finding → Findings; each element of a batch counts once).
+// report_finding → Candidates; each element of a batch counts once).
 type WriteCounts struct {
-	Facts    int
-	Assets   int
-	Findings int
+	Facts      int
+	Assets     int
+	Findings   int
+	Candidates int
 }
 
 // Total is every node persisted this run, regardless of kind — the
 // "explored but persisted nothing" signal (Total == 0).
-func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings }
+func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings + w.Candidates }
 
 // String renders the per-kind breakdown for logs, e.g. "事实1 资产25 漏洞0".
 func (w WriteCounts) String() string {
-	return fmt.Sprintf("事实%d 资产%d 漏洞%d", w.Facts, w.Assets, w.Findings)
+	s := fmt.Sprintf("事实%d 资产%d 漏洞%d", w.Facts, w.Assets, w.Findings)
+	if w.Candidates > 0 {
+		s += fmt.Sprintf(" 待审候选%d", w.Candidates)
+	}
+	return s
 }
 
 // Writes reports what this run wrote back, split by node kind (so the engine can
@@ -357,6 +363,30 @@ func pid(raw json.RawMessage) int64 {
 }
 
 // pidList parses a list of ids (number|string), dropping zeros/invalids.
+// parseOptionalID treats omitted, JSON null and zero optional ids as absent
+// while rejecting other invalid values.
+func parseOptionalID(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return 0, true
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if n < 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
 func pidList(raw []json.RawMessage) []int64 {
 	var out []int64
 	for _, r := range raw {
@@ -1430,7 +1460,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if err := t.checkCandidateCompletion(ctx); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1474,7 +1507,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if err := t.checkCandidateCompletion(ctx); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			t.GoalMet = true
@@ -1486,7 +1522,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	description := "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。"
+	description := "提交发现候选供 Planner 审核，用 evidence 提供可复核证据，传当前 intent_id。只返回候选状态，candidate_id 不能用于撰写报告。"
 	if t.requireFindingEndpoint {
 		description += "此任务启用了蜜罐规避：target_endpoint 必须填写实际受影响服务的资产、端口和协议；已规避或隔离的端点不能登记为漏洞，也不能生成报告。"
 	}
@@ -1528,73 +1564,62 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.requireFindingEndpoint && a.TargetEndpoint == nil {
 			return actool.Errorf("此任务启用了蜜罐规避：report_finding 必须提供实际受影响服务的 target_endpoint（asset_id、port、scheme）"), nil
 		}
-		// Auto-binding off: ignore the evidence params instead of rejecting the call.
-		// stripTrafficParameters already removes them from the advertised schema, but
-		// models routinely emit fields anyway — failing here would discard a confirmed
-		// finding over a stray parameter. The success path below reports evidence_status
-		// "not_bound" with the "已关闭，可在页面人工关联" note, which is what the caller needs.
-		if !findingTrafficBindingEnabled() {
+		bindingEnabled := findingTrafficBindingEnabled()
+		hintID, hintOK := parseOptionalID(a.EvidenceHintID)
+		var unbound []db.TrafficRef
+		if !bindingEnabled {
+			// Stale tool schemas may still submit references. Keep the handoff
+			// for audit without reading hints or capturing bodies while disabled.
+			unbound = a.TrafficRefs
 			a.TrafficRefs, a.EvidenceQuotes, a.EvidenceHintID = nil, nil, nil
+			hintOK = true
 		}
-		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
+		intentID := pid(a.IntentID)
+		if t.workerIntentID > 0 {
+			if intentID != 0 && intentID != t.workerIntentID {
+				return actool.Errorf("候选只能引用当前 Worker 意图"), nil
+			}
+			intentID = t.workerIntentID
+		}
+		if !hintOK {
 			return actool.Errorf("evidence_hint_id 必须为有效的提示节点 ID；无交接提示时省略"), nil
 		}
 		refs, err := t.findingRefsFromHint(pid(a.EvidenceHintID), a.TrafficRefs)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, VulnFamily: a.VulnFamily, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
-		var recorded *db.RecordedFinding
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, VulnFamily: a.VulnFamily, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
+		input.EvidenceHintID, input.UnboundRefs = hintID, unbound
+		var candidate *db.FindingCandidate
 		if t.findingRecorder != nil {
-			recorded, err = t.findingRecorder.Record(ctx, input, refs)
-		} else if len(refs) > 0 {
-			return actool.Errorf("流量证据存储不可用；未登记漏洞"), nil
+			candidate, err = t.findingRecorder.SubmitCandidate(ctx, input, refs)
 		} else {
-			recorded, err = t.ts.RecordFinding(ctx, input)
+			candidate, err = t.ts.SubmitFindingCandidate(ctx, input, refs)
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		if t.notifyFinding != nil {
-			iid := input.IntentID
-			if iid <= 0 {
-				iid = t.ownerNode
-			}
-			summary := a.Summary
-			if recorded.Merged {
-				summary = fmt.Sprintf("%s主发现节点 #%d：%s", DuplicateFindingNoticePrefix, recorded.NodeID, a.Summary)
-			}
-			t.notifyFinding(iid, summary)
-		} else if t.notify != nil {
-			t.notify()
-		}
-		t.writes.Findings++
-		// Keep the first line's node-ID contract for existing reporter triggers.
-		for i := range recorded.Traffic.Bindings {
-			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
-			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
-		}
-		result := struct {
-			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
-		if len(recorded.Traffic.Bindings) == 0 {
-			result.EvidenceStatus = "not_bound"
-			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
-			if !findingTrafficBindingEnabled() {
-				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
+		if candidate.Changed {
+			t.writes.Candidates++
+			if t.notifyFinding != nil {
+				t.notifyFinding(intentID, fmt.Sprintf("%s #%d", CandidateNoticePrefix, candidate.ID))
+			} else if t.notify != nil {
+				t.notify()
 			}
 		}
-		if recorded.Merged {
-			result.EvidenceNote = fmt.Sprintf("该报告已由其它子agent上报过（主发现节点 #%d）；已合并证据，请勿重复上报。", recorded.NodeID)
+		note := "候选已提交，等待主 Agent 审核。无需等待，请勿重复上报或自行生成报告。"
+		switch {
+		case !candidate.Changed:
+			note = "已提交过，沿用原审核状态，请勿重复上报。"
+		case candidate.ExistingNodeID > 0:
+			note = fmt.Sprintf("已有兼容主发现节点 #%d，补充证据作为独立候选留待审核，请勿重复上报。", candidate.ExistingNodeID)
+		case candidate.SimilarID > 0:
+			note = fmt.Sprintf("已有同键候选 #%d，本次证据单独留档等待审核，请勿重复上报。", candidate.SimilarID)
 		}
-		raw, _ := json.Marshal(result)
-		prefix := "finding recorded"
-		if recorded.Merged {
-			prefix = "finding merged"
+		if !bindingEnabled && (hintID > 0 || len(unbound) > 0) {
+			note += " 自动绑定已关闭，引用仅留档，未新增绑定。"
 		}
-		return actool.Text(fmt.Sprintf("%s: %d\n%s", prefix, recorded.NodeID, raw)), nil
+		return candidateToolResult(candidate, note)
 	})
 }
 
@@ -2408,7 +2433,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
-		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
+		// Planner 自己提交的证据也经过相同审核事务。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
@@ -2421,6 +2446,9 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+	}
+	if t.worker == "planner" {
+		tools = append(tools, t.listFindingCandidates(), t.reviewFindingCandidate())
 	}
 	if t.targetHoneypotReporter != nil {
 		tools = append(tools, t.reportTargetHoneypotSignal())

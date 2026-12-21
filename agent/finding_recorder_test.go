@@ -14,7 +14,7 @@ import (
 
 type failingFindingRecorder struct{}
 
-func (failingFindingRecorder) Record(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error) {
+func (failingFindingRecorder) SubmitCandidate(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.FindingCandidate, error) {
 	return nil, errors.New("fixture persistence failed")
 }
 
@@ -33,21 +33,20 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 	ts.notifyFinding = func(int64, string) { notices++ }
 	for _, refs := range []string{"", `,"traffic_refs":[]`, `,"traffic_refs":null`} {
 		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"command output proves the finding"`+refs+`}`), nil)
-		if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
+		var c db.FindingCandidate
+		if err != nil || json.Unmarshal([]byte(res.Flatten()), &c) != nil || c.ID <= 0 || c.Status != "pending" || c.TrafficCount != 0 || c.FindingID != 0 {
 			t.Fatalf("optional traffic rejected: %v %s", err, res.Flatten())
 		}
-		var out db.RecordedFinding
-		if err := json.Unmarshal([]byte(strings.SplitN(res.Flatten(), "\n", 2)[1]), &out); err != nil {
-			t.Fatal(err)
-		}
-		f, err := d.GetFinding(out.FindingID)
-		if err != nil || f == nil || len(out.Traffic.Bindings) != 0 || f.Evidence != "command output proves the finding" {
-			t.Fatalf("lost non-HTTP evidence: %+v %v", f, err)
-		}
 	}
-	if notices != 3 {
-		t.Fatalf("successful reports notified %d times", notices)
+	queue, err := ts.ts.FindingCandidates(t.Context(), "", 0, 0)
+	if err != nil || len(queue) != 1 || notices != 1 || ts.Writes().Candidates != 1 {
+		t.Fatalf("queue=%d notices=%d error=%v", len(queue), notices, err)
 	}
+	rows, err := ts.ts.FindingCandidates(t.Context(), "", queue[0].ID, 0)
+	if err != nil || len(rows) != 1 || rows[0].Detail.Evidence != "command output proves the finding" {
+		t.Fatal("lost non-HTTP evidence", err)
+	}
+
 }
 
 func TestReportFindingAtomicContract(t *testing.T) {
@@ -84,20 +83,16 @@ func TestReportFindingAtomicContract(t *testing.T) {
 	}
 	ts.SetFindingRecorder(nil)
 	got := call(`{"vulnclass":"TEST","summary":"legacy report","severity":"low"}`)
-	lines := strings.SplitN(got, "\n", 2)
-	if len(lines) != 2 {
-		t.Fatal(got)
-	}
-	var out db.RecordedFinding
-	if err = json.Unmarshal([]byte(lines[1]), &out); err != nil {
+	var out db.FindingCandidate
+	if err = json.Unmarshal([]byte(got), &out); err != nil {
 		t.Fatal(err)
 	}
-	if lines[0] != fmt.Sprintf("finding recorded: %d", out.NodeID) || out.FindingID <= 0 || notices != 1 {
+	if out.ID <= 0 || out.Status != "pending" || out.NodeID != 0 || out.FindingID != 0 || notices != 1 {
 		t.Fatal(got)
 	}
-	f, err := d.GetFinding(out.FindingID)
-	if err != nil || f == nil || f.NodeID == nil || *f.NodeID != out.NodeID {
-		t.Fatalf("wrong finding/node mapping: %+v %v", f, err)
+	var count int
+	if err := d.QueryRow(`SELECT (SELECT count(*) FROM findings WHERE task_id=$1)+(SELECT count(*) FROM exploration_nodes WHERE exploration_id=$2 AND kind='finding')`, task.ID, task.ExplorationID).Scan(&count); err != nil || count != 0 {
+		t.Fatal("Worker published a finding", err)
 	}
 	if got = call(`{"vulnclass":"TEST","summary":"no storage","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "未登记") {
 		t.Fatal(got)
@@ -135,17 +130,17 @@ func TestDuplicateFindingNotifiesPlannerForSteering(t *testing.T) {
 	ts.SetNotifyFinding(func(_ int64, summary string) { notices = append(notices, summary) })
 	body := fmt.Sprintf(`{"vulnclass":"未授权访问","severity":"high","summary":"duplicate fixture","vuln_family":"missing_authentication","asset_ids":[%d],"target_endpoint":{"asset_id":%d,"port":9443,"scheme":"https"}}`, assetID, assetID)
 	first, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
-	if err != nil || !strings.HasPrefix(first.Flatten(), "finding recorded: ") {
-		t.Fatalf("first report failed: %v %s", err, first.Flatten())
+	var one, two db.FindingCandidate
+	if err != nil || json.Unmarshal([]byte(first.Flatten()), &one) != nil || !one.Changed {
+		t.Fatal("first submission", err)
 	}
 	second, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
-	if err != nil || !strings.HasPrefix(second.Flatten(), "finding merged: ") {
-		t.Fatalf("duplicate report was not merged: %v %s", err, second.Flatten())
+	if err != nil || json.Unmarshal([]byte(second.Flatten()), &two) != nil || two.Changed || two.ID != one.ID || len(notices) != 1 {
+		t.Fatal("retry created work", err)
 	}
-	if !strings.Contains(second.Flatten(), "已由其它子agent上报过") || !strings.Contains(second.Flatten(), "请勿重复上报") {
-		t.Fatalf("duplicate result missing steering hint: %s", second.Flatten())
-	}
-	if len(notices) != 2 || !strings.HasPrefix(notices[1], DuplicateFindingNoticePrefix) || !strings.Contains(notices[1], "主发现节点 #") {
-		t.Fatalf("planner duplicate notice missing: %#v", notices)
+	ts.worker = "work#2"
+	supplement, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
+	if err != nil || !strings.Contains(supplement.Flatten(), "已有同键候选") || !strings.Contains(supplement.Flatten(), "请勿重复上报") || len(notices) != 2 || !strings.HasPrefix(notices[1], CandidateNoticePrefix) {
+		t.Fatal("missing duplicate hint", err)
 	}
 }

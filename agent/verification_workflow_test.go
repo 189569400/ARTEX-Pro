@@ -180,8 +180,25 @@ func TestVerificationWorkflowUsesNativeWorkerAndPlanner(t *testing.T) {
 				t.Fatal(err)
 			}
 			findings, err := ts.ListByKind(db.KindFinding, 100)
-			if err != nil || (verified && (len(findings) != 1 || counts.Findings != 1 || !strings.Contains(string(findings[0].Payload), "independent verification"))) || (!verified && (len(findings) != 0 || counts.Facts != 1)) {
+			if err != nil || len(findings) != 0 || counts.Findings != 0 || (verified && counts.Candidates != 1) || (!verified && (counts.Candidates != 0 || counts.Facts != 1)) {
 				t.Fatalf("verified=%v findings=%+v counts=%+v err=%v", verified, findings, counts, err)
+			}
+			if verified {
+				queue, err := ts.FindingCandidates(t.Context(), "", 0, 0)
+				if err != nil || len(queue) != 1 || queue[0].IntentID != verification.ID || !strings.Contains(verifyProvider.system, "只提交候选") {
+					t.Fatal("candidate handoff", err)
+				}
+				plannerProvider.calls = []verificationCall{
+					{"list_finding_candidates", map[string]any{"candidate_id": queue[0].ID}},
+					{"review_finding_candidate", map[string]any{"candidate_id": queue[0].ID, "action": "accept"}},
+				}
+				if _, _, err = planner.Plan(t.Context(), task.ID, as, ts, "evaluate candidate", nil, nil); err != nil || !strings.Contains(plannerProvider.system, "逐条终审") {
+					t.Fatal("planner review", err)
+				}
+				findings, err = ts.ListByKind(db.KindFinding, 100)
+				if err != nil || len(findings) != 1 || !strings.Contains(string(findings[0].Payload), "independent verification") {
+					t.Fatal("accepted evidence", err)
+				}
 			}
 			if !verified {
 				result := callReadJSON(t, NewToolSet(ts, "planner").listFacts(), fmt.Sprintf(`{"q":"fact %d"}`, candidateID))

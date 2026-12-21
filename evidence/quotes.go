@@ -35,7 +35,7 @@ func (s *Store) checkEvidenceQuotes(ctx context.Context, quotes []db.FindingEvid
 		return append([]db.FindingEvidenceQuote(nil), quotes...), db.EvidenceCheckNotAssessed, "尚无绑定的 HTTP 证据"
 	}
 	if len(quotes) > maxEvidenceQuoteCount {
-		return []db.FindingEvidenceQuote{}, db.EvidenceCheckNotAssessed, "引用数量超过核验上限"
+		return append([]db.FindingEvidenceQuote(nil), quotes...), db.EvidenceCheckNotAssessed, "引用数量超过核验上限"
 	}
 	bySnapshot := make(map[string]db.FindingTrafficBinding, len(bindings))
 	byTraffic := make(map[string]db.FindingTrafficBinding, len(bindings))

@@ -1563,7 +1563,7 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
-// won status on the live handle. won=false means another terminal already stuck.
+// won status on the live handle. Pending candidates can also block done.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -2025,10 +2025,23 @@ func (t *Task) NotifyDone(intentID int64) {
 	t.Notify()
 }
 
-// NotifyFinding records that a worker reported a finding on intentID (summary),
-// then wakes the planner — so the round spells out which intent found what.
+// Candidate bursts only need one wake. The authoritative queue survives restarts.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
 	kind := "finding"
+	if strings.HasPrefix(summary, agent.CandidateNoticePrefix) {
+		t.trigMu.Lock()
+		for i := range t.pendingTriggers {
+			if t.pendingTriggers[i].Kind == "finding_candidate" {
+				t.pendingTriggers[i].CandidateCount++
+				t.trigMu.Unlock()
+				return
+			}
+		}
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding_candidate", CandidateCount: 1, IntentID: intentID})
+		t.trigMu.Unlock()
+		t.Notify()
+		return
+	}
 	if strings.HasPrefix(summary, agent.DuplicateFindingNoticePrefix) {
 		kind = "finding_duplicate"
 	}

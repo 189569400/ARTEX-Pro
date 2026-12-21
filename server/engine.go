@@ -1118,12 +1118,20 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
-	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
+	// 没有待审候选时，仅在没有活动意图时启动首轮规划。带种子意图的任务:种子已
 	// 是 open,或已被上面刚起的 worker 抢先 claim 成 running——两种都算「有活干」,一律跳过
 	// 首轮 planner,worker 直接领种子意图开跑,跑完由 NotifyDone/心跳唤醒 planner。
 	// ⚠️ 不能用 Frontier(只数 open):worker 领取(open→running)与本检查存在竞态,会误 kick。
 	// 重启自动恢复时也可能只剩 running 意图,同样应跳过。
-	if has, _ := t.Store.HasActiveIntent(); !has {
+	pending, err := t.Store.PendingFindingCandidates(ctx)
+	if err != nil {
+		log.Printf("[planner] task %s 读取待审候选失败: %v", t.ID, err)
+	}
+	hasActive, activeErr := t.Store.HasActiveIntent()
+	if activeErr != nil {
+		log.Printf("[planner] task %s 读取活动意图失败: %v", t.ID, activeErr)
+	}
+	if !hasActive || pending > 0 {
 		t.Notify() // kick the first planning round (acted on once LLM is ready)
 	}
 }
@@ -1190,11 +1198,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.isSettling(t.ID) {
 			return
 		}
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
-		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
-		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
+		// 直投任务有候选时仅做审核。队列清空后仍由 frontier 判定完成，
+		// 避免 Planner 重判目标并取消仍在执行的直投意图。
+		pending, err := t.Store.PendingFindingCandidates(ctx)
+		if err != nil {
+			log.Printf("[planner] task %s 读取待审候选失败: %v", t.ID, err)
+			// 继续本轮规划，避免丢失已消耗的触发；done 守卫仍会复查待审队列。
+			pending = 0
+		}
+		if open, err := t.Store.HasOpenGoal(); err == nil && !open && pending == 0 {
 			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
 				if e.IsPaused(t.ID) || e.IsDeleting(t.ID) {
@@ -1241,6 +1253,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
+		if left, readErr := t.Store.PendingFindingCandidates(ectx); readErr != nil {
+			log.Printf("[planner] task %s 核对待审候选失败: %v", t.ID, readErr)
+		} else if left > 0 && left != pending {
+			// 审核有进展（含 Planner 本轮自行提交候选）时立即续轮，无变化时保留心跳兜底。
+			t.Notify()
+		}
 		if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ectx.Err() == nil && !e.isSettling(t.ID) {
 			if e.pauseTaskForLLM(t, errorKind) {
 				log.Printf("[task-llm] task %s 规划因 %s 自动暂停", t.ID, errorKind)

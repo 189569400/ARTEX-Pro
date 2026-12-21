@@ -262,6 +262,15 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	tid := *finding.TaskID
+	task, err := s.m.pg.GetTask(tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedServerEvidenceFlow(t, s, "pending-only", []byte("candidate-only-body"))
+	c, err := s.evidenceStore().SubmitCandidate(ctx, db.RecordFindingInput{TaskID: tid, ExplorationID: task.ExplorationID, Worker: "fixture", Summary: "pending archive", Evidence: "stored evidence"}, []db.TrafficRef{{TrafficID: "pending-only", Role: "proof"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	sharedTask, err := s.m.CreateTask("shared evidence", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -290,6 +299,9 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
 		t.Fatal("archive retained hot finding")
+	}
+	if n, err := s.m.pg.Exploration(task.ExplorationID).PendingFindingCandidates(ctx); err != nil || n != 0 {
+		t.Fatal("archived candidate retained", err)
 	}
 	if err = s.evidenceStore().Collect(ctx, time.Now().Add(48*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -328,6 +340,33 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	if err = s.runOneTaskArchiveJobWithContext(ctx); err != nil {
 		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(task.ExplorationID)
+	rows, err := store.FindingCandidates(ctx, "", c.ID, 0)
+	if err != nil || len(rows) != 1 || rows[0].Status != "pending" || len(rows[0].Refs) != 1 || rows[0].Detail.Evidence != "stored evidence" {
+		t.Fatal("candidate not restored", err)
+	}
+	if err = s.m.pg.SetPaused(tid, false); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := store.ReviewFindingCandidate(ctx, db.CandidateReview{ID: c.ID, Action: "accept"})
+	if err != nil {
+		t.Fatal("review restored candidate", err)
+	}
+	captured, err := s.m.pg.GetFindingTraffic(ctx, accepted.FindingID)
+	if err != nil || len(captured.Bindings) != 1 {
+		t.Fatal("candidate traffic not restored", err)
+	}
+	reader, _, err := s.evidenceStore().OpenBody(captured.Bindings[0].Snapshot, "response")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateBody, err := io.ReadAll(reader)
+	if closeErr := reader.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil || string(candidateBody) != "candidate-only-body" {
+		t.Fatal("restored candidate body", err)
 	}
 	restored, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
 	if err != nil {

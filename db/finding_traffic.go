@@ -365,6 +365,9 @@ type RecordFindingInput struct {
 	AssetIDs                                                []int64
 	EvidenceQuotes                                          []FindingEvidenceQuote
 	TargetEndpoint                                          *FindingTargetEndpoint
+	// Candidate provenance. Omitting empty fields preserves legacy submission IDs.
+	EvidenceHintID int64        `json:"evidence_hint_id,omitempty"`
+	UnboundRefs    []TrafficRef `json:"unbound_refs,omitempty"`
 }
 
 type RecordedFinding struct {
@@ -605,6 +608,18 @@ func mergeFindingTx(tx *sql.Tx, nodeID, findingID int64, payload map[string]any,
 		}
 	}
 	payload["merged_evidence"] = merged
+	// Rechecks and exports read the formal quote array, not the provenance preview.
+	if len(in.EvidenceQuotes) > 0 {
+		raw, err := json.Marshal(in.EvidenceQuotes)
+		if err != nil {
+			return nil, err
+		}
+		var combined json.RawMessage
+		if err = tx.QueryRow(`UPDATE findings SET evidence_quotes=evidence_quotes || $2::jsonb WHERE id=$1 RETURNING evidence_quotes`, findingID, string(raw)).Scan(&combined); err != nil {
+			return nil, err
+		}
+		payload["evidence_quotes"] = combined
+	}
 	if rawIdentity, ok := payload["finding_identity"]; ok {
 		encoded, err := json.Marshal(rawIdentity)
 		if err != nil {
@@ -675,23 +690,21 @@ func mergeFindingTx(tx *sql.Tx, nodeID, findingID int64, payload map[string]any,
 	return out, err
 }
 
-// ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
-// 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
-func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+func validateFindingInputTx(tx *sql.Tx, in *RecordFindingInput) error {
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
-		return nil, err
+		return err
 	}
 	endpoint, err := normalizeFindingTargetEndpoint(in.TargetEndpoint)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !findingEndpointInAssets(endpoint, in.AssetIDs) {
-		return nil, fmt.Errorf("%w: target_endpoint.asset_id 必须包含在 asset_ids 中", ErrFindingTargetEndpointInvalid)
+		return fmt.Errorf("%w: target_endpoint.asset_id 必须包含在 asset_ids 中", ErrFindingTargetEndpointInvalid)
 	}
 	if avoided, err := findingTargetEndpointAvoided(tx, in.TaskID, endpoint); err != nil {
-		return nil, err
+		return err
 	} else if avoided {
-		return nil, ErrFindingTargetHoneypotAvoided
+		return ErrFindingTargetHoneypotAvoided
 	}
 	// Host-level correlation informs honeypot classification, while only the
 	// endpoint's own containment rule may reject a vulnerability finding.
@@ -699,20 +712,29 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if in.TaskID > 0 {
 		var expID int64
 		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
-			return nil, err
+			return err
 		}
 		if expID != in.ExplorationID {
-			return nil, errors.New("漏洞所属任务与探索记录不匹配")
+			return errors.New("漏洞所属任务与探索记录不匹配")
 		}
 	}
 	if in.IntentID > 0 {
 		var ok bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent')`, in.IntentID, in.ExplorationID).Scan(&ok); err != nil {
-			return nil, err
+			return err
 		}
 		if !ok {
-			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
+			return errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
+	}
+	return nil
+}
+
+// ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
+// 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
+func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+	if err := validateFindingInputTx(tx, &in); err != nil {
+		return nil, err
 	}
 	if in.EvidenceCheckStatus == "" {
 		in.EvidenceCheckStatus = EvidenceCheckNotAssessed

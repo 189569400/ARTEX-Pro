@@ -230,11 +230,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 
 	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
 	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
-	status := "timeout"
-	if met {
-		status = "done"
-	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	status, won, err := e.m.finishAtDeadline(t.ID, met)
 	switch {
 	case err != nil:
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
@@ -250,6 +246,18 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}
+}
+
+// A submission can win the task lock after final planning but before done.
+// The deadline must still settle the task. Neither write replaces a terminal state.
+func (m *Manager) finishAtDeadline(id string, met bool) (string, bool, error) {
+	if met {
+		if won, err := m.SetTaskStatusGuarded(id, "done"); won || err != nil {
+			return "done", won, err
+		}
+	}
+	won, err := m.SetTaskStatusGuarded(id, "timeout")
+	return "timeout", won, err
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
