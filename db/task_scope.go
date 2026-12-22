@@ -3,13 +3,69 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 )
 
-const cyberspaceAuthorizationReason = "红队专项创建时确认的授权范围"
+const cyberspaceAuthorizationReason = "红队专项根据任务起始目标自动固化的授权范围"
+
+var ErrTaskCyberspaceAuthorizationUnavailable = errors.New("任务不存在或不再允许确认红队专项授权")
+
+// TaskCyberspaceAuthorizationConfirmation records the immutable authorization
+// snapshot result. Existing snapshots are intentionally left unchanged.
+type TaskCyberspaceAuthorizationConfirmation struct {
+	AlreadyConfirmed bool
+	ScopeCount       int
+}
+
+// ConfirmTaskCyberspaceAuthorization persists a control-plane-derived immutable
+// authorization snapshot. It does not derive authorization from mutable
+// task_scope rows, so ordinary discovery can never unlock red-team egress.
+func (d *DB) ConfirmTaskCyberspaceAuthorization(ctx context.Context, taskID int64, scopes []string) (TaskCyberspaceAuthorizationConfirmation, error) {
+	if d == nil || d.DB == nil || taskID <= 0 {
+		return TaskCyberspaceAuthorizationConfirmation{}, ErrTaskCyberspaceAuthorizationUnavailable
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var lockedID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM tasks
+		WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, taskID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return TaskCyberspaceAuthorizationConfirmation{}, ErrTaskCyberspaceAuthorizationUnavailable
+		}
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	var existing int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_redteam_authorization_scopes WHERE task_id=$1`, taskID).Scan(&existing); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	if existing > 0 {
+		if err := tx.Commit(); err != nil {
+			return TaskCyberspaceAuthorizationConfirmation{}, err
+		}
+		return TaskCyberspaceAuthorizationConfirmation{AlreadyConfirmed: true, ScopeCount: existing}, nil
+	}
+	if err := insertTaskCyberspaceAuthorizationScopes(tx, d, taskID, scopes); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_redteam_authorization_scopes WHERE task_id=$1`, taskID).Scan(&count); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	if count == 0 {
+		return TaskCyberspaceAuthorizationConfirmation{}, errors.New("红队专项授权确认未生成范围快照")
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	return TaskCyberspaceAuthorizationConfirmation{ScopeCount: count}, nil
+}
 
 func (d *DB) TaskCyberspaceAuthorizationMatch(ctx context.Context, taskID int64, asset string) (bool, string, error) {
 	if taskID <= 0 || strings.TrimSpace(asset) == "" {
@@ -98,6 +154,89 @@ WHERE task_id=$1 AND source='cyberspace' AND kind IN ('ip','cidr') AND net >>= $
 		return true, "IP 已由红队专项发现流程确认并纳入测试资产", nil
 	}
 	return false, reason, nil
+}
+
+// TaskExecutionTargetMatch is the general task-boundary check used by isolated
+// Runner egress. Only operator-authored scopes and assets with trusted provenance
+// may widen the boundary; planner-created scope rows and model-inserted assets are
+// observations, not operator authorization.
+func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64, asset string) (bool, string, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return false, "任务授权范围检查不可用", nil
+	}
+	asset = strings.TrimSpace(asset)
+	if ip := net.ParseIP(asset); ip != nil {
+		var matched bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+	SELECT 1
+	FROM tasks task
+	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
+	  AND (
+		EXISTS (
+			SELECT 1
+			FROM task_scope scope
+			WHERE scope.task_id=task.id
+			  AND scope.source IN ('manual','cyberspace')
+			  AND scope.kind IN ('ip','cidr')
+			  AND scope.net >>= $2::inet
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM task_asset_links link
+			JOIN assets asset ON asset.id=link.asset_id
+			WHERE link.task_id=task.id
+			  AND link.source IN ('task','manual','api','company','cyberspace')
+			  AND task.id=ANY(asset.task_ids)
+			  AND try_inet(asset.ip)=$2::inet
+		)
+	  )
+)`, taskID, ip.String()).Scan(&matched)
+		if err != nil {
+			return false, "任务授权范围匹配失败", err
+		}
+		if matched {
+			return true, "IP 命中可信授权范围或任务资产来源", nil
+		}
+		return false, "IP 未命中任务授权范围", nil
+	}
+	domain := DomainKey(asset)
+	if domain == "" {
+		return false, "目标格式无法匹配任务授权范围", nil
+	}
+	var matched bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+	SELECT 1
+	FROM tasks task
+	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
+	  AND (
+		EXISTS (
+			SELECT 1
+			FROM task_scope scope
+			WHERE scope.task_id=task.id
+			  AND scope.source IN ('manual','cyberspace')
+			  AND (
+				(scope.kind='root_domain' AND ($2=scope.domain OR $2 LIKE '%.' || scope.domain))
+				OR (scope.kind='subdomain' AND $2=scope.domain)
+			  )
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM task_asset_links link
+			JOIN assets asset ON asset.id=link.asset_id
+			WHERE link.task_id=task.id
+			  AND link.source IN ('task','manual','api','company','cyberspace')
+			  AND task.id=ANY(asset.task_ids)
+			  AND ($2=asset.domain OR $2=asset.root_domain)
+		)
+	  )
+)`, taskID, domain).Scan(&matched)
+	if err != nil {
+		return false, "任务授权范围匹配失败", err
+	}
+	if matched {
+		return true, "域名命中可信授权范围或任务资产来源", nil
+	}
+	return false, "域名未命中任务授权范围", nil
 }
 
 func taskCyberspaceAuthorizationMatchTx(tx *sql.Tx, taskID int64, asset string) (bool, error) {

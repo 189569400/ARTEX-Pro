@@ -317,18 +317,22 @@ func TestReportEvalReturnsSafeCompletionFailureCategory(t *testing.T) {
 func TestDeliveryReportCompletionSystemIncludesEvidenceGuardrails(t *testing.T) {
 	prompt := deliveryReportCompletionSystem()
 	for _, required := range []string{
-		"本次只生成交付报告草稿，不调用工具",
-		"平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行、五节标题和原始报文附件",
-		"只返回这个 JSON 对象",
+		"本次只生成交付报告内容，不调用工具",
+		"平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 原始请求只从 burp_reproduction 原文生成",
+		"回复必须是单个可由标准 JSON 解析器直接解析的对象",
 		`{"cvss_vector":"","description":"","attack_chain":"","test_process":"","burp_reproduction":"","remediation":""}`,
-		"description 用短句写问题、权限条件、实际结果和已确认的影响",
+		"description 用短句写问题、受影响功能、权限条件、实际结果和已确认的影响",
 		"test_process 第一行必须为“测试时间：<test_time_hint>”",
-		"burp_reproduction 对 HTTP 场景附最小必要请求包",
+		"burp_reproduction 对 HTTP 场景为每个请求先写",
+		"请求参数经过加密、签名或编码且已有完整测试记录时",
+		"加密过程按行写“算法与模式：”“密钥材料来源或派生：”“填充：”“编码顺序：”",
+		"捕获 Burp 不可用或配置无效后直连继续运行",
 		"不得声称已通过 Burp 发送或验证",
-		"attack_chain 不超过 230 字",
-		"attack_chain 只写一棵短树。单一流程的根节点使用实际页面或功能入口",
+		"不得为满足字数预算删除关键来源步骤",
+		"attack_chain 只写一棵短树。单一流程从记录中最早且与漏洞成立有关的入口或数据发现操作开始",
+		"来源未记录，发现过程未验证",
 		"HTTP 节点原样复制 METHOD/path",
-		"平台会添加 text 代码围栏",
+		"平台会为 attack_chain 添加 text 代码围栏",
 		"首条证据请求采集时间",
 		"不改变详细报告的章节和台账",
 		"动笔前先从原始请求/响应、命令输出和执行记录整理事实",
@@ -339,31 +343,21 @@ func TestDeliveryReportCompletionSystemIncludesEvidenceGuardrails(t *testing.T) 
 		"不得把样本内容本身称为“合成样本泄露”",
 		"不得把 VC:L 描述成已确认、已证实、已观察到或局部发生的机密性影响",
 		"VC:L 为待复核的潜在影响假设，真实数据影响未验证",
-		"SQL 参数改变查询逻辑时只写“使用参数化查询”",
-		"不得把预编译语句等同义实现并列为选项",
-		"不得把删除服务端会话记录列为另一种措施",
-		"缺陷行为未确认时只列补证步骤",
 		"只有本地命令或终端证据、没有 HTTP 请求记录时",
-		"修复建议只写一项与已确认行为相符的主要措施",
-		"第二种措施与不同权限值均不得出现",
-		"缺陷行为未确认时只列补证步骤，不给条件式代码修复建议",
-		"业务约定一个编号只能登记一次而观察到重复记录时，描述为违反业务约定",
-		"业务约定一个编号只能登记一次时，只建议阻止相同编号重复登记",
 		"同一路径重复出现时，每一次都必须在攻击链独立成节点",
 		"布尔注入的真、假条件各自成并列分支",
 		"非 HTTP 攻击链以“本地终端记录”为根",
 		"合成样本不能直接发往真实目标，也不能要求把样本值替换成真实凭据",
-		"所有 HTTP 报告都必须有独立的 Burp 复现章节和至少一段足以复现核心结论的 HTTP 请求包",
-		"材料没有 METHOD/path 时，代码块仍给出带占位符的请求行",
-		"任何真实 Authorization、Cookie、Token、会话标识或个人数据都改成用途明确的占位符",
-		"结果用自然语言说明业务状态，不得只写状态码/响应长度缩写或变量名",
-		"把字节数、逐字节比较、内部序号、脚本阶段名称和具体文件属主留在测试台账",
-		"简述测试角色、预期行为和实际结果",
-		"正文以 800 字为参考预算",
+		"所有 HTTP 报告都必须有独立的 Burp 复现章节，并完整保留利用链中的每一段原始 HTTP 请求",
+		"原始请求不完整时不能保存交付报告",
+		"非 HTTP、TCP、UDP 或其他原生协议测试仍必须提供独立可执行的 Python PoC",
+		"非 HTTP PoC 不要求 BURP_PROXY、Burp 回退或 HTTP 请求",
+		"必须保留采集到的 Authorization、Cookie、Token、会话标识、业务参数和响应内容原值",
+		"随后写“验证步骤：”“验证结果：”",
 		"无身份、真假条件等独立对照放在独立分支，不接在主流程之后造成因果暗示",
 		"除第一行根节点外，攻击链代码块中每个非空行都必须以“├─”或“└─”开始",
 		"不另加定级子标题",
-		"不加子标题",
+		"不写内部调试过程",
 	} {
 		if !strings.Contains(prompt, required) {
 			t.Fatalf("report completion prompt is missing %q", required)
@@ -452,7 +446,7 @@ func TestDeliveryReportDraftKeepsOnlyMarkedTestFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(draft.TestProcess, "实际结果：显示了其他部门目录。") || strings.Contains(draft.TestProcess, "蓝色标签") {
+	if !strings.Contains(draft.TestProcess, "验证结果：显示了其他部门目录。") || strings.Contains(draft.TestProcess, "测试角色：") || strings.Contains(draft.TestProcess, "预期行为：") || strings.Contains(draft.TestProcess, "蓝色标签") {
 		t.Fatalf("unexpected structured draft test process: %q", draft.TestProcess)
 	}
 	if !strings.Contains(draft.Description, "测试范围：离线合成场景，未测试真实目标。") || strings.Contains(draft.Description, "金色标签") {
@@ -559,15 +553,26 @@ func TestDeliveryReportDraftRestoresBurpSectionAndKeepsEvidencePacketUnredacted(
 			"### 失败尝试与未验证项",
 			"其他资源未验证。",
 		}, "\n"),
-		AttackChain:      "验证请求组\n├─ 主流程\n│  └─ POST /api/jobs/job-a/types\n│     └─ 配置发生变化",
-		BurpReproduction: "请求内容在报告字段中提供。",
+		AttackChain: "验证请求组\n├─ 主流程\n│  └─ POST /api/jobs/job-a/types\n│     └─ 配置发生变化",
+		BurpReproduction: strings.Join([]string{
+			"请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测。",
+			"```http",
+			"POST /api/jobs/job-a/types HTTP/1.1",
+			"Host: report-eval.invalid",
+			"Authorization: Bearer session-secret",
+			"Cookie: sid=cookie-secret",
+			"Content-Type: application/json",
+			"",
+			`{"token":"secret"}`,
+			"```",
+		}, "\n"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	draft, err := parseDeliveryReportDraft(llm.Message{Content: []llm.ContentBlock{llm.TextBlock(string(message))}}, "end_turn", llm.Usage{}, map[string]string{
 		"evidence_transport": "http",
-		"request_packet":     "证据绑定 1（漏洞验证）\nPOST /api/jobs/job-a/types HTTP/1.1\r\nHost: report-eval.invalid\r\nAuthorization: Bearer session-secret\r\nCookie: sid=cookie-secret\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"token\":\"secret\"}",
+		"request_packet":     "证据绑定 1（漏洞验证）\nGET /should-not-be-used HTTP/1.1\r\nHost: ignored.example\r\n\r\n",
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -576,14 +581,14 @@ func TestDeliveryReportDraftRestoresBurpSectionAndKeepsEvidencePacketUnredacted(
 		t.Fatalf("test process retained nested headings or lacks a time line: %s", draft.TestProcess)
 	}
 	burpSection := draft.BurpReproduction
-	if !strings.Contains(burpSection, "请求包供渗透测试工程师") || !strings.Contains(burpSection, "不代表已通过 Burp 发送或验证") || !strings.Contains(burpSection, "POST /api/jobs/job-a/types HTTP/1.1") {
+	if !strings.Contains(burpSection, "Burp 复现包来源") || !strings.Contains(burpSection, "不代表已通过 Burp 发送或验证") || !strings.Contains(burpSection, "POST /api/jobs/job-a/types HTTP/1.1") {
 		t.Fatalf("Burp guidance or the request packet is missing: %s", burpSection)
 	}
 	if strings.Contains(burpSection, "Burp 不适用") {
 		t.Fatalf("HTTP report was incorrectly marked not applicable: %s", burpSection)
 	}
-	if !strings.Contains(burpSection, "session-secret") || !strings.Contains(burpSection, "cookie-secret") || !strings.Contains(burpSection, `"secret"`) {
-		t.Fatalf("captured authentication or body values were not retained in the Burp request packet: %s", burpSection)
+	if !strings.Contains(burpSection, "session-secret") || !strings.Contains(burpSection, "cookie-secret") || !strings.Contains(burpSection, `"secret"`) || strings.Contains(burpSection, "/should-not-be-used") {
+		t.Fatalf("report-owned credentials or body were not retained independently: %s", burpSection)
 	}
 }
 
@@ -594,7 +599,7 @@ func TestDeliveryReportDraftLabelsSyntheticMaterialAndNormalizesBurpSection(t *t
 		Description:      "普通用户可修改其他用户设置。\n### 定级依据\n观察到配置变化。",
 		Remediation:      "拒绝非所有者的修改请求。",
 		TestProcess:      "### 发现过程与攻击思路\n重放修改请求。\n### 失败尝试与未验证项\n未检查其他资源。",
-		BurpReproduction: "离线合成请求样例，不能直接发送到真实目标。\n```http\nPOST /api/jobs/job-a/types HTTP/1.1\nHost: report-eval.invalid\n```",
+		BurpReproduction: "离线合成请求样例，不能直接发送到真实目标。\n```http\nPOST /api/jobs/job-a/types HTTP/1.1\nHost: report-eval.invalid\nX-Eval-Actor: user-b\nContent-Type: application/json\n\n{\"selectedTypes\":[\"name\"]}\n```",
 		AttackChain:      "验证请求组\n└─ POST /api/jobs/job-a/types\n   └─ 修改成功",
 	})
 	if err != nil {
@@ -631,7 +636,7 @@ func TestDeliveryReportDraftLabelsSyntheticMaterialAndNormalizesBurpSection(t *t
 	}
 }
 
-func TestDeliveryReportDraftAddsEvidenceRequestWhenModelOmitsPacket(t *testing.T) {
+func TestDeliveryReportDraftDoesNotAddEvidenceRequestWhenModelOmitsPacket(t *testing.T) {
 	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N"
 	message, err := json.Marshal(deliveryReportDraft{
 		CVSSVector:  vector,
@@ -643,7 +648,7 @@ func TestDeliveryReportDraftAddsEvidenceRequestWhenModelOmitsPacket(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidenceRequest := "证据绑定 1（测试基线）\nGET /api/jobs/job-a HTTP/1.1\r\nHost: report-eval.invalid\r\nContent-Length: 0\r\n\r\n\n\n证据绑定 2（漏洞验证）\nPOST /api/jobs/job-a/types?access_token=query-secret HTTP/1.1\r\nHost: report-eval.invalid\r\nAuthorization: Bearer session-secret\r\nCookie: sid=cookie-secret\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"token\":\"secret\"}"
+	evidenceRequest := "证据绑定 1（漏洞验证）\nPOST /api/jobs/job-a/types?access_token=query-secret HTTP/1.1\r\nHost: report-eval.invalid\r\nAuthorization: Bearer session-secret\r\nCookie: sid=cookie-secret\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"token\":\"secret\"}"
 	draft, err := parseDeliveryReportDraft(llm.Message{Content: []llm.ContentBlock{llm.TextBlock(string(message))}}, "end_turn", llm.Usage{}, map[string]string{
 		"evidence_transport": "http",
 		"request_packet":     evidenceRequest,
@@ -652,18 +657,8 @@ func TestDeliveryReportDraftAddsEvidenceRequestWhenModelOmitsPacket(t *testing.T
 		t.Fatal(err)
 	}
 	burpSection := draft.BurpReproduction
-	for _, expected := range []string{
-		"请求包供渗透测试工程师在授权目标中导入 Burp Repeater",
-		"不代表已通过 Burp 发送或验证",
-		"POST /api/jobs/job-a/types?access_token=query-secret HTTP/1.1",
-		"Authorization: Bearer session-secret",
-		"Cookie: sid=cookie-secret",
-		`{"token":"secret"}`,
-		"Content-Length: 18",
-	} {
-		if !strings.Contains(burpSection, expected) {
-			t.Fatalf("Burp subsection is missing %q: %s", expected, burpSection)
-		}
+	if !strings.Contains(burpSection, "完整请求包尚未提供") || strings.Contains(burpSection, "session-secret") || strings.Contains(burpSection, "access_token=query-secret") {
+		t.Fatalf("Burp section unexpectedly consumed bound traffic: %s", burpSection)
 	}
 }
 
@@ -807,8 +802,8 @@ func TestDeliveryNonHTTPBurpSectionRemovesFabricatedRequest(t *testing.T) {
 		"```",
 	}, "\n")
 
-	got := ensureDeliveryBurpSection(content, "", "non_http", false)
-	if !strings.Contains(got, "Burp 不适用：本次证据为本地命令或终端输出。") {
+	got := ensureDeliveryBurpSection(content, "non_http", false)
+	if !strings.Contains(got, "Burp 不适用：本次为非 HTTP 测试。") {
 		t.Fatalf("non-HTTP report is missing the required boundary: %s", got)
 	}
 	if strings.Contains(got, "```http") || strings.Contains(got, "/fabricated") {
@@ -816,22 +811,21 @@ func TestDeliveryNonHTTPBurpSectionRemovesFabricatedRequest(t *testing.T) {
 	}
 }
 
-func TestDeliveryHTTPBurpSectionUsesOnlyRecordedRequests(t *testing.T) {
-	recorded := "证据绑定 1（漏洞验证）\nGET /records/42 HTTP/1.1\r\nHost: app.example\r\n\r\n"
-	got := ensureDeliveryBurpSection("Burp 不适用。", recorded, "http", false)
-	if !strings.Contains(got, "GET /records/42 HTTP/1.1") || strings.Contains(got, "Burp 不适用") {
-		t.Fatalf("HTTP evidence was not used for the Burp reproduction packet: %s", got)
+func TestDeliveryHTTPBurpSectionKeepsReportOwnedRequests(t *testing.T) {
+	got := ensureDeliveryBurpSection("Burp 不适用。", "http", false)
+	if !strings.Contains(got, "Burp 不适用") || strings.Contains(got, "GET /records/42 HTTP/1.1") {
+		t.Fatalf("Burp section unexpectedly used associated HTTP traffic: %s", got)
 	}
 
-	fabricated := "```http\nGET /invented HTTP/1.1\nHost: app.example\n```"
-	got = ensureDeliveryBurpSection(fabricated, "", "http", false)
-	if strings.Contains(got, "/invented") || !strings.Contains(got, "<METHOD> <PATH> HTTP/1.1") {
-		t.Fatalf("model-authored request was accepted without source evidence: %s", got)
+	fabricated := "```http\nGET /report-owned HTTP/1.1\nHost: app.example\n```"
+	got = ensureDeliveryBurpSection(fabricated, "http", false)
+	if !strings.Contains(got, "/report-owned") || !strings.Contains(got, "Burp 复现包来源") {
+		t.Fatalf("report-owned request was not preserved: %s", got)
 	}
 
-	got = ensureDeliveryBurpSection("", "GET /records/43 HTTP/1.1\r\n\r\n", "http", false)
-	if !strings.Contains(got, "Host: <需从授权账号重新捕获>") || !strings.Contains(got, "原始请求未记录 Host") {
-		t.Fatalf("request without Host was not marked incomplete: %s", got)
+	got = ensureDeliveryBurpSection("", "http", false)
+	if !strings.Contains(got, "完整请求包尚未提供") || strings.Contains(got, "/records/43") {
+		t.Fatalf("missing report-owned request was not marked incomplete: %s", got)
 	}
 }
 
@@ -892,11 +886,12 @@ X-Eval-Actor: user-b
 func TestDeliveryReportDraftRemovesLegacySubheadings(t *testing.T) {
 	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N"
 	raw, err := json.Marshal(deliveryReportDraft{
-		CVSSVector:  vector,
-		Description: "普通用户可修改作业。定级依据：现有材料显示配置已变化。",
-		Remediation: "服务端校验作业归属。",
-		TestProcess: "测试时间：2026-11-01 10:00:00（北京时间）\n步骤。### 发现过程与攻击思路：普通账号的变更被保存（seq 5–11）。### 失败尝试与未验证项：文件详情的响应（0 字节），内容未验证。",
-		AttackChain: "普通用户\n└─ POST /api/jobs/job-a/types\n   └─ 配置改变",
+		CVSSVector:       vector,
+		Description:      "普通用户可修改作业。定级依据：现有材料显示配置已变化。",
+		Remediation:      "服务端校验作业归属。",
+		TestProcess:      "测试时间：2026-11-01 10:00:00（北京时间）\n步骤。### 发现过程与攻击思路：普通账号的变更被保存（seq 5–11）。### 失败尝试与未验证项：文件详情的响应（0 字节），内容未验证。",
+		AttackChain:      "普通用户\n└─ POST /api/jobs/job-a/types\n   └─ 配置改变",
+		BurpReproduction: "步骤 1：修改作业\n目标地址：https://report-eval.invalid/api/jobs/job-a/types\n```http\nPOST /api/jobs/job-a/types HTTP/1.1\nHost: report-eval.invalid\n```",
 	})
 	if err != nil {
 		t.Fatal(err)

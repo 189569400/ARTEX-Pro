@@ -14,6 +14,32 @@ import (
 // FOR UPDATE SKIP LOCKED、make_interval、JSONB、多行 IN(...) 占位符拼接，
 // 都是「编译通过但可能运行时报错」的写法，必须实跑才算验证过。
 
+func TestFormatTokenMillions(t *testing.T) {
+	cases := []struct {
+		tokens int64
+		want   string
+	}{
+		{tokens: -1, want: "0M"},
+		{tokens: 0, want: "0M"},
+		{tokens: 1, want: "0.000001M"},
+		{tokens: 1_000, want: "0.001M"},
+		{tokens: 9_999, want: "0.009999M"},
+		{tokens: 10_000, want: "0.01M"},
+		{tokens: 1_000_000, want: "1M"},
+		{tokens: 1_200_000, want: "1.2M"},
+		{tokens: 1_250_000, want: "1.25M"},
+		{tokens: 20_010_145, want: "20.01M"},
+		{tokens: 20_994_999, want: "20.99M"},
+		{tokens: 20_995_000, want: "21M"},
+		{tokens: 20_999_999, want: "21M"},
+	}
+	for _, tc := range cases {
+		if got := formatTokenMillions(tc.tokens); got != tc.want {
+			t.Errorf("formatTokenMillions(%d) = %q, want %q", tc.tokens, got, tc.want)
+		}
+	}
+}
+
 func notifyTestDB(t *testing.T) *DB {
 	t.Helper()
 	d, err := Open(testDSN(t))
@@ -48,11 +74,16 @@ func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *Noti
 }
 
 // addTestEvent 直接写一条事件（不经 finding），用于测试分派与投递。
-func addTestEvent(t *testing.T, d *DB, kind string, findingID int64, snap notify.Snapshot) int64 {
+func addTestEvent(t *testing.T, d *DB, kind string, snap notify.Snapshot) int64 {
 	t.Helper()
 	snap.Kind = kind
-	snap.FindingID = findingID
-	id, err := d.AddNotificationEvent(context.Background(), kind, findingID, snap)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("序列化事件快照失败: %v", err)
+	}
+	var id int64
+	err = d.QueryRowContext(context.Background(), `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2) RETURNING id`,
+		kind, string(raw)).Scan(&id)
 	if err != nil {
 		t.Fatalf("写事件失败: %v", err)
 	}
@@ -109,6 +140,262 @@ func TestPauseTaskForLLMPersistsOneEventAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestPauseTaskForTokenLimitNotificationUsesMillions(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		errorKind string
+		isolated  bool
+		used      int64
+		limit     int64
+		want      string
+	}{
+		{
+			name:      "limit reached",
+			errorKind: "token_limit_reached",
+			used:      20_010_145,
+			limit:     20_000_000,
+			want:      "任务已用 20.01M 个输入与输出 Token，达到设置上限 20M，任务已自动暂停。",
+		},
+		{
+			name:      "isolated task with missing usage",
+			errorKind: "token_usage_unavailable",
+			isolated:  true,
+			limit:     20_000_000,
+			want:      "无法确认任务 Token 用量，任务已自动暂停。请检查 ARTEX 用量记录后再继续。请在任务详情中核对沙箱冻结状态。若冻结失败，请重试暂停或停止任务。",
+		},
+		{
+			name:      "next request exceeds remaining budget",
+			errorKind: "token_budget_insufficient",
+			used:      19_987_650,
+			limit:     20_000_000,
+			want:      "任务已用 19.99M 个输入与输出 Token，设置上限为 20M；剩余额度不足以容纳下一次模型请求，任务已在发出请求前自动暂停。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := d.CreateTaskWithOptions("Token 上限通知测试", "验证通知以 M 显示用量", TaskCreateOptions{
+				TokenLimit: tc.limit, AntiHoneypotEnabled: tc.isolated,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+			if _, changed, err := d.PauseTaskForTokenLimit(ctx, task.ID, tc.used, tc.limit, tc.errorKind); err != nil || !changed {
+				t.Fatalf("暂停结果 changed=%v err=%v", changed, err)
+			}
+			var snapshot []byte
+			var eventID int64
+			if err := d.QueryRowContext(ctx, `SELECT id, snapshot FROM notification_events
+				WHERE kind=$1 AND snapshot->>'task_id'=($2::bigint)::text`, notify.EventTaskLLMError, task.ID).Scan(&eventID, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE id=$1`, eventID) })
+
+			var got notify.Snapshot
+			if err := json.Unmarshal(snapshot, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Summary != tc.want {
+				t.Fatalf("通知摘要不符：期望 %q，得到 %q", tc.want, got.Summary)
+			}
+		})
+	}
+}
+
+func TestPauseTaskForTokenLimitRetriesEventAfterWriteFailure(t *testing.T) {
+	for _, fault := range []string{"event", "event_and_pending", "ignored_insert", "ignored_replay"} {
+		t.Run(fault, func(t *testing.T) {
+			testTokenPauseNotificationRecovery(t, fault)
+		})
+	}
+}
+
+func testTokenPauseNotificationRecovery(t *testing.T, fault string) {
+	d := notifyTestDB(t)
+	ctx := t.Context()
+	task, err := d.CreateTaskWithOptions("暂停通知故障", "验证补发", TaskCreateOptions{TokenLimit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM public.pending_token_pause_notifications WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
+			t.Errorf("清理测试补发记录失败: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM public.notification_events WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID); err != nil {
+			t.Errorf("清理测试通知失败: %v", err)
+		}
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("清理测试任务失败: %v", err)
+		}
+	})
+	filter, err := json.Marshal(notify.Filter{TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
+	// 仅让当前连接上的通知写入失败，不修改其他测试共用的持久表。
+	d.SetMaxOpenConns(1)
+	if _, err := d.Exec(`CREATE TEMP TABLE notification_events
+		(LIKE public.notification_events INCLUDING DEFAULTS, CHECK (false))`); err != nil {
+		t.Fatal(err)
+	}
+	taskFallback := fault == "event_and_pending" || fault == "ignored_insert"
+	if taskFallback {
+		if _, err := d.Exec(`CREATE TEMP TABLE pending_token_pause_notifications
+			(LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS, CHECK (false))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fault == "ignored_insert" {
+		if _, err := d.Exec(`CREATE FUNCTION pg_temp.skip_notice() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RETURN NULL; END $$;
+			CREATE TRIGGER skip_event BEFORE INSERT ON pg_temp.notification_events
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_notice();
+			CREATE TRIGGER skip_pending BEFORE INSERT ON pg_temp.pending_token_pause_notifications
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_notice()`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, limit := range []int64{5, 8} {
+		if limit > 5 {
+			if changed, err := d.RaisePausedTaskTokenLimit(ctx, task.ID, 5, limit); err != nil || !changed {
+				t.Fatalf("调额失败: changed=%v err=%v", changed, err)
+			}
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, changed, err := d.PauseTaskForTokenLimit(ctx, task.ID, limit, limit, "token_limit_reached"); err != nil || changed != (attempt == 0) {
+				t.Fatalf("触顶暂停结果不符: changed=%v err=%v", changed, err)
+			}
+		}
+	}
+	stored, err := d.GetTask(task.ID)
+	if err != nil || stored == nil || !stored.Paused || stored.TokenPauseKind != "token_limit_reached" {
+		t.Fatalf("通知故障不能影响暂停: %v", err)
+	}
+	if fault == "ignored_replay" {
+		if _, err := d.Exec(`CREATE FUNCTION pg_temp.skip_replay() RETURNS trigger LANGUAGE plpgsql
+			AS $$ BEGIN RETURN NULL; END $$;
+			CREATE TRIGGER skip_replay BEFORE INSERT ON pg_temp.notification_events
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_replay()`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 10); err != nil {
+		t.Fatalf("补发仍失败时不应阻止正常分派: %v", err)
+	}
+	checkPending := func(conn *DB, want int) {
+		t.Helper()
+		var got int
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pending_token_pause_notifications
+			WHERE snapshot->>'task_id'=($1::bigint)::text`, task.ID).Scan(&got); err != nil || got != want {
+			t.Fatalf("待补发条数=%d，期望 %d，错误=%v", got, want, err)
+		}
+	}
+	checkTaskNotices := func(conn *DB, want int) {
+		t.Helper()
+		var got int
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(jsonb_array_length(token_pause_notices), 0)
+			FROM tasks WHERE id=$1`, task.ID).Scan(&got); err != nil || got != want {
+			t.Fatalf("任务暂存通知=%d，期望 %d，错误=%v", got, want, err)
+		}
+	}
+	if taskFallback {
+		checkPending(d, 0)
+		checkTaskNotices(d, 2)
+	} else {
+		checkPending(d, 2)
+		checkTaskNotices(d, 0)
+	}
+	// 使用新连接模拟重启，重放不能依赖进程内队列或当前额度。
+	restarted := notifyTestDB(t)
+	results := make(chan error, 4)
+	for range cap(results) {
+		go func() {
+			_, _, err := restarted.FanOutPendingEvents(ctx, 1)
+			results <- err
+		}()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Errorf("并发补发失败: %v", err)
+		}
+	}
+	if _, _, err := restarted.FanOutPendingEvents(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	checkPending(restarted, 0)
+	checkTaskNotices(restarted, 0)
+	var events, deliveries, summaries int
+	if err := restarted.QueryRowContext(ctx, `SELECT count(DISTINCT e.id), count(d.id), count(DISTINCT e.snapshot->>'summary')
+		FROM notification_events e LEFT JOIN notification_deliveries d ON d.event_id=e.id AND d.channel_id=$1
+		WHERE e.snapshot->>'task_id'=($2::bigint)::text AND e.snapshot->>'llm_error_kind'='token_limit_reached'`,
+		channel.ID, task.ID).Scan(&events, &deliveries, &summaries); err != nil {
+		t.Fatal(err)
+	}
+	if events != 2 || deliveries != 2 || summaries != 2 {
+		t.Fatalf("两轮暂停应各自只分派一次，实际事件=%d 投递=%d 独立摘要=%d", events, deliveries, summaries)
+	}
+}
+
+func TestTokenPauseFanOutRejectsPartialWrites(t *testing.T) {
+	for _, fault := range []struct {
+		name, table, op string
+	}{
+		{"delivery", "notification_deliveries", "INSERT"},
+		{"event", "notification_events", "UPDATE"},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			d := notifyTestDB(t)
+			d.SetMaxOpenConns(1)
+			ctx := t.Context()
+			// 让两次触顶通知中的第二条被数据库静默跳过，故障只作用于临时表。
+			if _, err := d.Exec(`CREATE TEMP TABLE notification_channels (LIKE public.notification_channels INCLUDING DEFAULTS);
+				CREATE TEMP TABLE notification_events (LIKE public.notification_events INCLUDING DEFAULTS);
+				CREATE TEMP TABLE notification_deliveries (LIKE public.notification_deliveries INCLUDING DEFAULTS);
+				CREATE TEMP TABLE pending_token_pause_notifications (LIKE public.pending_token_pause_notifications INCLUDING DEFAULTS);
+				INSERT INTO notification_channels(name,kind) VALUES('本地分派','dingtalk');
+				INSERT INTO notification_events(id,kind,snapshot) SELECT i,'task_llm_error',
+					jsonb_build_object('task_id',i,'llm_error_kind','token_limit_reached') FROM generate_series(1,2) i;
+				CREATE FUNCTION pg_temp.skip_one() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF COALESCE(to_jsonb(NEW)->>'event_id',to_jsonb(NEW)->>'id')='2' THEN RETURN NULL; END IF;
+					RETURN NEW;
+				END $$;
+				CREATE TRIGGER skip_one BEFORE ` + fault.op + ` ON pg_temp.` + fault.table + `
+				FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_one()`); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want int) {
+				t.Helper()
+				var marked, deliveries, distinct int
+				if err := d.QueryRow(`SELECT (SELECT count(*) FROM notification_events WHERE fanned_out),
+					count(*),count(DISTINCT event_id) FROM notification_deliveries`).Scan(&marked, &deliveries, &distinct); err != nil {
+					t.Fatal(err)
+				}
+				if marked != want || deliveries != want || distinct != want {
+					t.Errorf("已标记 %d 条，投递 %d 条，涉及 %d 个不同事件，均应为 %d", marked, deliveries, distinct, want)
+				}
+			}
+			if events, deliveries, err := d.FanOutPendingEvents(ctx, 10); err == nil || events != 0 || deliveries != 0 {
+				t.Errorf("部分写入应整批回滚，返回事件 %d 条、投递 %d 条、错误 %v", events, deliveries, err)
+			}
+			check(0)
+			if _, err := d.Exec("ALTER TABLE pg_temp." + fault.table + " DISABLE TRIGGER skip_one"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, _, err := d.FanOutPendingEvents(ctx, 10); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(2)
+		})
+	}
+}
+
 func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
@@ -124,7 +411,7 @@ func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	_ = newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
 	// The dispatcher can process old findings alongside this alert.
-	addTestEvent(t, d, notify.EventFindingCreated, 0, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
 	raw, err := json.Marshal(notify.Snapshot{
 		Kind: notify.EventTaskLLMError, TaskID: task.ID, Name: "任务因 LLM 异常暂停", Severity: "high", LLMErrorKind: "request_timeout",
 	})
@@ -261,9 +548,9 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 	onlyCritical := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"min_severity":"critical"}`)
 	sqlOnly := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
 
-	highSQL := addTestEvent(t, d, notify.EventFindingCreated, 1001, notify.Snapshot{Severity: "high", VulnClass: "SQL注入"})
-	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, 1002, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
-	criticalXSS := addTestEvent(t, d, notify.EventFindingCreated, 1003, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
+	highSQL := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "SQL注入"})
+	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
+	criticalXSS := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
 
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatalf("分派失败: %v", err)
@@ -313,7 +600,7 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	pick := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["绝不匹配的类型"]}`)
 	_ = pick
 
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	ev := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	_, deliveries, err := d.FanOutPendingEvents(ctx, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +617,157 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	}
 }
 
+func TestNotificationSuppressesAvoidedTargetFinding(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	task, err := d.CreateTask("蜜罐漏洞通知抑制", "验证目标端点蜜罐不会发送漏洞消息", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	filter, err := json.Marshal(notify.Filter{TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, string(filter))
+	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:    "https://127.0.0.1:18443",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, assetID) })
+	store := d.Exploration(task.ExplorationID)
+	record := func(port int) *RecordedFinding {
+		t.Helper()
+		finding, err := store.RecordFinding(ctx, RecordFindingInput{
+			TaskID: task.ID, AssetIDs: []int64{assetID}, Severity: "high", Summary: "fixture",
+			TargetEndpoint: &FindingTargetEndpoint{AssetID: assetID, Port: port, Scheme: "https"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id=$1`, finding.FindingID) })
+		return finding
+	}
+	avoid := func(port int) {
+		t.Helper()
+		if _, err := d.RecordAndAvoidTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "https",
+			Source: "detector", Signal: "interaction_trap", Confidence: "high",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 已进入待发队列的漏洞，在端点随后被判定为蜜罐时也不得再被领取发送。
+	first := record(18443)
+	var firstEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, first.FindingID).Scan(&firstEventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	avoid(18443)
+	claimed, err := d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
+	if err != nil || len(claimed) != 0 {
+		t.Fatalf("已规避蜜罐端点的漏洞不应被领取 count=%d err=%v", len(claimed), err)
+	}
+	skipped, err := d.SkipFindingNotificationsForTargetHoneypot(ctx, task.ID, assetID, 18443, "https")
+	if err != nil || skipped != 1 {
+		t.Fatalf("应取消一条待发漏洞通知 skipped=%d err=%v", skipped, err)
+	}
+	var state string
+	if err := d.QueryRowContext(ctx, `SELECT state FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, firstEventID, ch.ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateSkipped {
+		t.Fatalf("蜜罐漏洞投递应为 skipped，得到 %s", state)
+	}
+
+	// 若规避先于分派，事件仍必须被标记 fanned_out，避免每轮通知循环重复扫描。
+	second := record(19443)
+	var secondEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, second.FindingID).Scan(&secondEventID); err != nil {
+		t.Fatal(err)
+	}
+	avoid(19443)
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var fanned bool
+	if err := d.QueryRowContext(ctx, `SELECT fanned_out FROM notification_events WHERE id=$1`, secondEventID).Scan(&fanned); err != nil {
+		t.Fatal(err)
+	}
+	if !fanned {
+		t.Fatal("已规避蜜罐的漏洞事件必须完成分派标记")
+	}
+	var deliveries int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, secondEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("已规避蜜罐的漏洞不应生成投递，得到 %d 条", deliveries)
+	}
+
+	// 历史损坏的目标端点既不能被当作普通漏洞外发，也不能阻塞同批后续事件。
+	invalid := record(20443)
+	if _, err := d.ExecContext(ctx, `UPDATE exploration_nodes
+	SET payload=jsonb_set(payload, '{target_endpoint,asset_id}', '"invalid"', false)
+	WHERE id=$1`, invalid.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	valid := record(21443)
+	var invalidEventID, validEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, invalid.FindingID).Scan(&invalidEventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, valid.FindingID).Scan(&validEventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	for _, eventID := range []int64{invalidEventID, validEventID} {
+		if err := d.QueryRowContext(ctx, `SELECT fanned_out FROM notification_events WHERE id=$1`, eventID).Scan(&fanned); err != nil {
+			t.Fatal(err)
+		}
+		if !fanned {
+			t.Fatalf("损坏端点同批事件必须完成分派标记 event=%d", eventID)
+		}
+	}
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, invalidEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("损坏端点的漏洞不应生成投递，得到 %d 条", deliveries)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, validEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 {
+		t.Fatalf("同批有效漏洞应继续生成投递，得到 %d 条", deliveries)
+	}
+	const vector = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N"
+	if err := d.SaveFindingDeliveryReport(ctx, task.ID, valid.FindingID, valid.Traffic.Version, "CVSS 4.0："+vector+" 评分 5.0", vector); err != nil {
+		t.Fatal(err)
+	}
+	sending, err := d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(sending) != 1 {
+		t.Fatal("claim before cancellation", err)
+	}
+	avoid(21443)
+	if n, err := d.SkipFindingNotificationsForTargetHoneypot(ctx, task.ID, assetID, 21443, "https"); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	assertStaleDeliveryClaim(t, d, sending)
+	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, sending[0].ID).Scan(&state); err != nil || state != NotifyStateSkipped {
+		t.Fatal(state, err)
+	}
+}
+
 func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
@@ -337,7 +775,7 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	realtime := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 
-	addTestEvent(t, d, notify.EventFindingCreated, 3001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -357,8 +795,8 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	if got[0].Channel == nil || len(got[0].Channel.Config) == 0 {
 		t.Fatal("领取结果缺少渠道配置，渲染会失败")
 	}
-	if got[0].FindingID != 3001 {
-		t.Fatalf("finding id 未从事件带出，得到 %d", got[0].FindingID)
+	if got[0].FindingID != 0 || got[0].EventKind != notify.EventFindingCreated {
+		t.Fatalf("无关联 finding 的事件上下文错误: finding=%d kind=%s", got[0].FindingID, got[0].EventKind)
 	}
 
 	// 租约未到期，第二次领取应为空——这是「同一行不会被两个 dispatcher 同时投递」
@@ -387,7 +825,7 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 4001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -406,6 +844,13 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	if len(second) != 1 {
 		t.Fatalf("租约过期的 sending 行应可被重新领取，得到 %d 条", len(second))
 	}
+	assertStaleDeliveryClaim(t, d, first)
+	// Even after a manual retry resets attempts, the old lease is distinct.
+	first[0].Attempts = second[0].Attempts
+	assertStaleDeliveryClaim(t, d, first)
+	if valid, err := d.DeliveryClaimsCurrent(ctx, second); err != nil || !valid {
+		t.Fatal("stale callback changed new lease", err)
+	}
 	if second[0].Attempts != 2 {
 		t.Fatalf("重新领取应累加尝试次数，得到 %d", second[0].Attempts)
 	}
@@ -415,7 +860,7 @@ func TestClaimSkipsDisabledChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 5001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +889,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 3; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(6000+i), notify.Snapshot{Severity: "high"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -494,11 +939,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	// 必须整批重排而不是只重排一条——投递引擎发汇总消息时就是这样处理的
 	// （一条消息代表整批，成败与共）。只重排一条的话，其余仍在租约期内，
 	// 重领自然只拿到那一条。
-	allIDs := make([]int64, 0, len(batch))
-	for _, dl := range batch {
-		allIDs = append(allIDs, dl.ID)
-	}
-	if err := d.RescheduleDeliveries(ctx, allIDs, time.Second, "模拟失败"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, batch, time.Second, "模拟失败"); err != nil {
 		t.Fatal(err)
 	}
 	// 把租约推到过去，模拟退避时间已到。
@@ -521,7 +962,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 7001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +972,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	}
 	id := got[0].ID
 
-	if err := d.RescheduleDeliveries(ctx, []int64{id}, time.Second, "网络抖动"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, got, time.Second, "网络抖动"); err != nil {
 		t.Fatal(err)
 	}
 	var state, lastErr string
@@ -542,7 +983,14 @@ func TestDeliveryStateTransitions(t *testing.T) {
 		t.Fatalf("重排后应为 pending 并记录原因，得到 state=%s err=%q", state, lastErr)
 	}
 
-	if err := d.FailDeliveries(ctx, []int64{id}, "重试耗尽"); err != nil {
+	if _, err := d.Exec(`UPDATE notification_deliveries SET next_attempt_at=now() WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatal("reclaim", err)
+	}
+	if err := d.FailDeliveries(ctx, got, "重试耗尽"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, id).Scan(&state); err != nil {
@@ -569,7 +1017,11 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	}
 
 	// 已送达的投递不应能被重发。
-	if err := d.MarkDeliveriesSent(ctx, []int64{id}); err != nil {
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatal("manual retry", err)
+	}
+	if n, err := d.MarkDeliveriesSent(ctx, got); err != nil || n != 1 {
 		t.Fatal(err)
 	}
 	if err := d.RetryNotificationDelivery(ctx, id); err == nil {
@@ -582,7 +1034,7 @@ func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	for i := 0; i < 5; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", Name: "分页测试"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", Name: "分页测试"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -610,7 +1062,7 @@ func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 		t.Fatalf("分页顺序应为新的在前，得到 page1[0]=%d page2[0]=%d", page1[0].ID, page2[0].ID)
 	}
 	// 渲染上下文必须随历史一起返回，否则列表无法展示「推的是什么」。
-	if page1[0].ChannelName == "" || page1[0].FindingID == 0 {
+	if page1[0].ChannelName == "" || page1[0].EventKind != notify.EventFindingCreated {
 		t.Fatalf("历史项缺少展示字段: %+v", page1[0])
 	}
 
@@ -709,7 +1161,7 @@ func TestNotificationStatsSnapshot(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 9001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +1301,7 @@ func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
+	ev := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -887,7 +1339,7 @@ func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 10; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(7000+i), notify.Snapshot{Severity: "high"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -975,5 +1427,25 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	// 快照要带渲染所需字段，否则推送出来是空壳。
 	if snap.Name != "复测目标" || snap.Severity != "high" {
 		t.Fatalf("快照缺少渲染字段: %+v", snap)
+	}
+}
+
+func assertStaleDeliveryClaim(t *testing.T, d *DB, claims []*NotificationDelivery) {
+	t.Helper()
+	ctx := t.Context()
+	if current, err := d.DeliveryClaimsCurrent(ctx, claims); err != nil || current {
+		t.Fatal("stale delivery still eligible", err)
+	}
+	if n, err := d.MarkDeliveriesSent(ctx, claims); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if err := d.RescheduleDeliveries(ctx, claims, time.Minute, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeferDeliveries(ctx, claims, "defer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FailDeliveries(ctx, claims, "failed"); err != nil {
+		t.Fatal(err)
 	}
 }

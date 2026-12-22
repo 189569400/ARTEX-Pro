@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -86,24 +88,40 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	job, err := s.m.pg.ClaimTaskArchiveJob(s.ctx)
+	return s.runOneTaskArchiveJobWithContext(s.ctx)
+}
+
+func (s *Server) runOneTaskArchiveJobWithContext(ctx context.Context) error {
+	job, err := s.m.pg.ClaimTaskArchiveJob(ctx)
 	if err != nil || job == nil {
 		return err
 	}
 	var runErr error
 	switch job.State {
 	case pgdb.Archiving:
-		runErr = s.archiveTask(job)
+		runErr = s.archiveTask(ctx, job)
 	case pgdb.Restoring:
-		runErr = s.restoreTaskArchive(job)
+		runErr = s.restoreTaskArchive(ctx, job)
 	case pgdb.Deleting:
 		runErr = s.deleteTaskArchive(job)
 	default:
 		runErr = fmt.Errorf("unknown claimed archive state %q", job.State)
 	}
 	if runErr != nil {
-		if failErr := s.m.pg.FailTaskArchiveJob(job.ID, job.State, runErr); failErr != nil {
-			return errors.Join(runErr, failErr)
+		reason := archiveFailureReason(runErr)
+		for {
+			failErr := s.m.pg.FailTaskArchiveJobContext(ctx, job.ID, job.State, reason)
+			if failErr == nil {
+				break
+			}
+			if !isArchiveDiskFull(failErr) {
+				return errors.Join(runErr, failErr)
+			}
+			// PostgreSQL may also be out of space. Keep the job claimed until the
+			// failure can be recorded and the operator can use the retry button.
+			if sleepCtx(ctx, archiveFailureRetryInterval) {
+				return errors.Join(runErr, failErr, ctx.Err())
+			}
 		}
 		return fmt.Errorf("archive job %d (%s): %w", job.ID, job.State, runErr)
 	}
@@ -112,7 +130,28 @@ func (s *Server) runOneTaskArchiveJob() error {
 	return nil
 }
 
-func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
+const archiveFailureRetryInterval = 5 * time.Second
+
+func isArchiveDiskFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlError interface{ SQLState() string }
+	return errors.Is(err, syscall.ENOSPC) || (errors.As(err, &sqlError) && sqlError.SQLState() == "53100") ||
+		strings.Contains(strings.ToLower(err.Error()), "disk full")
+}
+
+func archiveFailureReason(err error) error {
+	if isArchiveDiskFull(err) {
+		return errors.New("归档存储空间不足。释放磁盘空间后点击重试。")
+	}
+	if errors.Is(err, traffic.ErrArchiveTrafficBodyMissing) {
+		return errors.New(pgdb.TaskArchiveTrafficBodyMissing)
+	}
+	return err
+}
+
+func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
 	if !s.beginTaskDelete(taskID) {
 		return errors.New("任务正在进行其他归档或删除操作")
@@ -124,7 +163,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}
 	}()
 	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
-	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
+	drainCtx, cancel := context.WithTimeout(ctx, taskDeleteDrainTimeout)
 	defer cancel()
 	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
 		return errors.New("任务仍有运行中的 Agent，请先暂停后重试归档")
@@ -139,8 +178,11 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
 	}
+	if space, err := filesystemUsage(s.m.dir); err == nil && space.Total > 0 && space.Used == space.Total {
+		return syscall.ENOSPC
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
-	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
+	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID, task.WorkspaceKey)
 	if err != nil {
 		return err
 	}
@@ -172,18 +214,21 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	}
 	if s.m.traffic != nil && len(snapshot.Hosts) > 0 {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_traffic", 38)
-		trafficCount, err := s.m.traffic.ExportHosts(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"))
+		trafficExport, err := s.m.traffic.ExportHostsForArchive(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"), job.AllowMissingTraffic)
 		if err != nil {
 			return err
 		}
-		snapshot.DataCounts["traffic"] = trafficCount
+		snapshot.DataCounts["traffic"] = trafficExport.Exchanges
+		if trafficExport.MissingBodies > 0 {
+			snapshot.Warnings = append(snapshot.Warnings, fmt.Sprintf("按现有数据归档：%d 个流量正文文件缺失，已保留对应流量的其余记录。", trafficExport.MissingBodies))
+		}
 	}
 	archivePath := taskArchivePath(s.m.dir, job.ID, taskID)
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(snapshot)
 	if err != nil {
 		return err
 	}
-	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
+	if err = s.evidenceStore().CopySnapshots(ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
@@ -210,6 +255,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			}
 		}()
 	}
+	if err := s.releaseTaskBeforeRemoval(ctx, task); err != nil {
+		return err
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
 	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); err != nil {
 		return err
@@ -228,15 +276,12 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		log.Printf("[task-archive] task %s: %s", taskID, warning)
 		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
 	}
-	s.engine.StopTask(taskID)
-	s.taskAgentMu.Lock()
-	delete(s.taskAgents, taskID)
-	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
+	s.finishTaskRemoval(taskID)
 	return nil
 }
 
-func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
+func (s *Server) restoreTaskArchive(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
 	if err := validateArchivePath(s.m.dir, job.ArchivePath); err != nil {
 		return err
 	}
@@ -282,7 +327,7 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	return s.evidenceStore().WithInstalledSnapshots(s.ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
+	return s.evidenceStore().WithInstalledSnapshots(ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
 		return s.restoreTaskArchivePayload(job, &snapshot, extracted)
 	})
 }
@@ -314,7 +359,11 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
-	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
+	workspaceKey, err := taskArchiveWorkspaceKey(snapshot)
+	if err != nil {
+		return err
+	}
+	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, workspaceKey)
 	if err != nil {
 		return err
 	}
@@ -381,6 +430,7 @@ func (s *Server) loadRestoredTask(taskID int64) {
 	if restored == nil {
 		return
 	}
+	s.restoreTaskTokenBudgets([]*Task{restored})
 	lifecycle := restored.lifecycleSnapshot()
 	if lifecycle.Paused {
 		s.engine.Pause(id, agent.AbortPausedOnReload)
@@ -469,7 +519,20 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	var request struct {
+		AllowMissingTraffic bool `json:"allow_missing_traffic_bodies"`
+	}
+	if err := decode(r, &request); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "归档请求格式无效")
+		return
+	}
+	var item *pgdb.TaskArchive
+	var err error
+	if request.AllowMissingTraffic {
+		item, err = s.m.pg.RetryTaskArchiveWithoutTrafficBodies(numeric)
+	} else {
+		item, err = s.m.pg.QueueTaskArchive(numeric)
+	}
 	if err != nil {
 		writeArchiveError(w, err)
 		return

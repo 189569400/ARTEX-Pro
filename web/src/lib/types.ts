@@ -1,7 +1,24 @@
 // ARTEX domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
-export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskStatus =
+  | "created"
+  | "queued"
+  | "running"
+  | "paused"
+  | "sandbox_lifecycle_error"
+  | "stopping"
+  | "stopped"
+  | "done"
+  | "failed"
+  | "timeout";
+
+export interface SystemMonitorSample {
+  cpu_percent: number | null;
+  memory_used_bytes: number | null;
+  workspace_used_bytes: number | null;
+  sandbox_count: number | null;
+}
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface TaskRunWindow {
@@ -27,7 +44,15 @@ export interface Task {
   completed_unix?: number; // completed_at as unix seconds (0/undef if unfinished)
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
+  sandbox_lifecycle_error?: string;
   queued?: boolean;
+  runner_exists?: boolean;
+  runner_active?: boolean;
+  runner_paused?: boolean;
+  runner_released?: boolean;
+  runner_release_pending?: boolean;
+  metrics_unavailable?: boolean;
+  token_usage_unavailable?: boolean;
   run_window?: TaskRunWindow;
   run_window_revision?: number;
   run_window_status?: "scheduled" | "approved" | "closed" | "pausing";
@@ -43,15 +68,232 @@ export interface Task {
   goals_met?: number;
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
+  token_limit?: number; // 0/absent = unlimited
+  token_pause_kind?: "token_limit_reached" | "token_usage_unavailable" | "token_budget_insufficient";
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
+  honeypot_avoidance_enabled?: boolean; // 创建时固化的蜜罐识别与规避策略
+  anti_honeypot_enabled?: boolean; // 兼容旧服务端字段
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+}
+
+export interface TaskSecurityEvent {
+  id: number;
+  task_id: number;
+  intent_id?: number;
+  source: string;
+  event_type: string;
+  severity: "info" | "warning" | "critical";
+  detail?: string;
+  category?: string;
+  rule_id?: string;
+  target_host?: string;
+  target_port?: number;
+  target_path?: string;
+  occurrence?: number;
+  reason?: string;
+  created_at: string;
+}
+
+export interface TaskSecurityEventPage {
+  events: TaskSecurityEvent[];
+  page: number;
+  size: number;
+  total: number;
+}
+
+// 目标侧风险属于任务上下文，不会写回共享资产。仅记录固定分类，避免在普通任务详情
+// 中二次暴露目标原始响应或执行输出。
+export interface TaskTargetHoneypotLLMAssessment {
+  id: number;
+  risk_id: number;
+  task_id: number;
+  assessment?: "normal" | "suspected" | "needs_verification" | "confirmed_honeypot" | "inconclusive";
+  confidence?: "low" | "medium" | "high";
+  supporting_signal_ids: string[];
+  counter_signal_ids: string[];
+  recommended_verification?: "none" | "independent_request" | "cross_service_comparison";
+  adversarial_analysis?: string;
+  reason_code?:
+    | "fixed_signals_support_suspicion"
+    | "fixed_signals_inconclusive"
+    | "fixed_signals_conflict"
+    | "prioritize_independent_verification"
+    | "confirmed_honeypot_evidence"
+    | "suspicious_behavior"
+    | "normal_behavior_explained"
+    | "evidence_inconclusive";
+  summary_hash: string;
+  rule_version: string;
+  prompt_version: string;
+  model_id?: string;
+  state: "shadow" | "displayed" | "accepted" | "rejected" | "expired" | "failed";
+  attempt: number;
+  latency_ms?: number;
+  failure_class?:
+    | "provider_unavailable"
+    | "timeout"
+    | "provider_error"
+    | "invalid_output"
+    | "verdict_action_failed"
+    | "interrupted";
+  failure_reason_code?:
+    | "empty_or_oversized"
+    | "invalid_json"
+    | "ambiguous_json"
+    | "invalid_fields"
+    | "invalid_enums"
+    | "invalid_signal_references"
+    | "inconsistent_decision"
+    | "insufficient_direct_evidence"
+    | "unclassified_output";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskTargetHoneypot {
+  id: number;
+  task_id: number;
+  asset_id: number;
+  asset_label?: string;
+  port?: number;
+  scheme: "http" | "https" | "tcp" | "unknown";
+  application_protocol?:
+    | "redis"
+    | "mysql"
+    | "postgresql"
+    | "mongodb"
+    | "mssql"
+    | "ssh"
+    | "smtp"
+    | "ftp"
+    | "telnet"
+    | "dns"
+    | "ldap"
+    | "amqp"
+    | "memcached"
+    | "kafka"
+    | "mqtt";
+  intent_id?: number;
+  source: "operator" | "detector" | "worker" | "planner" | "aggregator";
+  signal:
+    | "operator_review"
+    | "deception_fingerprint"
+    | "interaction_trap"
+    | "malicious_file_delivery"
+    | "inconsistent_service"
+    | "corroborated_behavior"
+    | "service_observation";
+  confidence: "low" | "medium" | "high";
+  status: "suspected" | "avoided" | "isolated" | "resolved";
+  probe_status?: "not_applicable" | "pending" | "running" | "observed" | "no_response" | "failed";
+  probe_attempts?: number;
+  probe_started_at?: string;
+  probe_completed_at?: string;
+  probe_error_class?:
+    | "runner_error"
+    | "runner_unavailable"
+    | "runner_transport"
+    | "runner_rejected"
+    | "probe_timeout"
+    | "probe_cancelled"
+    | "probe_response_error"
+    | "coverage_persist_failed"
+    | "probe_interrupted";
+  verified: boolean;
+  verification_basis?:
+    | "direct_interaction"
+    | "independent_evidence"
+    | "asset_behavior_cluster"
+    | "operator_review"
+    | "automatic_verified"
+    | "legacy_containment"
+    | "llm_confirmed"
+    | "llm_high_confidence";
+  block_rule_id?: number;
+  created_at: string;
+  updated_at: string;
+  verified_at?: string;
+  avoided_at?: string;
+  isolated_at?: string;
+  resolved_at?: string;
+  review_audit?: {
+    verdict: "confirmed" | "false_positive" | "inconclusive";
+    verification_intent_id: number;
+    reviewed_at: string;
+  };
+  operator_review?: {
+    verdict: "confirmed_honeypot" | "false_positive" | "inconclusive";
+    reviewed_at: string;
+  };
+  llm_assessment?: TaskTargetHoneypotLLMAssessment;
+  llm_assessment_retryable?: boolean;
+}
+
+export interface TaskTargetHoneypotList {
+  honeypot_avoidance_enabled?: boolean;
+  enabled: boolean;
+  items: TaskTargetHoneypot[];
+  page: number;
+  size: number;
+  total: number;
+  total_all?: number;
+  endpoint_summary?: TaskTargetHoneypotSummary | null;
+  evaluation_summary?: TaskTargetHoneypotEvaluationSummary | null;
+  token_usage?: TaskTargetHoneypotTokenUsage[] | null;
+}
+
+export interface TaskTargetHoneypotSummary {
+  observed: number;
+  candidates: number;
+  suspicious: number;
+  pending: number;
+  inconclusive: number;
+  confirmed: number;
+  avoided: number;
+  isolated: number;
+  resolved: number;
+  unmapped_records: number;
+  out_of_scope_records: number;
+}
+
+export interface TaskTargetHoneypotEvaluationSummary {
+  labeled_endpoints: number;
+  positive_labels: number;
+  negative_labels: number;
+  honeypots_detected: number;
+  positive_as_normal: number;
+  normal_false_alarms: number;
+  normal_correct: number;
+  positive_abstentions: number;
+  negative_abstentions: number;
+  positive_unassessed: number;
+  negative_unassessed: number;
+  inconclusive_labels: number;
+  out_of_scope_labels: number;
+  unmapped_label_records: number;
+}
+
+export type TaskTargetHoneypotFilter = Exclude<keyof TaskTargetHoneypotSummary, "out_of_scope_records">;
+
+export interface TaskTargetHoneypotTokenUsage {
+  group: "verification" | "other_intents" | "planner_shared" | "unattributed";
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface TaskTargetHoneypotAvoidanceResult {
+  risk: TaskTargetHoneypot;
+  blocked_intents: number[];
+  stopping_intents: number[];
 }
 
 export interface TaskCategory {
@@ -120,6 +362,7 @@ export interface TaskArchive {
   progress: number;
   error?: string;
   warnings?: string[];
+  can_archive_without_traffic_bodies?: boolean;
   format_version: number;
   sha256?: string;
   original_size: number;
@@ -140,6 +383,7 @@ export interface TaskArchive {
     findings?: Record<string, number>;
   };
   archived_at?: string;
+  archive_started_at?: string;
   requested_at: string;
   created_at: string;
   updated_at: string;
@@ -474,6 +718,7 @@ export interface TaskGoal {
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {
   id: string;
+  enforcement?: "ai" | "target_port";
   kind: ConstraintKind;
   text: string;
   origin?: string;
@@ -525,6 +770,9 @@ export interface Finding {
   delivery_report_evidence_version?: number;
   delivery_report_current_evidence_version?: number;
   delivery_report_stale?: boolean;
+  honeypot_suspected?: boolean;
+  honeypot_signal?: TaskTargetHoneypot["signal"];
+  target_endpoint?: { asset_id: number; scheme: "http" | "https" | "tcp"; port: number };
   intent_id?: string;
   param_id?: string;
   task_id?: string;
@@ -616,6 +864,7 @@ export interface FindingAssetNode {
   parent?: string;
   kind: FindingAssetKind;
   label: string;
+  unknown_protocol?: boolean;
   asset_id?: number;
   company_id?: number;
   self: number; // 直接挂在该资产上的发现数
@@ -814,6 +1063,7 @@ export interface BatchControlItem {
   ok: boolean;
   status?: string;
   queued?: boolean;
+  runner_released?: boolean;
   error?: string;
 }
 
@@ -1020,7 +1270,7 @@ export interface CyberspaceTaskCandidate {
     evidence: CyberspaceCandidateEvidence;
   };
   changed_fields?: ("sources" | "ownership" | "service_hints")[];
-  handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
+	handling_status: "pending" | "approving" | "auto_accepted" | "approved" | "rejected";
   handling_reason?: string;
   execution_mode?: "full_asset" | "approved_services";
   authorization_matched: boolean;
@@ -1133,6 +1383,28 @@ export interface CyberspaceSearchConfig {
   clear?: boolean;
 }
 
+export interface SandboxProfile {
+  revision?: number;
+  cpu_cores: number;
+  memory_gib: number;
+  pids: number;
+  artifact_total_gib: number;
+  artifact_max_files: number;
+}
+
+export interface SandboxProfileTaskApplyResult {
+  task_id: number;
+  error: string;
+}
+
+export interface SandboxProfileApplyResult {
+  revision: number;
+  applied_task_ids: number[];
+  pending_task_ids: number[];
+  failed_tasks: SandboxProfileTaskApplyResult[];
+  discovery_error?: string;
+}
+
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据；新部署默认开启，不影响人工绑定
@@ -1164,14 +1436,47 @@ export interface Settings {
   // 操作约束注入范围(默认都开):把任务的 allow/deny 约束拼进对应 agent 的系统提示。
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
-  // 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent(planner/
-  // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
-  // 之后启动的 run 生效。
+  // 默认开启，服务端保留已保存的选择。切换只影响之后启动的运行。
   noa_compaction?: boolean;
+  low_yield_minutes?: number;
+  low_yield_auto_pause?: boolean;
+  // 总开关默认开启，显式关闭会保留。已有任务继续使用创建时保存的快照。
+  honeypot_avoidance_enabled?: boolean;
+  honeypot_avoidance_runner_available?: boolean;
+  // 兼容旧客户端的字段；新代码应使用 honeypot_avoidance_*。
+  anti_honeypot_enabled?: boolean;
+  anti_honeypot_runner_available?: boolean;
+  honeypot_avoidance_metrics?: HoneypotAvoidanceMetrics;
+  sandbox_profile?: SandboxProfile;
+  sandbox_profile_apply?: SandboxProfileApplyResult;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+}
+
+export interface SandboxTaskMetric {
+  task_id: number;
+  created_at: string;
+  creation_millis: number;
+  runtime_seconds: number;
+  cpu_percent_peak: number;
+  memory_bytes_peak: number;
+  destroyed_at?: string;
+  destruction_cause?: string;
+}
+
+export interface HoneypotAvoidanceMetrics {
+  available: boolean;
+  active_runners: number;
+  queued_tasks: number;
+  oldest_queue_wait_seconds: number;
+  network_denied_count: number;
+  circuit_breaker_count: number;
+  cpu_percent_peak: number;
+  memory_bytes_peak: number;
+  collected_at?: string;
+  tasks?: SandboxTaskMetric[];
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1185,7 +1490,7 @@ export interface NotificationFilter {
   vulnclass_include?: string[]; // 空=全收；非空则要求漏洞类型命中任一关键词（大小写不敏感子串）
   vulnclass_exclude?: string[]; // 命中任一关键词即排除（排除优先于包含）
   on_status_change?: boolean; // 是否也接收漏洞处置状态变更事件
-  on_llm_error?: boolean; // 是否接收任务因 LLM 异常自动暂停的告警
+  on_llm_error?: boolean; // 普通 LLM 异常告警开关，Token 预算暂停始终遵循渠道的任务范围
 }
 
 // NotificationChannel 是一个渠道实例。config 的字段随 kind 而异，
@@ -1474,7 +1779,11 @@ export interface Stats {
   llm_configured: boolean;
   roe_enabled: boolean;
   findings_confirmed: number;
-  active_task?: Partial<Task>;
+  active_task?: Omit<Partial<Task>, "last_activity"> & {
+    engine_paused?: boolean;
+    llm_in_flight?: number;
+    last_activity?: number;
+  };
 }
 
 // ---- Intercept Rules ----

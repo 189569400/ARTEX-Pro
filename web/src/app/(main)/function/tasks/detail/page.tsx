@@ -5,10 +5,21 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  SnowflakeIcon,
+  XIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TaskControlDialog } from "@/components/task-control-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskRunWindowStatus } from "@/components/task-run-window";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -33,7 +44,6 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -84,7 +94,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const exhausted = task.llm_failover_state === "chain_exhausted";
   // 任何状态都可以改链,终态也不例外:任务结束后主 Agent 对话仍走这条链,
   // 链上模型出问题时必须能换掉,否则已完成任务就没法继续交互。
-  const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const terminal = ["done", "failed", "timeout", "stopped"].includes(task.status);
   // A null active profile on an exhausted, non-empty chain is a persisted end
   // cursor. Keep the status display honest; choosing the first profile is only
   // the editor's reset draft and does not mean it is currently active.
@@ -209,7 +219,8 @@ function TaskDetailInner() {
   const id = searchParams.get("id") ?? "";
   const requestedTab = searchParams.get("tab");
   const [task, setTask] = React.useState<Task | null>(null);
-  const [paused, setPaused] = React.useState(false);
+  const queued = task?.status === "queued" || task?.queued === true;
+  const paused = !queued && task?.status === "paused";
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState(() =>
     requestedTab && TABS.some((candidate) => candidate.value === requestedTab) ? requestedTab : "sessions",
@@ -217,6 +228,8 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
+  const [controlling, setControlling] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -230,6 +243,14 @@ function TaskDetailInner() {
       setTab(requestedTab);
     }
   }, [requestedTab]);
+
+  function changeTab(nextTab: string) {
+    setTab(nextTab);
+    const nextURL = new URL(window.location.href);
+    nextURL.searchParams.set("id", id);
+    nextURL.searchParams.set("tab", nextTab);
+    window.history.replaceState(null, "", `${nextURL.pathname}${nextURL.search}${nextURL.hash}`);
+  }
 
   React.useEffect(() => {
     let alive = true;
@@ -255,24 +276,13 @@ function TaskDetailInner() {
     if (taskLoadInFlight.current?.id === id) return;
     const request = { id };
     taskLoadInFlight.current = request;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== request) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        const waitingForScheduledStart = base.status === "created" && base.run_window_status === "scheduled";
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = waitingForScheduledStart ? false : at.paused;
-        }
-        setTask(base);
-        setPaused(waitingForScheduledStart ? false : (at?.paused ?? base.paused ?? false));
+    return api
+      .task(id)
+      .then((current) => {
+        if (taskLoadInFlight.current === request) setTask(current);
       })
       .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
+        if (taskLoadInFlight.current === request) setTask((current) => (current?.id === id ? current : null));
       })
       .finally(() => {
         if (taskLoadInFlight.current === request) {
@@ -282,7 +292,7 @@ function TaskDetailInner() {
       });
   }, [id]);
   React.useEffect(() => {
-    load();
+    void load();
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [load]);
@@ -304,28 +314,78 @@ function TaskDetailInner() {
           }
         : current,
     );
-    setPaused(updated.paused ?? false);
     // An earlier poll may still carry the old window revision.
     taskLoadInFlight.current = null;
-    load();
+    void load();
   }
 
   async function togglePause() {
-    if (task && ["done", "failed", "timeout"].includes(task.status)) return;
-    const next = !paused;
+    if (controlling || (task && ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status))) return;
+    const pauseUnconfirmed = task?.status === "sandbox_lifecycle_error";
+    const next = pauseUnconfirmed || !paused;
+    setControlling(true);
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
-      setPaused(next);
-      taskLoadInFlight.current = null;
-      load();
-      toast.success(next ? "已暂停探索" : "已恢复探索");
+      const result = await api.controlTask(id, next ? "pause" : "resume");
+      setTask((current) => {
+        if (current?.id !== id) return current;
+        const updated = { ...current, status: result.status, paused: result.paused, queued: result.queued };
+        if (next || result.queued) return updated;
+        return { ...updated, runner_paused: false, runner_released: false };
+      });
+      if (result.queued) toast.success("任务已进入队列");
+      else toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
-      toast.error("操作失败：" + (e as Error).message);
+      toast.error(`操作失败：${(e as Error).message}`);
+    } finally {
+      // A failed control request can still leave a newer persisted task state.
+      taskLoadInFlight.current = null;
+      await load();
+      setControlling(false);
+    }
+  }
+
+  async function stopTask() {
+    if (
+      task?.id !== id ||
+      (!task.runner_exists &&
+        !task.runner_active &&
+        task.status !== "stopping" &&
+        task.status !== "sandbox_lifecycle_error") ||
+      terminal ||
+      stopping
+    ) {
+      return;
+    }
+    setStopping(true);
+    try {
+      const result = await api.controlTask(id, "stop");
+      setTask((current) =>
+        current?.id === id
+          ? {
+              ...current,
+              status: "stopped",
+              paused: false,
+              runner_exists: false,
+              runner_active: false,
+              runner_paused: false,
+              runner_released: result.runner_released,
+            }
+          : current,
+      );
+      taskLoadInFlight.current = null;
+      void load();
+      toast.success(result.runner_released ? "任务已停止，沙箱已关闭" : "任务已停止");
+    } catch (e) {
+      toast.error(`停止并释放执行环境失败：${(e as Error).message}`);
+      taskLoadInFlight.current = null;
+      void load();
+    } finally {
+      setStopping(false);
     }
   }
 
   async function archiveTask() {
-    if (!task || archiving) return;
+    if (!task || !canArchive || archiving) return;
     setArchiving(true);
     try {
       await api.archiveTask(task.id);
@@ -353,14 +413,20 @@ function TaskDetailInner() {
   }
 
   const completed = task.status === "done";
-  const terminal = ["done", "failed", "timeout"].includes(task.status);
-  const archiveLifecycleEligible = terminal || paused || task.status === "paused";
+  const terminal = ["done", "failed", "timeout", "stopped"].includes(task.status);
+  const stoppingStatus = task.status === "stopping";
+  const pauseUnconfirmed = task.status === "sandbox_lifecycle_error";
+  const canResume = paused && !pauseUnconfirmed;
+  const archiveLifecycleEligible = !queued && (terminal || canResume);
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
-  let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
+  let archiveDisabledReason = queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
   if (archiveLifecycleEligible && task.archive_blocked_by_task_id) {
     archiveDisabledReason = `任务被未归档任务 #${task.archive_blocked_by_task_id} 直接继承，请先归档依赖任务`;
   }
-  const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
+  const statusError = (pauseUnconfirmed || task.sandbox_lifecycle_error) && !terminal && !stoppingStatus;
+  let statusValue = task.status;
+  if (statusError) statusValue = "sandbox_lifecycle_error";
+  else if (queued && !terminal && !stoppingStatus) statusValue = "queued";
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
   let controlLabel = "暂停";
@@ -368,7 +434,9 @@ function TaskDetailInner() {
     controlVariant = "secondary";
     controlIcon = <CheckIcon data-icon="inline-start" />;
     controlLabel = completed ? "已完成" : "已结束";
-  } else if (paused) {
+  } else if (pauseUnconfirmed) {
+    controlLabel = "重试暂停";
+  } else if (canResume) {
     controlVariant = "default";
     controlIcon = <PlayIcon data-icon="inline-start" />;
     controlLabel = "恢复";
@@ -383,13 +451,35 @@ function TaskDetailInner() {
       {archiving ? <Spinner /> : <ArchiveIcon />}
     </Button>
   );
+  const controlTrigger = (
+    <Button
+      size="sm"
+      variant={controlVariant}
+      onClick={canResume ? () => void togglePause() : undefined}
+      disabled={controlling || terminal || stoppingStatus || (canResume && task.run_window_status === "pausing")}
+    >
+      {controlling ? <Spinner data-icon="inline-start" /> : controlIcon}
+      {controlLabel}
+    </Button>
+  );
+  const stopTrigger = (
+    <Button
+      size="sm"
+      variant="destructive"
+      onClick={stoppingStatus ? () => void stopTask() : undefined}
+      disabled={stopping || task.run_window_status === "pausing"}
+      title="停止任务和报告生成，并释放隔离执行环境"
+    >
+      {stopping ? <Spinner data-icon="inline-start" /> : <XIcon data-icon="inline-start" />}
+      {stoppingStatus ? "重试停止" : "停止并释放"}
+    </Button>
+  );
 
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
+    <Tabs value={tab} onValueChange={changeTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
-        <div className="flex items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
+        <div className="flex flex-wrap items-center gap-2">
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks">
               <ArrowLeftIcon />
@@ -401,45 +491,75 @@ function TaskDetailInner() {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
-          <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <Separator orientation="vertical" className="mx-1 hidden h-4 data-vertical:self-center sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          {task.run_window_status !== "pausing" && (
-            <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
-          )}
-          {canArchive ? (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    任务图谱、关联记录、独占资产与流量、工作文件和 LLM
-                    历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex">{archiveTrigger}</span>
-              </TooltipTrigger>
-              <TooltipContent>{archiveDisabledReason}</TooltipContent>
-            </Tooltip>
-          )}
-          <Button
-            size="sm"
-            variant={controlVariant}
-            onClick={togglePause}
-            disabled={terminal || (paused && task.run_window_status === "pausing")}
-          >
-            {controlIcon}
-            {controlLabel}
-          </Button>
+          <output aria-label="任务与沙箱状态" className="flex shrink-0 items-center gap-1.5 empty:hidden">
+            {task.run_window_status !== "pausing" && (
+              <span
+                className="flex"
+                title={
+                  task.sandbox_lifecycle_error ??
+                  (pauseUnconfirmed ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
+                }
+              >
+                <StatusBadge domain="task" value={statusValue} dot className="h-6" />
+              </span>
+            )}
+            {task.runner_released && (
+              <span className="inline-flex h-6 items-center rounded-md border border-border px-2 font-medium text-muted-foreground text-xs whitespace-nowrap">
+                沙箱已关闭
+              </span>
+            )}
+            {task.runner_paused && (
+              <span
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-muted/50 px-2 font-medium text-muted-foreground text-xs whitespace-nowrap"
+                title="容器保留，进程已冻结；恢复任务后继续运行"
+              >
+                <SnowflakeIcon aria-hidden="true" className="size-3.5 text-sky-600 dark:text-sky-400" />
+                沙箱已冻结
+              </span>
+            )}
+          </output>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {canArchive ? (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      任务图谱、关联记录、独占资产与流量、工作文件和 LLM
+                      历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">{archiveTrigger}</span>
+                </TooltipTrigger>
+                <TooltipContent>{archiveDisabledReason}</TooltipContent>
+              </Tooltip>
+            )}
+            {canResume || terminal || stoppingStatus ? (
+              controlTrigger
+            ) : (
+              <TaskControlDialog action="pause" trigger={controlTrigger} onConfirm={() => void togglePause()} />
+            )}
+            {!terminal &&
+              task.id === id &&
+              (task.runner_exists || task.runner_active || stoppingStatus || pauseUnconfirmed) &&
+              (stoppingStatus ? (
+                stopTrigger
+              ) : (
+                <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
+              ))}
+          </div>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskRunWindowStatus task={task} />

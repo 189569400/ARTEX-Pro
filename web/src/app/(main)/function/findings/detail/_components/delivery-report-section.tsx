@@ -10,26 +10,25 @@ export function DeliveryReportSection({
   category,
   summary,
   findingId,
-  trafficCount,
   cvssVector,
   reportEvidenceVersion,
   currentEvidenceVersion,
   stale,
   hasDetailedReport,
+  honeypotSuspected,
 }: {
   content?: string;
   name?: string;
   category?: string;
   summary?: string;
   findingId?: string;
-  trafficCount?: number;
   cvssVector?: string;
   reportEvidenceVersion?: number;
   currentEvidenceVersion?: number;
   stale?: boolean;
   hasDetailedReport: boolean;
+  honeypotSuspected: boolean;
 }) {
-  const burpPackageAvailable = (trafficCount ?? 0) > 0;
   const { markdown: report, issues } = prepareDeveloperDeliveryReport(content ?? "", {
     name,
     category,
@@ -38,28 +37,24 @@ export function DeliveryReportSection({
     cvssVector,
     reportEvidenceVersion,
     currentEvidenceVersion,
-    burpPackageAvailable,
     hasDetailedReport,
+    honeypotSuspected,
     stale,
   });
-  const reviewNotice = issues.length ? `报告草稿：${issues.join("、")}。` : "";
-  const copyText = reviewNotice ? `> ${reviewNotice}\n\n${report}` : report;
+  const checkNotice = issues.length ? `交付检查提示：${issues.join("、")}。` : "";
+  const copyText = report;
 
   return (
     <Card>
       {report ? (
         <CardHeader className="flex-row flex-wrap items-center justify-start gap-2">
-          <CopyButton
-            text={copyText}
-            label={reviewNotice ? "复制报告草稿" : "复制交付报告"}
-            successMessage={reviewNotice ? "已复制报告草稿" : "已复制交付报告"}
-          />
+          <CopyButton text={copyText} label="复制交付报告" successMessage="已复制交付报告" />
         </CardHeader>
       ) : null}
       <CardContent className="space-y-3">
-        {report && reviewNotice ? (
+        {report && checkNotice ? (
           <Alert>
-            <AlertDescription>{reviewNotice}</AlertDescription>
+            <AlertDescription>{checkNotice}</AlertDescription>
           </Alert>
         ) : null}
         {report ? (

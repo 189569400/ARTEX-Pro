@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,7 +25,7 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
-	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/wpsec/ARTEX-local/llmrec"
 )
@@ -286,10 +287,20 @@ func (c Config) NewProvider() (llm.Provider, error) {
 
 type deliveryReportReasoningDisabledKey struct{}
 
+type requiredToolChoiceKey struct{}
+
 // WithDeliveryReportReasoningDisabled scopes a no-reasoning request to the
 // structured delivery-report draft; ordinary Agent requests keep their profile settings.
 func WithDeliveryReportReasoningDisabled(ctx context.Context) context.Context {
 	return context.WithValue(ctx, deliveryReportReasoningDisabledKey{}, true)
+}
+
+// WithRequiredToolChoice scopes a provider request to one named tool call.
+func WithRequiredToolChoice(ctx context.Context, name string) context.Context {
+	if strings.TrimSpace(name) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requiredToolChoiceKey{}, name)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
@@ -297,6 +308,7 @@ func WithDeliveryReportReasoningDisabled(ctx context.Context) context.Context {
 // authentication failures, network errors, and server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+var tokenPlanQuotaExhausted = regexp.MustCompile(`\btoken[- ]plan quota (?:has been )?exhausted\b`)
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
@@ -305,6 +317,12 @@ func IsQuotaExhaustedMessage(message string) bool {
 	if nonFailoverHTTPStatus.MatchString(message) {
 		return false
 	}
+	// Gateways can wrap an explicit billing or plan error in a generic 429
+	// rate-limit message. The explicit reason must take precedence.
+	if tokenPlanQuotaExhausted.MatchString(message) || strings.Contains(message, "insufficient_quota") ||
+		strings.Contains(message, "billing_hard_limit_reached") || strings.Contains(message, "billing_not_active") {
+		return true
+	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota
 	// exceeded", especially Google-style responses containing a quota metric.
 	// These limits recover with time and must stay on the current provider.
@@ -312,23 +330,17 @@ func IsQuotaExhaustedMessage(message string) bool {
 		return false
 	}
 	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"余额不足", "额度不足", "额度已用尽", "欠费",
+		"quota_exceeded", "quota exceeded", "quota exhausted", "exceeded your current quota",
+		"billing hard limit", "credit balance", "insufficient credit", "insufficient balance",
+		"balance is too low", "payment required", "status 402", "余额不足", "额度不足", "额度已用尽", "欠费",
+		"resource_exhausted", // Also used for ordinary rate limiting, which is excluded above.
 	}
 	for _, marker := range markers {
 		if strings.Contains(message, marker) {
 			return true
 		}
 	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return false
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -347,6 +359,10 @@ type quotaAwareTransport struct {
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var err error
 	req, err = applyDeliveryReportReasoningOverride(req)
+	if err != nil {
+		return nil, err
+	}
+	req, err = applyRequiredToolChoice(req)
 	if err != nil {
 		return nil, err
 	}
@@ -390,6 +406,100 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		resp.Status = "402 Payment Required"
 	}
 	return resp, nil
+}
+
+func applyRequiredToolChoice(req *http.Request) (*http.Request, error) {
+	name, required := req.Context().Value(requiredToolChoiceKey{}).(string)
+	if !required {
+		return req, nil
+	}
+	if strings.TrimSpace(name) == "" || req.Method != http.MethodPost || req.URL == nil || req.GetBody == nil {
+		return nil, errors.New("llm: required tool choice cannot be applied")
+	}
+
+	path := strings.TrimRight(req.URL.Path, "/")
+	var toolChoice any
+	var toolName func(map[string]json.RawMessage) (string, bool)
+	switch {
+	case strings.HasSuffix(path, "/chat/completions"):
+		toolChoice = map[string]any{"type": "function", "function": map[string]string{"name": name}}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var function map[string]json.RawMessage
+			if json.Unmarshal(tool["function"], &function) != nil {
+				return "", false
+			}
+			var parsedName string
+			err := json.Unmarshal(function["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	case strings.HasSuffix(path, "/responses"):
+		toolChoice = map[string]string{"type": "function", "name": name}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var parsedName string
+			err := json.Unmarshal(tool["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	case strings.HasSuffix(path, "/messages"):
+		toolChoice = map[string]string{"type": "tool", "name": name}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var parsedName string
+			err := json.Unmarshal(tool["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	default:
+		return nil, errors.New("llm: required tool choice is unsupported for this endpoint")
+	}
+
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, fmt.Errorf("llm: required tool choice request body unavailable: %w", err)
+	}
+	raw, readErr := io.ReadAll(body)
+	closeErr := body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("llm: read required tool choice request body: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("llm: close required tool choice request body: %w", closeErr)
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("llm: decode required tool choice request body: %w", err)
+	}
+	var tools []map[string]json.RawMessage
+	if err := json.Unmarshal(payload["tools"], &tools); err != nil {
+		return nil, errors.New("llm: required tool choice tool list is invalid")
+	}
+	found := false
+	for _, tool := range tools {
+		if actual, ok := toolName(tool); ok && actual == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, errors.New("llm: required tool choice tool is missing")
+	}
+	choiceJSON, err := json.Marshal(toolChoice)
+	if err != nil {
+		return nil, fmt.Errorf("llm: encode required tool choice: %w", err)
+	}
+	payload["tool_choice"] = choiceJSON
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("llm: encode required tool choice request body: %w", err)
+	}
+
+	updated := req.Clone(req.Context())
+	updated.Header = req.Header.Clone()
+	updated.Header.Del("Content-Length")
+	updated.Body = io.NopCloser(bytes.NewReader(encoded))
+	updated.ContentLength = int64(len(encoded))
+	updated.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(encoded)), nil
+	}
+	return updated, nil
 }
 
 func applyDeliveryReportReasoningOverride(req *http.Request) (*http.Request, error) {
@@ -543,12 +653,14 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
 	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      8192,
-		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
+		Provider:     prov,
+		SystemPrompt: []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
+		// A nil tools slice enables the SDK's defaults, which a text probe does not need.
+		Tools:                  []actool.CoreTool{},
+		DisableBackgroundTasks: true,
+		MaxTurns:               1,
+		MaxTokens:              8192,
+		NonStreaming:           !c.Stream,
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {

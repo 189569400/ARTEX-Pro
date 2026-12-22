@@ -9,6 +9,87 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
+func TestTargetHoneypotServiceCandidatesCoversEveryInventoryService(t *testing.T) {
+	candidates := targetHoneypotServiceCandidates(assetInputItem{
+		Type: "ip",
+		IP:   "198.51.100.23",
+		OpenPorts: []db.PortService{
+			{Port: 22, Service: "ssh"},
+			{Port: 8080, Service: "http"},
+			{Port: 9443, Service: "https"},
+			{Port: 3306, Service: "mysql"},
+			{Port: 6379, Service: "redis"},
+		},
+	})
+	if len(candidates) != 5 {
+		t.Fatalf("want a candidate for every registered service, got %+v", candidates)
+	}
+	got := make(map[int]targetHoneypotServiceCandidate, len(candidates))
+	for _, candidate := range candidates {
+		got[candidate.Port] = candidate
+	}
+	for _, expected := range []targetHoneypotServiceCandidate{
+		{Host: "198.51.100.23", Port: 22, Scheme: "tcp", ApplicationProtocol: "ssh"},
+		{Host: "198.51.100.23", Port: 8080, Scheme: "http"},
+		{Host: "198.51.100.23", Port: 9443, Scheme: "https"},
+		{Host: "198.51.100.23", Port: 3306, Scheme: "tcp", ApplicationProtocol: "mysql"},
+		{Host: "198.51.100.23", Port: 6379, Scheme: "tcp", ApplicationProtocol: "redis"},
+	} {
+		if got[expected.Port] != expected {
+			t.Errorf("port %d candidate=%+v, want %+v", expected.Port, got[expected.Port], expected)
+		}
+	}
+}
+
+func TestTargetHoneypotServiceCandidatesParsesServiceAssets(t *testing.T) {
+	tests := []struct {
+		name     string
+		item     assetInputItem
+		wantHost string
+		wantPort int
+		wantType string
+	}{
+		{
+			name:     "https URL default port",
+			item:     assetInputItem{Type: "service", URL: "https://198.51.100.24/login"},
+			wantHost: "198.51.100.24", wantPort: 443, wantType: "https",
+		},
+		{
+			name:     "HTTP endpoint explicit port",
+			item:     assetInputItem{Type: "endpoint", URL: "http://198.51.100.26:8080/login"},
+			wantHost: "198.51.100.26", wantPort: 8080, wantType: "http",
+		},
+		{
+			name:     "HTTPS endpoint default port",
+			item:     assetInputItem{Type: "endpoint", URL: "https://198.51.100.27/api/status"},
+			wantHost: "198.51.100.27", wantPort: 443, wantType: "https",
+		},
+		{
+			name:     "non HTTP service",
+			item:     assetInputItem{Type: "service", IP: "198.51.100.25", Port: 6380, ServiceName: "redis"},
+			wantHost: "198.51.100.25", wantPort: 6380, wantType: "redis",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			candidates := targetHoneypotServiceCandidates(test.item)
+			if len(candidates) != 1 {
+				t.Fatalf("want one endpoint candidate, got %+v", candidates)
+			}
+			candidate := candidates[0]
+			if candidate.Host != test.wantHost || candidate.Port != test.wantPort {
+				t.Fatalf("candidate endpoint=%+v", candidate)
+			}
+			if test.item.URL != "" && candidate.Scheme != test.wantType {
+				t.Fatalf("candidate scheme=%q, want %q", candidate.Scheme, test.wantType)
+			}
+			if test.item.ServiceName != "" && candidate.ApplicationProtocol != test.wantType {
+				t.Fatalf("candidate application protocol=%q, want %q", candidate.ApplicationProtocol, test.wantType)
+			}
+		})
+	}
+}
+
 // testDB opens a DB connection, skipping if PG is unavailable.
 func testDB(t *testing.T) *db.DB {
 	t.Helper()
@@ -393,6 +474,133 @@ func TestInsertAssetsDedup(t *testing.T) {
 	id1, id2 := getID(out1), getID(out2)
 	if id1 == 0 || id1 != id2 {
 		t.Errorf("dedup: want same ID on double insert, got %v vs %v", id1, id2)
+	}
+}
+
+func TestInsertAssetsReportsCandidateForEveryOpenPort(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("服务候选覆盖测试", "验证资产服务端点被逐一评估", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ip = "198.51.100.248"
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, ip); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "登记并评估端口清单"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatalf("create fixture intent: %v", err)
+	}
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetTaskID(task.ID)
+	ts.SetOwnerNode(intentID)
+	var reported []TargetHoneypotSignal
+	ts.SetTargetHoneypotReporter(func(signal TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		reported = append(reported, signal)
+		return TargetHoneypotReportResult{Status: "suspected"}, nil
+	})
+	ports := []db.PortService{
+		{Port: 22, Service: "ssh"},
+		{Port: 8080, Service: "http"},
+		{Port: 9443, Service: "https"},
+		{Port: 3306, Service: "mysql"},
+		{Port: 6379, Service: "redis"},
+	}
+	result := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{map[string]any{"type": "ip", "ip": ip, "open_ports": ports}},
+	})
+	if errs, _ := result["errors"].([]any); len(errs) != 0 {
+		t.Fatalf("insert assets returned errors: %v", errs)
+	}
+	if len(reported) != len(ports) {
+		t.Fatalf("reported %d service candidates for %d open ports: %+v", len(reported), len(ports), reported)
+	}
+	seenPorts := make(map[int]struct{}, len(reported))
+	for _, signal := range reported {
+		if signal.TaskID != task.ID || signal.IntentID != intentID || signal.AssetID <= 0 || signal.Signal != "service_observation" || signal.Confidence != "low" {
+			t.Errorf("unexpected candidate context: %+v", signal)
+		}
+		seenPorts[signal.Port] = struct{}{}
+	}
+	for _, service := range ports {
+		if _, found := seenPorts[service.Port]; !found {
+			t.Errorf("open port %d was not reported as an assessment candidate", service.Port)
+		}
+	}
+}
+
+func TestInsertEndpointImmediatelyRunsHoneypotProbe(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("端点蜜罐自动核验测试", "验证新登记端点立即进入只读服务核验", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpointURL = "http://198.51.100.249:8080/login"
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE url=$1`, endpointURL); err != nil {
+			t.Errorf("delete fixture endpoint: %v", err)
+		}
+	})
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "登记并核验端点"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatalf("create fixture intent: %v", err)
+	}
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetTaskID(task.ID)
+	ts.SetOwnerNode(intentID)
+	ts.SetTargetHoneypotReporter(func(signal TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		risk, _, err := d.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
+			TaskID: signal.TaskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
+			Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
+			Source: "worker", Signal: "service_observation", Confidence: "low",
+		})
+		if err != nil {
+			return TargetHoneypotReportResult{}, err
+		}
+		return TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
+	})
+	var probed []db.TaskTargetHoneypotProbeTarget
+	ts.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probed = append(probed, target)
+		return map[string]any{"risk_id": target.RiskID, "http_status": 200, "observation_status": "observed"}, nil
+	})
+
+	result := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{map[string]any{"type": "endpoint", "url": endpointURL, "method": "GET"}},
+	})
+	if errs, _ := result["errors"].([]any); len(errs) != 0 {
+		t.Fatalf("insert assets returned errors: %v", errs)
+	}
+	if len(probed) != 1 {
+		t.Fatalf("automatic probe ran %d times, want one: %+v", len(probed), probed)
+	}
+	if target := probed[0]; target.Host != "198.51.100.249" || target.Port != 8080 || target.Scheme != "http" || target.TargetURL != endpointURL {
+		t.Fatalf("automatic probe target=%+v", target)
+	}
+	probeSummary, ok := result["honeypot_probe"].(map[string]any)
+	if !ok || probeSummary["completed"] != float64(1) || probeSummary["failed"] != float64(0) {
+		t.Fatalf("automatic probe summary=%v, want one completed probe", result["honeypot_probe"])
 	}
 }
 

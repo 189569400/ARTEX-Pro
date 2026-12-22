@@ -131,12 +131,19 @@ func ensureDatabase(dsn string) error {
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
 func Open(dsn string) (*DB, error) {
+	db, _, err := OpenWithInitStatus(dsn)
+	return db, err
+}
+
+// OpenWithInitStatus reports whether this call initialized the application
+// schema. Inspecting the tables after Open cannot distinguish an upgrade.
+func OpenWithInitStatus(dsn string) (*DB, bool, error) {
 	if err := ensureDatabase(dsn); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
 	// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
@@ -150,7 +157,7 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
-		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+		return nil, false, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
 	d := &DB{sqlDB}
 	newDatabase := false
@@ -178,14 +185,14 @@ func Open(dsn string) (*DB, error) {
 	})
 	if err != nil {
 		sqlDB.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return d, nil
+	return d, newDatabase, nil
 }
 
 // seedNewDeploymentDefaults runs only when Open found no application settings
 // table before applying the schema. Existing installations keep their stored
-// choices and retain the historical fallback behavior for unset keys.
+// choices and use each setting's runtime fallback for unset keys.
 func (d *DB) seedNewDeploymentDefaults() error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -194,6 +201,16 @@ func (d *DB) seedNewDeploymentDefaults() error {
 	defer tx.Rollback()
 	if err := seedNewDeploymentRuntimeDefaults(tx); err != nil {
 		return err
+	}
+	// An absent grant can be an explicit revocation. Only a new installation
+	// can safely grant the built-in defaults without changing operator choices.
+	if _, err := tx.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT a.id, 'mcp', m.id, '', true
+FROM agents AS a CROSS JOIN mcp_servers AS m
+WHERE m.name IN ('browser', 'ScopeSentry')
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`); err != nil {
+		return fmt.Errorf("seed initial MCP visibility: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit defaults transaction: %w", err)
@@ -206,6 +223,8 @@ func seedNewDeploymentRuntimeDefaults(tx *sql.Tx) error {
 		{"traffic_capture", "true"},
 		{"agent_traffic_binding", "true"},
 		{"web_search_enabled", "true"},
+		{"noa_compaction", "true"},
+		{"anti_honeypot_enabled", "true"},
 		{"constraints_inject_planner", "true"},
 		{"constraints_inject_worker", "true"},
 	}
@@ -302,14 +321,14 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (用户
-	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
+	// Seed the built-in browser (Playwright) MCP once, enabled by default with no proxy.
+	// The traffic-capture toggle injects/strips
 	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
 	// Insert only if absent so we never clobber user edits (args/env/enabled/
 	// visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'npx', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
@@ -364,35 +383,28 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 	return d.SetSetting("asset_intercept_default_rules_v1", "done")
 }
 
-// defaultSkillAgentKeys are the built-in runtime agents that receive newly installed
-// skills by default. Explicit per-agent opt-outs remain stored in the visibility table.
-var defaultSkillAgentKeys = []string{"auto", "pentest", "worker"}
-
-// builtinSkillVisibility maps a shipped skill's directory name → the built-in
-// agent keys that should see it by default. The skill FILES themselves live on the
-// filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
-// binding. ScopeSentry's MCP still requires separate enablement and configuration.
-var builtinSkillVisibility = map[string][]string{
-	"api-recon":                                    defaultSkillAgentKeys,
-	"api-security-testing":                         defaultSkillAgentKeys,
-	"application-security-testing":                 defaultSkillAgentKeys,
-	"authorized-pentest-router":                    defaultSkillAgentKeys,
-	"conducting-internal-network-penetration-test": defaultSkillAgentKeys,
-	"find-security-vulnerabilities-in-code":        defaultSkillAgentKeys,
-	"interpret-cyberspace-observations":            {"auto"},
-	"owasp-top-10-testing":                         defaultSkillAgentKeys,
-	"playwright-cli":                               defaultSkillAgentKeys,
-	"redteam-cyberspace-attack-surface":            {"worker"},
-	"scopesentry":                                  defaultSkillAgentKeys,
-	"web-app-penetration-testing":                  defaultSkillAgentKeys,
+// builtinSkillNames lists shipped Skills whose visibility rows are seeded for every
+// Agent. The Skill files live under SkillDir; the database stores only visibility.
+var builtinSkillNames = map[string]struct{}{
+	"api-recon":                                    {},
+	"api-security-testing":                         {},
+	"application-security-testing":                 {},
+	"authorized-pentest-router":                    {},
+	"conducting-internal-network-penetration-test": {},
+	"find-security-vulnerabilities-in-code":        {},
+	"interpret-cyberspace-observations":            {},
+	"owasp-top-10-testing":                         {},
+	"playwright-cli":                               {},
+	"redteam-cyberspace-attack-surface":            {},
+	"scopesentry":                                  {},
+	"web-app-penetration-testing":                  {},
 }
 
-// seedBuiltinSkillVisibility binds the shipped built-in skills to their default
-// agents. Insert-if-absent (ON CONFLICT DO NOTHING) so a user's later toggle-off is
-// never resurrected on restart — matches the browser-MCP / intercept-rule seed policy.
+// seedBuiltinSkillVisibility grants shipped Skills to every Agent, preserving explicit
+// opt-outs through insert-if-absent.
 func (d *DB) seedBuiltinSkillVisibility() error {
-	for skillName, agentKeys := range builtinSkillVisibility {
-		if err := d.seedSkillVisibility(skillName, agentKeys); err != nil {
+	for skillName := range builtinSkillNames {
+		if err := d.seedSkillVisibility(skillName); err != nil {
 			return fmt.Errorf("skill %s: %w", skillName, err)
 		}
 	}

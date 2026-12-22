@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import type { Task, TaskRunWindow } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export function defaultRunWindow(): TaskRunWindow {
   return { start_at: "", pause_at: "", time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
@@ -25,22 +26,30 @@ export function defaultRunWindow(): TaskRunWindow {
 export function TaskRunWindowFields({
   value,
   onChange,
+  disabled = false,
 }: {
   value: TaskRunWindow;
   onChange: (value: TaskRunWindow) => void;
+  disabled?: boolean;
 }) {
   const legacyDaily = value.end !== undefined && !value.start_at && !value.pause_at;
   return (
-    <div className="grid gap-3">
+    <div className={cn("grid gap-3", disabled && "opacity-50")}>
       {legacyDaily ? (
         <>
           <Label className="grid gap-1.5">
             旧版每日暂停时间
-            <Input type="time" value={value.end ?? ""} onChange={(event) => onChange({ ...value, end: event.target.value })} />
+            <Input
+              type="time"
+              value={value.end ?? ""}
+              disabled={disabled}
+              onChange={(event) => onChange({ ...value, end: event.target.value })}
+            />
           </Label>
           <button
             type="button"
             className="text-left text-primary text-sm underline-offset-4 hover:underline"
+            disabled={disabled}
             onClick={() => onChange({ start_at: "", pause_at: "", time_zone: value.time_zone })}
           >
             改为指定日期的一次性定时任务
@@ -53,6 +62,7 @@ export function TaskRunWindowFields({
             <Input
               type="datetime-local"
               value={value.start_at ?? ""}
+              disabled={disabled}
               onChange={(event) => onChange({ ...value, end: undefined, start_at: event.target.value })}
             />
           </Label>
@@ -61,6 +71,7 @@ export function TaskRunWindowFields({
             <Input
               type="datetime-local"
               value={value.pause_at ?? ""}
+              disabled={disabled}
               onChange={(event) => onChange({ ...value, end: undefined, pause_at: event.target.value })}
             />
           </Label>
@@ -70,6 +81,7 @@ export function TaskRunWindowFields({
         时区
         <Input
           value={value.time_zone}
+          disabled={disabled}
           placeholder="Asia/Shanghai"
           onChange={(event) => onChange({ ...value, time_zone: event.target.value })}
         />
@@ -233,7 +245,7 @@ function RunWindowDialog({
     void api
       .tasks()
       .then(({ tasks }) => {
-        if (active) setTasks(tasks.filter((item) => !["done", "failed", "timeout"].includes(item.status)));
+        if (active) setTasks(tasks.filter((item) => !["done", "failed", "timeout", "stopping", "stopped"].includes(item.status)));
       })
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof Error ? cause.message : "读取任务失败");
@@ -286,15 +298,15 @@ function RunWindowDialog({
       if (updated.id === currentTaskId) {
         onCurrentTaskSaved?.(updated);
       }
-      toast.success(
-        updated.run_window_status === "scheduled"
-          ? "定时任务已保存，等待自动启动"
-          : updated.queued
-            ? "定时任务已保存，任务已加入执行队列"
-            : enabled
-              ? "自动暂停时间已保存，任务已继续执行"
-              : "定时限制已移除，任务已继续执行",
-      );
+      if (updated.paused) {
+        toast.success("定时安排已更新，任务仍处于暂停状态。请核对暂停原因后再继续。");
+      } else if (updated.run_window_status === "scheduled") {
+        toast.success("定时任务已保存，等待自动启动");
+      } else if (updated.queued) {
+        toast.success("定时任务已保存，任务已加入执行队列");
+      } else {
+        toast.success(enabled ? "自动暂停时间已保存，任务已继续执行" : "定时限制已移除，任务已继续执行");
+      }
       onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "保存运行窗口失败");
@@ -313,9 +325,7 @@ function RunWindowDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>设置任务定时计划</DialogTitle>
-          <DialogDescription>
-            指定日期自动启动一次，到暂停时间后任务改为暂停；暂停后仍会继续完善已有漏洞报告。
-          </DialogDescription>
+          <DialogDescription>指定年月日自动启动和自动暂停，各执行一次。</DialogDescription>
         </DialogHeader>
         {!request.taskId && (
           <Label className="grid gap-1.5">
@@ -350,7 +360,9 @@ function RunWindowDialog({
             {enabled && (
               <>
                 <TaskRunWindowFields value={value} onChange={setValue} />
-                <p className="text-muted-foreground text-sm">自动暂停后任务进入暂停状态；已登记漏洞的报告会继续撰写并补全。</p>
+                <p className="text-muted-foreground text-sm">
+                  任务暂停时，自动撰写报告也会暂停。暂停期间仍可手动撰写报告，恢复任务后可继续自动补写。
+                </p>
               </>
             )}
             <p className="text-muted-foreground text-sm">新定时安排 {runWindowText(enabled ? value : undefined)}</p>

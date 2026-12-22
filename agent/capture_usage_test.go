@@ -6,9 +6,9 @@ import (
 	"iter"
 	"testing"
 
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type captureUsageProvider struct {

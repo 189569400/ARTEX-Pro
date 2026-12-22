@@ -30,6 +30,7 @@ import (
 	"github.com/wpsec/ARTEX-local/llmpool"
 	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/wpsec/ARTEX-local/report"
+	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/traffic"
 )
 
@@ -37,6 +38,16 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
 var BuildVersion = "dev"
+
+// A Docker daemon restart can briefly remove the Supervisor DNS record while its services recover.
+const (
+	antiHoneypotRunnerCheckTimeout       = 30 * time.Second
+	antiHoneypotRunnerAttemptTimeout     = 3 * time.Second
+	antiHoneypotRunnerCheckRetryInterval = 500 * time.Millisecond
+)
+
+var errAntiHoneypotRunnerUnavailable = errors.New("沙箱隔离与蜜罐捕获对抗 Runner 未就绪")
+var errAntiHoneypotDisabled = errors.New("系统未启用沙箱隔离与蜜罐捕获对抗，任务不能单独开启")
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -64,6 +75,21 @@ type Server struct {
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
+	// Token-limited tasks serialize provider calls until usage is durably recorded.
+	taskTokenGateMu sync.Mutex
+	taskTokenGates  map[string]*taskTokenGateEntry
+	// antiHoneypotMu serializes the policy switch with task creation. A task must
+	// never snapshot the enabled policy after its runner readiness check was skipped.
+	antiHoneypotMu sync.Mutex
+	// sandboxProfileMu orders persisted revisions and live Runner updates.
+	sandboxProfileMu sync.Mutex
+
+	targetHoneypotFactLocksMu    sync.Mutex
+	targetHoneypotFactLocks      map[int64]*targetHoneypotFactLock
+	targetHoneypotLLMSlotsMu     sync.Once
+	targetHoneypotLLMSlots       chan struct{}
+	targetHoneypotLLMPendingOnce sync.Once
+	targetHoneypotLLMPending     chan struct{}
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -95,8 +121,9 @@ type Server struct {
 	// counts in-flight runs per agent (replaces a boolean drain flag); a run's
 	// completion decrements it and re-pumps to fill the freed slot. triggerCfg caches
 	// the agent's last-read策略 so the pump never queries the DB while holding queueMu.
-	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy); a
-	// restart drops pending fires — the scheduler re-fires from watermarks next tick.
+	// Distinct agents always run concurrently. Queue residency is in-memory, while
+	// scheduler-originated fires retain durable dispatch ids until a conversation and
+	// its first message have been committed.
 	queueMu       sync.Mutex
 	triggerQ      map[string][]triggeredRun
 	triggerActive map[string]int
@@ -128,6 +155,19 @@ type Server struct {
 	// the persisted current profile at every new LLM call.
 	taskAgentMu sync.Mutex
 	taskAgents  map[string]*taskAgentBundle
+	// workerCommandRunner is installed only when the deployment configured a
+	// dedicated Runner endpoint. It is immutable after startup so a task's saved
+	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
+	workerCommandRunner agent.WorkerCommandRunner
+	taskRunners         atomic.Pointer[taskRunnerSnapshot]
+	startupPauseBusy    atomic.Bool
+	systemMonitor       atomic.Pointer[systemMonitorSample]
+	systemWorkspace     atomic.Pointer[systemWorkspaceSample]
+	taskBoundMu         sync.Mutex
+	taskBoundRuns       map[int64]map[*taskBoundRun]struct{}
+	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
+	// It is neither a console credential nor available to task Runners.
+	sandboxEgressPolicyToken string
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -146,16 +186,101 @@ type provEntry struct {
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
 type triggeredRun struct {
-	agentKey  string
-	title     string
-	message   string // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
-	taskID    int64  // source task for finding/goal triggers; 0 for interval/none
-	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
-	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
-	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	agentKey    string
+	title       string
+	message     string  // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
+	taskID      int64   // source task for finding/goal triggers; 0 for interval/none
+	taskDesc    string  // 任务描述(任务级,同任务相同);合并时只渲染一次
+	taskGoal    string  // 任务目标(任务级,同任务相同);合并时只渲染一次
+	mergeable   bool    // true for finding/goal event triggers (merge by taskID)
+	dispatchIDs []int64 // 空值表示内部/兼容触发；非空时原子确认对应持久化投递
+	afterRun    func()  // 非合并内部任务的收尾；用于核验报告恢复是否真正落库
+}
+
+// ServerOptions holds deployment-level integrations that are intentionally not
+// configurable per task from the UI.
+type ServerOptions struct {
+	WorkerCommandRunner      agent.WorkerCommandRunner
+	SandboxEgressPolicyToken string
+}
+
+func (s *Server) antiHoneypotRunnerAvailable() bool {
+	return agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)
+}
+
+func (s *Server) checkAntiHoneypotRunner(ctx context.Context) error {
+	if !s.antiHoneypotRunnerAvailable() {
+		return errors.New("专用 Worker Runner 未配置")
+	}
+	checker, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerHealthChecker)
+	if !ok {
+		return errors.New("专用 Worker Runner 不支持健康校验")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, antiHoneypotRunnerCheckTimeout)
+	defer cancel()
+	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(checkCtx, antiHoneypotRunnerAttemptTimeout)
+		err := checker.CheckDedicatedRunner(attemptCtx)
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+		if checkCtx.Err() == nil && !retryableAntiHoneypotRunnerError(err) {
+			return fmt.Errorf("专用 Worker Runner 未就绪: %w", err)
+		}
+		timer := time.NewTimer(antiHoneypotRunnerCheckRetryInterval)
+		select {
+		case <-checkCtx.Done():
+			timer.Stop()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fmt.Errorf("等待专用 Worker Runner 恢复时请求已结束: %w", ctxErr)
+			}
+			return fmt.Errorf("等待专用 Worker Runner 恢复超时: %w", err)
+		case <-timer.C:
+		}
+	}
+}
+
+func retryableAntiHoneypotRunnerError(err error) bool {
+	if errors.Is(err, agent.ErrDedicatedRunnerNotReady) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+func (s *Server) createTaskWithOptions(ctx context.Context, description, goal string, opts db.TaskCreateOptions) (*Task, error) {
+	s.antiHoneypotMu.Lock()
+	defer s.antiHoneypotMu.Unlock()
+	opts.RequirePortExtraction = true
+	return s.m.createTaskWithOptions(description, goal, opts, func() error {
+		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
+			return fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
+		}
+		return nil
+	})
+}
+
+func (s *Server) setAntiHoneypotEnabled(ctx context.Context, enabled bool) error {
+	s.antiHoneypotMu.Lock()
+	defer s.antiHoneypotMu.Unlock()
+	if enabled {
+		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
+			return err
+		}
+	}
+	return s.m.pg.SetBool(settingAntiHoneypotEnabled, enabled)
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+	return NewWithOptions(ctx, m, skillDir, dataDir, keyDir, ServerOptions{})
+}
+
+func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, options ServerOptions) *Server {
 	ctx, cancel := context.WithCancel(ctx)
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
@@ -163,22 +288,66 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key,
-		jwtKeyPath: filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
+		workerCommandRunner:      options.WorkerCommandRunner,
+		sandboxEgressPolicyToken: strings.TrimSpace(options.SandboxEgressPolicyToken),
+		jwtKeyPath:               filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
 		conversationFileOps: map[string]int{},
 		chatCancel:          map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	if remote, ok := s.workerCommandRunner.(*agent.RemoteWorkerCommandRunner); ok {
+		remote.SetSandboxProfileProvider(s.sandboxProfile)
+	}
 	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
+	if m.pg != nil {
+		if approved, released, recoverErr := m.pg.RecoverTaskCyberspaceCandidateApprovals(context.Background(), true, 0); recoverErr != nil {
+			log.Printf("[cyberspace] 恢复中断的候选审批失败: %v", recoverErr)
+		} else if approved > 0 || released > 0 {
+			log.Printf("[cyberspace] 已恢复候选审批：完成 %d，回退待复核 %d", approved, released)
+		}
+	}
 	if !m.registerServer(s) {
 		s.Close()
 		return s
+	}
+	if m.pg != nil {
+		if recovered, recoverErr := m.pg.FailInterruptedTaskTargetHoneypotLLMAssessments(); recoverErr != nil {
+			log.Printf("[target-honeypot-llm] 恢复中断评估失败: %v", recoverErr)
+		} else if recovered > 0 {
+			log.Printf("[target-honeypot-llm] 将 %d 条未完成评估标记为进程中断，可在任务中重试", recovered)
+		}
 	}
 	s.llmHealth = newLLMHealthRegistry(m.pg, s.goBackground)
 	seedInstalledSkillVisibility(m.pg, skillDir)
 	s.initSideQuestions()
 	s.engine.SetLLMPauseHandler(s.pauseTaskForLLM)
+	if reporter, ok := options.WorkerCommandRunner.(agent.RunnerIntegritySignalReporter); ok {
+		reporter.SetRunnerIntegritySignalHandler(s.handleRunnerIntegritySignal)
+	}
+	_, hasCloserWithCause := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause)
+	_, hasCloser := options.WorkerCommandRunner.(agent.TaskCommandCloser)
+	if hasCloserWithCause || hasCloser {
+		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
+			return s.closeTaskRunner(context.Background(), taskID, cause)
+		})
+	} else if revoker, ok := options.WorkerCommandRunner.(agent.TaskCommandRevoker); ok {
+		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := revoker.RevokeTask(ctx, taskID); err != nil {
+				return fmt.Errorf("撤销任务能力失败: %w", err)
+			}
+			if cause == runner.TaskDestructionCauseHoneypotDetected || cause == runner.TaskDestructionCauseCompleted || cause == runner.TaskDestructionCauseTimeout || cause == runner.TaskDestructionCauseClosed {
+				return errors.New("已撤销任务能力，执行环境释放未确认")
+			}
+			return nil
+		})
+	}
+	if _, ok := options.WorkerCommandRunner.(agent.DedicatedWorkerRunnerMetrics); ok {
+		s.goBackground(s.collectSandboxMetricsLoop)
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -288,13 +457,39 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	if m.pg != nil && (hasCloserWithCause || hasCloser) {
+		s.goBackground(s.terminalRunnerReleaseLoop)
+	}
+	if m.pg != nil {
+		s.goBackground(s.resumeInterruptedTargetHoneypotLLMAssessments)
+	}
 	if m.pg != nil {
 		s.goBackground(func() { s.runWindowGuard(s.ctx) })
 	}
 	s.goBackground(s.reconcileConcurrency)
+	s.goBackground(s.sampleSystemMonitor)
+	s.goBackground(s.sampleSystemWorkspace)
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
+}
+
+func validRunnerIntegritySignal(signal agent.RunnerIntegritySignal) bool {
+	if signal.TaskID <= 0 || signal.IntentID < 0 {
+		return false
+	}
+	switch signal.EventType {
+	case "runner_uid_invalid":
+		return signal.Detail == "classification=effective_uid_root"
+	case "runner_rootfs_invalid":
+		return signal.Detail == "classification=rootfs_state_unavailable" || signal.Detail == "classification=rootfs_writable"
+	case "runner_workspace_invalid":
+		return signal.Detail == "classification=workspace_unavailable" || signal.Detail == "classification=workspace_not_directory"
+	case "runner_workspace_symlink":
+		return signal.Detail == "classification=workspace_symlink"
+	default:
+		return false
+	}
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -303,8 +498,39 @@ func (s *Server) restoreTaskRuntimes() {
 	m := s.m
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
-	for _, t := range m.LoadExisting() {
+	loaded := m.LoadExisting()
+	// 恢复其他暂停原因时可能触发队列调度，必须先核对所有任务已入账的用量。
+	s.restoreTaskTokenBudgets(loaded)
+	for _, t := range loaded {
 		lifecycle := t.lifecycleSnapshot()
+		if lifecycle.Status == "stopping" {
+			s.goBackground(func() {
+				if _, err := s.stopTask(t); err != nil {
+					log.Printf("[task] #%s 恢复停止收尾失败: %v", t.ID, err)
+				}
+			})
+			continue
+		}
+		if lifecycle.Status == "stopped" {
+			taskID, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil || taskID <= 0 {
+				log.Printf("[task] #%s 沙箱恢复核验跳过：任务编号无效", t.ID)
+			} else if taskRunnerReleaseExpected(t, s.workerCommandRunner) || s.taskRunnerExists(taskID, time.Now()) {
+				released, releaseErr := m.PG().TaskSandboxRunnerReleased(taskID)
+				if releaseErr != nil || !released || s.taskRunnerExists(taskID, time.Now()) {
+					task := t
+					s.goBackground(func() {
+						if _, err := s.stopTask(task); err != nil {
+							log.Printf("[task] #%s 恢复已停止任务的沙箱释放失败: %v", task.ID, err)
+						}
+					})
+				}
+				if releaseErr != nil {
+					log.Printf("[task] #%s 查询已停止任务的沙箱状态失败，将重试释放: %v", t.ID, releaseErr)
+				}
+			}
+			continue
+		}
 		if t.llmStateSnapshot().FailoverState == "chain_exhausted" && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
 			s.pauseTaskForLLM(t, "quota_exhausted")
 			lifecycle = t.lifecycleSnapshot()
@@ -321,8 +547,43 @@ func (s *Server) restoreTaskRuntimes() {
 				log.Printf("[cyberspace-discovery] task %s 将 %d 条中断发现记录标记为可人工重试", t.ID, n)
 			}
 		}
-		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		if t.AntiHoneypotEnabled {
+			taskID, parseErr := strconv.ParseInt(t.ID, 10, 64)
+			if parseErr == nil && taskID > 0 {
+				ctx, cancel := context.WithTimeout(s.ctx, runnerIntegrityStoreTimeout)
+				pending, queryErr := m.PG().TaskRunnerIntegrityReleasePending(ctx, taskID)
+				cancel()
+				if queryErr != nil {
+					log.Printf("[runner] task %s 读取未确认完整性回收状态失败: %v", t.ID, queryErr)
+					pending = true
+				}
+				if pending {
+					s.engine.pendingIntegrityPause.Store(t.ID, true)
+					s.engine.Pause(t.ID, agent.AbortHoneypotDetected)
+					if !lifecycle.Paused {
+						if err := m.ApplyTaskPause(t.ID); err != nil {
+							log.Printf("[runner] task %s 无法持久化完整性暂停: %v", t.ID, err)
+						} else {
+							lifecycle = t.lifecycleSnapshot()
+						}
+					}
+				}
+			} else {
+				log.Printf("[runner] task %s 完整性回收检查失败: 无效任务 ID", t.ID)
+				s.engine.pendingIntegrityPause.Store(t.ID, true)
+				s.engine.Pause(t.ID, agent.AbortHoneypotDetected)
+			}
+		}
+		if lifecycle.Paused || lifecycle.Queued {
+			cause := agent.AbortPausedOnReload
+			if lifecycle.Queued && !lifecycle.Paused {
+				cause = agent.Causef("queued_for_admission", "任务等待运行准入",
+					"任务在服务重启后仍处于等待队列，沙箱保持冻结直到获得运行槽")
+			}
+			s.engine.Pause(t.ID, cause)
+			if err := s.pauseTaskSandboxWithOrigin(context.Background(), t, true); err != nil {
+				log.Printf("[task] task %s startup pause could not freeze sandbox: %v", t.ID, err)
+			}
 		}
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
@@ -339,6 +600,21 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		window := t.windowSnapshot()
 		if !(lifecycle.Status == "created" && !window.startsAt.IsZero()) && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) && window.allowed(time.Now()) {
+			if !lifecycle.Paused && !s.engine.IsPaused(t.ID) && t.Store != nil {
+				pending, err := t.Store.PortScopePending()
+				if err != nil || pending {
+					if err := s.startAdmittedTask(t, "bootstrap"); err != nil {
+						log.Printf("[task] task %s bootstrap restore failed: %v", t.ID, err)
+					}
+					continue
+				}
+			}
+			if !lifecycle.Paused && !s.engine.IsPaused(t.ID) {
+				if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+					log.Printf("[task] task %s sandbox resume during startup failed: %v", t.ID, err)
+					continue
+				}
+			}
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -495,7 +771,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -520,7 +796,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.cfgMu.Lock()
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
-	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.workspaceRoot(), tx, win) // chat page runner
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
@@ -583,8 +859,15 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 // picked a valid profile still got rejected with "LLM 未配置" when no global
 // config was active.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
+	if c == nil {
+		return nil
+	}
+	return s.chatAgentForAgent(c.AgentKey, c.LLMProfileID)
+}
+
+func (s *Server) chatAgentForAgent(agentKey string, pinID *int64) *agent.ChatAgent {
 	ca := s.chatAgentRef()
-	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
+	if eff := s.effectiveProfileForAgent(agentKey, pinID); eff != nil {
 		if pa := s.chatAgentForProfile(*eff); pa != nil {
 			ca = pa
 		}
@@ -627,11 +910,19 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
 		return nil, agent.Config{}, false
 	}
-	// Wrap with recorder, tagged with this profile's name.
-	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
-		prov = bindSideProvider(prov, cfg, id, p.Name)
+	// Re-read the profile name before wrapping. If the profile disappeared or the
+	// lookup failed, fall back instead of caching a provider without metering or
+	// task-budget admission.
+	p, err := s.m.pg.ProfileByID(id)
+	if err != nil {
+		log.Printf("[engine] reload LLM profile %d before provider setup failed: %v", id, err)
+		return nil, agent.Config{}, false
 	}
+	if p == nil {
+		return nil, agent.Config{}, false
+	}
+	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
+	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
@@ -661,7 +952,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 		return nil
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.workspaceRoot(), tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -709,7 +1000,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/internal/sandbox-egress/health", s.sandboxEgressPolicyHealth)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/authorize", s.authorizeSandboxEgress)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/honeypot", s.reportSandboxEgressHoneypot)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/network-pool", s.authorizeSandboxNetworkPool)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/denied", s.recordSandboxEgressHardDeny)
 	mux.HandleFunc("GET /api/stats", s.stats)
+	mux.HandleFunc("GET /api/system-monitor", s.getSystemMonitor)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
@@ -733,8 +1030,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/task-templates/{id}", s.pgUpdateTaskTemplate)
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/{name}", s.downloadTaskArtifact)
+	mux.HandleFunc("GET /api/tasks/{id}/report-findings", s.taskReportFindings)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
+	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
+	mux.HandleFunc("GET /api/tasks/{id}/target-honeypots", s.taskTargetHoneypots)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots", s.reportTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/retry-assessment", s.retryTaskTargetHoneypotLLMAssessment)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/operator-review", s.reviewTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/isolate", s.isolateTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/resolve", s.resolveTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/restore", s.restoreTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/report-recovery", s.writeTaskReports)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
@@ -779,6 +1087,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-authorization/confirm", s.confirmTaskCyberspaceAuthorization)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // 目标管理:修改目标(复活任务)
@@ -787,8 +1096,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/constraints", s.addConstraint)            // 约束管理:新增约束(不通知 planner)
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
+	mux.HandleFunc("POST /api/tasks/{id}/constraints/preview-ports", s.previewConstraintPorts)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/run-window", s.updateTaskRunWindow)
+	mux.HandleFunc("PUT /api/tasks/{id}/token-limit", s.raiseTaskTokenLimit)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
@@ -878,7 +1189,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/findings/{finding_id}/delivery-report", s.getFindingDeliveryReport)
-	mux.HandleFunc("GET /api/tasks/{id}/findings/{finding_id}/burp-package", s.downloadFindingBurpPackage)
 	mux.HandleFunc("PUT /api/tasks/{id}/findings/{finding_id}/delivery-report", s.saveFindingDeliveryReport)
 	mux.HandleFunc("POST /api/tasks/{id}/findings/{finding_id}/delivery-report/generate", s.generateFindingDeliveryReport)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
@@ -1054,31 +1364,28 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["llm_configured"] = s.engine.ReadyFor(t)
 
-	st, _ := t.Store.Stats()
-	out["exploration"] = st
-
-	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
+	if st, err := t.Store.Stats(); err != nil {
+		log.Printf("[stats] exploration task=%s: %v", t.ID, err)
+		out["exploration"] = nil
+	} else {
+		out["exploration"] = st
 	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	var metric db.TaskListMetrics
+	if err == nil {
+		metric, err = s.m.pg.TaskListMetricsForTask(id)
 	}
+	if err != nil {
+		log.Printf("[stats] metrics task=%s: %v", t.ID, err)
+	}
+	lifecycle := t.lifecycleSnapshot()
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
-	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
+	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused && !lifecycle.Queued && !lifecycle.Paused && !db.IsTerminal(lifecycle.Status) && !db.IsTaskStopState(lifecycle.Status)
 	// A live event-driven engine with no work is healthy idle. Only a persisted
 	// running intent without any corresponding LLM call can be considered stalled.
-	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
+	stalled := err == nil && running && activeCalls == 0 && metric.RunningIntents > 0 && last > 0 && time.Now().Unix()-last > 120
 
 	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
 	engineMode := "idle"
@@ -1092,18 +1399,20 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["engine_mode"] = engineMode
 
-	out["active_task"] = map[string]any{
+	active := map[string]any{
 		"id": t.ID, "description": t.Description, "goal": t.Goal,
-		"running":       running,
-		"paused":        paused,
-		"engine_mode":   engineMode,
-		"in_flight":     inFlight,
-		"llm_in_flight": activeCalls,
-		"last_activity": last,
-		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
+		"running": running, "paused": lifecycle.Paused, "queued": lifecycle.Queued,
+		"engine_paused": paused, "engine_mode": engineMode,
+		"llm_in_flight": activeCalls, "last_activity": last,
+		"metrics_unavailable": err != nil,
 	}
+	if err == nil {
+		active["in_flight"] = metric.RunningIntents
+		active["goals_total"] = metric.Goals.Total
+		active["goals_met"] = metric.Goals.Met
+		active["stalled"] = stalled
+	}
+	out["active_task"] = active
 	writeJSON(w, 200, out)
 }
 
@@ -1114,35 +1423,46 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	list := s.m.List()
 	metrics, metricsErr := s.m.PG().TaskListMetricsAll()
+	if metricsErr != nil {
+		log.Printf("[tasks] list metrics: %v", metricsErr)
+	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	runnerStates, runnerErr := s.m.PG().TaskSandboxRunnerReleases(r.Context(), 0)
+	if runnerErr != nil {
+		log.Printf("[tasks] list runner releases: %v", runnerErr)
+		runnerStates = map[int64]bool{}
+	}
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		s.applyTaskRunnerSnapshot(&dto, t, time.Now(), runnerStates)
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric, hasMetrics := metrics[t.ExpID]
-		if metricsErr == nil && hasMetrics && dto.Status == "paused" && dto.RunWindowStatus == "closed" {
+		dto.MetricsUnavailable = metricsErr != nil || !hasMetrics
+		dto.TokenUsageUnavailable = dto.MetricsUnavailable
+		if !dto.MetricsUnavailable {
 			setPausedTaskReportStatus(&dto, metric.IncompleteFindingReports)
 		}
-		dto.Tokens = tokenTotalDTO(metric.Tokens)
-		// prefer the live in-memory heartbeat (fresher) and fall back to the
-		// persisted max activity time (survives restarts) for run-duration display.
-		dto.LastActivity = metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
-			dto.LastActivity = live
-		}
-		dto.GoalsTotal = metric.Goals.Total
-		dto.GoalsMet = metric.Goals.Met
-		dto.InFlight = metric.RunningIntents
-		dto.Findings = FindingSeverityDTO{
-			Critical: metric.Findings.Critical,
-			High:     metric.Findings.High,
-			Medium:   metric.Findings.Medium,
-			Low:      metric.Findings.Low,
-		}
+		s.applyTaskMetrics(&dto, metric)
 		dtos = append(dtos, dto)
 	}
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
+}
+
+func (s *Server) applyTaskMetrics(dto *TaskDTO, metric db.TaskListMetrics) {
+	dto.Tokens = tokenTotalDTO(metric.Tokens)
+	// A heartbeat can be newer than persisted activity, which survives restarts.
+	dto.LastActivity = max(metric.LastActivity, s.engine.LastActivity(dto.ID))
+	dto.GoalsTotal = metric.Goals.Total
+	dto.GoalsMet = metric.Goals.Met
+	dto.InFlight = metric.RunningIntents
+	dto.Findings = FindingSeverityDTO{
+		Critical: metric.Findings.Critical,
+		High:     metric.Findings.High,
+		Medium:   metric.Findings.Medium,
+		Low:      metric.Findings.Low,
+	}
 }
 
 func setPausedTaskReportStatus(dto *TaskDTO, incompleteReports int) {
@@ -1161,15 +1481,28 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 		return "created"
 	}
 	lifecycle := t.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) || lifecycle.Status == "stopping" {
+		return lifecycle.Status
+	}
+	if lifecycle.SandboxError != "" {
+		return "sandbox_lifecycle_error"
+	}
 	if lifecycle.Status == "created" && !lifecycle.Paused && !lifecycle.Queued && t.windowSnapshot().waitingToStart(time.Now()) {
 		return "created"
 	}
 	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		metric, hasFreshComplete := s.taskRunnerObservationAt(taskID, time.Now())
+		if lifecycle.FirstRunAt > 0 && (t.AntiHoneypotEnabled || agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)) &&
+			!hasFreshComplete {
+			return "sandbox_lifecycle_error"
+		}
+		if err == nil && metric != nil && !taskRunnerFrozen(metric) {
+			return "sandbox_lifecycle_error"
+		}
 		return "paused"
 	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
 		// LLM readiness is an execution dependency, not lifecycle state. Keeping
@@ -1216,8 +1549,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
+		writeErr(w, 400, "action must be pause|resume|stop")
 		return
 	}
 	result, err := s.applyTaskControlWithCause(t, req.Action, agent.AbortPausedByUser)
@@ -1553,34 +1886,35 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
-	TimeoutSeconds       int      `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	taskTokenLimitInput
+	Name                     string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
+	CategoryID               *int64   `json:"category_id,omitempty"`
+	Description              string   `json:"description"`
+	Goal                     string   `json:"goal"`
+	LLMProfileID             *int64   `json:"llm_profile_id,omitempty"`             // 指定运行本任务的 LLM 配置;省略/null=用激活配置
+	LLMProfileIDs            []int64  `json:"llm_profile_ids,omitempty"`            // 有序任务级配置链;第一项初始生效
+	SourceTaskIDs            []string `json:"source_task_ids,omitempty"`            // 仅直接、只读继承的来源任务
+	CompanyIDs               []int64  `json:"company_ids,omitempty"`                // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
+	TimeoutSeconds           int      `json:"timeout_seconds"`                      // 任务级超时(秒);0/省略=不限时
+	PlanHeartbeatSeconds     int      `json:"plan_heartbeat_seconds"`               // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
+	SeedFirstIntent          *bool    `json:"seed_first_intent,omitempty"`          // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
+	CoverageEnabled          *bool    `json:"coverage_enabled,omitempty"`           // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	HoneypotAvoidanceEnabled *bool    `json:"honeypot_avoidance_enabled,omitempty"` // 新建任务的沙箱隔离与蜜罐捕获对抗策略；省略时沿用系统默认。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules                   []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	RunWindow                        *db.TaskRunWindow      `json:"run_window,omitempty"`
-	CyberspaceProviderIDs            []string               `json:"cyberspace_provider_ids"`
-	CyberspaceSearchEnabled          bool                   `json:"cyberspace_search_enabled"`
-	CyberspaceAuthorizationConfirmed bool                   `json:"cyberspace_authorization_confirmed"`
-	CyberspaceAuthorizationScopes    []string               `json:"cyberspace_authorization_scopes,omitempty"`
+	InterceptRules          []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	RunWindow               *db.TaskRunWindow      `json:"run_window,omitempty"`
+	CyberspaceProviderIDs   []string               `json:"cyberspace_provider_ids"`
+	CyberspaceSearchEnabled bool                   `json:"cyberspace_search_enabled"`
+	// Deprecated compatibility fields. Red-team authorization is now derived
+	// from the task's initial target and persisted automatically.
+	CyberspaceAuthorizationConfirmed bool     `json:"cyberspace_authorization_confirmed"`
+	CyberspaceAuthorizationScopes    []string `json:"cyberspace_authorization_scopes,omitempty"`
 }
 
-func validateCyberspaceAuthorization(description, goal string, confirmed bool, rawScopes []string) error {
-	if !confirmed {
-		return fmt.Errorf("请先确认红队专项授权范围")
-	}
-	if len(rawScopes) == 0 || len(rawScopes) > db.MaxTaskCyberspaceAuthorizationScopes {
-		return fmt.Errorf("红队专项授权范围不能为空且最多 %d 条", db.MaxTaskCyberspaceAuthorizationScopes)
-	}
+// automaticCyberspaceAuthorizationScopes derives one immutable red-team
+// snapshot from the task's declared starting target. It never promotes mutable
+// discoveries or editable scope rows into authorization.
+func automaticCyberspaceAuthorizationScopes(description, goal string) ([]string, error) {
 	target := ""
 	if _, host, _, ok := parseTarget(description); ok {
 		target = host
@@ -1592,35 +1926,15 @@ func validateCyberspaceAuthorization(description, goal string, confirmed bool, r
 		target = ip.String()
 	}
 	if target == "" {
-		return fmt.Errorf("红队专项需要在描述或目标中填写可识别的域名或 IP")
+		return nil, fmt.Errorf("红队专项需要在描述或目标中填写可识别的域名或 IP，才能自动固化授权快照")
 	}
-
-	targetIP := net.ParseIP(target)
-	covered := false
-	for _, raw := range rawScopes {
-		parsed, err := db.ParseAutoScopeLine(raw)
-		if err != nil {
-			return fmt.Errorf("红队专项授权范围无效：%w", err)
-		}
-		switch parsed.Kind {
-		case "domain":
-			if targetIP == nil {
-				host := db.DomainKey(target)
-				covered = covered || host == parsed.Domain || strings.HasSuffix(host, "."+parsed.Domain)
-			}
-		case "ip", "cidr":
-			if targetIP != nil {
-				_, network, parseErr := net.ParseCIDR(parsed.Net)
-				covered = covered || (parseErr == nil && network.Contains(targetIP))
-			}
-		default:
-			return fmt.Errorf("红队专项授权范围仅接受域名、IP 或 CIDR")
-		}
+	if ip := net.ParseIP(target); ip != nil {
+		return []string{ip.String()}, nil
 	}
-	if !covered {
-		return fmt.Errorf("授权范围必须覆盖任务描述或目标中的起始域名/IP")
+	if domain := db.DomainKey(target); domain != "" {
+		return []string{domain}, nil
 	}
-	return nil
+	return nil, fmt.Errorf("红队专项起始目标无效，无法自动固化授权快照")
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1633,17 +1947,20 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "任务搜索引擎选项无效或重复")
 		return
 	}
+	var automaticCyberspaceScopes []string
 	if req.CyberspaceSearchEnabled {
 		if len(req.CyberspaceProviderIDs) == 0 {
 			writeErr(w, http.StatusBadRequest, "红队专项至少需要选择一个可用搜索来源")
 			return
 		}
-		if err := validateCyberspaceAuthorization(req.Description, req.Goal, req.CyberspaceAuthorizationConfirmed, req.CyberspaceAuthorizationScopes); err != nil {
+		var err error
+		automaticCyberspaceScopes, err = automaticCyberspaceAuthorizationScopes(req.Description, req.Goal)
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	} else if len(req.CyberspaceProviderIDs) > 0 || req.CyberspaceAuthorizationConfirmed || len(req.CyberspaceAuthorizationScopes) > 0 {
-		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源或授权范围")
+	} else if len(req.CyberspaceProviderIDs) > 0 {
+		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源")
 		return
 	}
 	window, err := db.ValidateTaskRunWindow(req.RunWindow)
@@ -1667,6 +1984,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
+	}
+	tokenLimit, err := req.tokens()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount))
@@ -1698,18 +2020,27 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
-	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
+	t, err := s.createTaskWithOptions(r.Context(), req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
-		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
+		TimeoutSeconds: req.TimeoutSeconds, TokenLimit: tokenLimit, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:                  req.CoverageEnabled,
+		AntiHoneypotEnabledOverride:      req.HoneypotAvoidanceEnabled,
 		InterceptRules:                   interceptRules,
 		RunWindow:                        window,
 		CyberspaceProviderIDs:            req.CyberspaceProviderIDs,
-		CyberspaceAuthorizationConfirmed: req.CyberspaceSearchEnabled && req.CyberspaceAuthorizationConfirmed,
-		CyberspaceAuthorizationScopes:    req.CyberspaceAuthorizationScopes,
+		CyberspaceAuthorizationConfirmed: req.CyberspaceSearchEnabled,
+		CyberspaceAuthorizationScopes:    automaticCyberspaceScopes,
 	})
 	if err != nil {
+		if errors.Is(err, errAntiHoneypotDisabled) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
+			writeErr(w, http.StatusServiceUnavailable, "沙箱隔离与蜜罐捕获对抗 Runner 未就绪，拒绝创建任务："+err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, "任务分类不存在或无效")
 			return
@@ -1721,7 +2052,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] task_id=%s 创建成功 exploration_id=%d token_limit=%d timeout_seconds=%d profiles=%d intercept_rules=%d",
+		t.ID, t.ExpID, t.currentTokenLimit(), req.TimeoutSeconds, len(req.LLMProfileIDs), len(interceptRules))
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
@@ -1867,47 +2199,80 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
-func (s *Server) seed(t *Task, text string) {
+func seedErrorDetail(err error) string {
+	// 数据库错误详情可能包含整行数据，SQLSTATE 足以定位错误类别。
+	var pgErr interface{ SQLState() string }
+	switch {
+	case errors.As(err, &pgErr):
+		return fmt.Sprintf("sqlstate=%q", pgErr.SQLState())
+	case errors.Is(err, context.DeadlineExceeded):
+		return "reason=timeout"
+	case errors.Is(err, context.Canceled):
+		return "reason=canceled"
+	default:
+		return fmt.Sprintf("type=%T", err)
+	}
+}
+
+func (s *Server) seed(t *Task, text string) int64 {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
-		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, text)
-		return
+		log.Printf("[seed] task_id=%s stage=parse skip 未解析出目标主机，请核对任务描述、目标和范围", t.ID)
+		return 0
 	}
 	// P0-1 guard: never treat the configured LLM gateway as a target.
 	if gw := s.llmHost(); gw != "" && host == gw {
-		log.Printf("[seed] task %s: 目标 %q 是 LLM 网关，拒绝作为渗透目标", t.ID, host)
-		return
+		log.Printf("[seed] task_id=%s stage=scope 拒绝将 LLM 网关作为目标", t.ID)
+		return 0
 	}
 
 	u := scheme + "://" + host
 	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
 		u += ":" + strconv.Itoa(port)
 	}
+	// 只记录解析后的连接地址，任务原文和 URL 中的认证信息留在任务上下文里。
+	detail := fmt.Sprintf("task_id=%s target=%q", t.ID, scheme+"://"+net.JoinHostPort(host, strconv.Itoa(port)))
+	as := s.m.Assets()
+	if as == nil {
+		log.Printf("[seed] %s stage=store 初始化失败，资产存储不可用", detail)
+		return 0
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		log.Printf("[seed] %s stage=task 初始化失败，任务编号无效", detail)
+		return 0
+	}
 	var rootID int64
-	if as := s.m.Assets(); as != nil {
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
-		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
-		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
-		}
-		if rootID > 0 {
-			_ = as.SetTaskAssetSource(taskID, rootID, "task", "由任务描述或目标初始化", nil)
+	if net.ParseIP(host) != nil {
+		rootID, err = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
+	} else if scheme == "https" || scheme == "http" {
+		rootID, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
+	} else {
+		rootID, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
+	}
+	if err != nil {
+		log.Printf("[seed] %s stage=asset 资产写入失败 %s", detail, seedErrorDetail(err))
+		return 0
+	}
+	if rootID <= 0 {
+		log.Printf("[seed] %s stage=asset 资产写入失败，未返回有效资产编号", detail)
+		return 0
+	}
+	log.Printf("[seed] %s stage=asset 资产已就绪 asset_id=%d", detail, rootID)
+	if err := as.SetTaskAssetSource(taskID, rootID, "task", "由任务描述或目标初始化", nil); err != nil {
+		log.Printf("[seed] %s stage=source asset_id=%d 资产来源登记失败 %s", detail, rootID, seedErrorDetail(err))
+	}
+	if begin, err := t.Store.OriginFactID(); err != nil {
+		log.Printf("[seed] %s stage=origin asset_id=%d 读取起始记录失败 %s", detail, rootID, seedErrorDetail(err))
+	} else if begin > 0 {
+		if err := t.Store.Anchor(begin, rootID); err != nil {
+			log.Printf("[seed] %s stage=anchor asset_id=%d origin_id=%d 关联失败 %s", detail, rootID, begin, seedErrorDetail(err))
 		}
 	}
-	// anchor the seeded assets to this task's begin root as lineage/provenance
-	// (the asset graph is global and shared; anchoring no longer gates reads).
-	if rootID > 0 {
-		if begin, _ := t.Store.OriginFactID(); begin > 0 {
-			_ = t.Store.Anchor(begin, rootID)
-		}
-	}
-	log.Printf("[seed] task %s: 目标站点 %s", t.ID, u)
 	// 不在这里 Notify:首轮是否触发统一由 engine.Run 的 HasActiveIntent 决定(种子意图任务
 	// 跳过首轮)。seed 早于 Run 执行,若在此 Notify 会 buffered 到通道、被 plannerLoop 启动时
 	// 消费掉而绕过 Run 的门控 → 种子任务仍误触发首轮。
+	return rootID
 }
 
 // seedFirstIntent writes ONE open intent (summary = 描述+目标) into the task's
@@ -1915,17 +2280,22 @@ func (s *Server) seed(t *Task, text string) {
 // waiting a planner round. Mirrors a planner top-level intent: it links from the
 // origin fact (RelDerivedFrom) so it still traces back to a fact node. Best-effort —
 // a failure just falls back to the normal planner-driven flow.
-func (s *Server) seedFirstIntent(t *Task) {
+func (s *Server) seedFirstIntent(t *Task, seedAssetID int64) int64 {
 	summary := fmt.Sprintf("完成任务目标：%s（任务：%s）", t.Goal, t.Description)
-	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
+	var anchors []int64
+	if seedAssetID > 0 {
+		anchors = []int64{seedAssetID}
+	}
+	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, anchors, "seed")
 	if err != nil {
 		log.Printf("[seed] task %s: 下发种子意图失败: %v", t.ID, err)
-		return
+		return 0
 	}
 	if origin, _ := t.Store.OriginFactID(); origin > 0 {
 		_ = t.Store.Link(origin, db.RelDerivedFrom, id)
 	}
 	log.Printf("[seed] task %s: 已下发种子意图 #%d", t.ID, id)
+	return id
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
@@ -1935,9 +2305,31 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	s.applyTaskRunnerLifecycle(&dto, t, time.Now())
+	pg := s.m.PG()
+	var metric db.TaskListMetrics
+	taskID, metricsErr := strconv.ParseInt(t.ID, 10, 64)
+	if metricsErr == nil && pg != nil {
+		metric, metricsErr = pg.TaskListMetricsForTask(taskID)
+		if metricsErr != nil {
+			// An unrelated aggregate failure must not hide the task's token ledger.
+			log.Printf("[tasks] metrics task=%s: %v", t.ID, metricsErr)
+			usage, usageErr := pg.TaskLLMTokenUsage(t.ID)
+			if usageErr != nil {
+				dto.TokenUsageUnavailable = true
+				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
+			} else {
+				metric.Tokens = usage
+			}
+		}
+	}
+	dto.MetricsUnavailable = metricsErr != nil || pg == nil
+	s.applyTaskMetrics(&dto, metric)
 	s.fillWindowDrainState(&dto, t)
-	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
-		incompleteReports, err := s.m.PG().IncompleteFindingReportsForExploration(t.ExpID)
+	if metricsErr == nil {
+		setPausedTaskReportStatus(&dto, metric.IncompleteFindingReports)
+	} else if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
+		incompleteReports, err := pg.IncompleteFindingReportsForExploration(t.ExpID)
 		if err != nil {
 			log.Printf("[tasks] report status task=%s: %v", t.ID, err)
 		} else {
@@ -2122,6 +2514,34 @@ func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, taskNodeDTOs(fr))
 }
 
+func (s *Server) findingDTOWithSuppressedReport(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
+	if f == nil {
+		return FindingDTO{}
+	}
+	dto := findingFromDB(f, assets)
+	if f.TaskID != nil && f.NodeID != nil && s.m != nil && s.m.pg != nil {
+		suspected, err := s.m.pg.FindingTargetHoneypotSuspected(f.ID)
+		if err != nil {
+			log.Printf("[findings] finding=%d 蜜罐疑似状态查询失败: %v", f.ID, err)
+		} else {
+			dto.HoneypotSuspected = suspected
+		}
+	}
+	if f.Report == "" || f.TaskID == nil || f.NodeID == nil || s.m == nil || s.m.pg == nil {
+		return dto
+	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil || suppressed {
+		if err != nil {
+			log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已隐藏详细报告: %v", f.ID, err)
+		}
+		dto.Report = ""
+		dto.ReportStale = false
+		dto.ReportEvidenceVersion = 0
+	}
+	return dto
+}
+
 func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	// 无 task 参数 → 全局「发现」页：从独立 findings 表读取（任务删除后 finding 依然保留）。
 	// 带 task 参数 → 仅该任务（任务概览/发现 Tab 用），从 exploration_nodes 读（任务在则节点在）。
@@ -2135,7 +2555,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			assets := s.resolveFindingAssets(fs)
 			out := make([]FindingDTO, 0, len(fs))
 			for _, f := range fs {
-				out = append(out, findingFromDB(f, assets))
+				out = append(out, s.findingDTOWithSuppressedReport(f, assets))
 			}
 			writeJSON(w, 200, out)
 			return
@@ -2150,7 +2570,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
 		for _, f := range fs {
-			out = append(out, findingFromDB(f, assets))
+			out = append(out, s.findingDTOWithSuppressedReport(f, assets))
 		}
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
@@ -2160,22 +2580,12 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	f, err := t.Store.ListByKind(db.KindFinding, 200)
+	out, err := s.taskReportableFindingDTOs(t, 200)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("[findings] task=%s: %v", t.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法加载任务发现")
 		return
 	}
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
-	meta, err := s.m.pg.FindingMetaByNodeID(tid)
-	if err != nil {
-		log.Printf("[findings] task=%s meta: %v", t.ID, err)
-	}
-	var aidSet []int64
-	for _, m := range meta {
-		aidSet = append(aidSet, m.AssetIDs...)
-	}
-	assets := s.resolveAssetIDs(aidSet)
-	out := findingDTOsForTask(t, f, meta, assets)
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
@@ -2188,6 +2598,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
+			return
+		}
+		nodes, listErr = s.reportableTaskFindings(i64s(source.Task.TaskID), nodes)
+		if listErr != nil {
+			writeErr(w, http.StatusInternalServerError, "无法确认继承发现是否命中蜜罐规避规则")
 			return
 		}
 		for _, node := range nodes {
@@ -2211,6 +2626,52 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		)...)
 	}
 	writeJSON(w, 200, out)
+}
+
+// taskReportFindings is intentionally narrower than the task Findings tab: a
+// report is an attestation for this task, while related-task findings are only
+// read-only investigation context and must never become report evidence.
+func (s *Server) taskReportFindings(w http.ResponseWriter, r *http.Request) {
+	t := s.m.ResolveTask(r.PathValue("id"))
+	if t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	out, err := s.taskReportableFindingDTOs(t, 1000)
+	if err != nil {
+		log.Printf("[report-findings] task=%s: %v", t.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法加载报告范围内的发现")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) taskReportableFindingDTOs(t *Task, limit int) ([]FindingDTO, error) {
+	findings, err := t.Store.ListByKind(db.KindFinding, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list findings: %w", err)
+	}
+	findings, err = s.reportableTaskFindings(t.ID, findings)
+	if err != nil {
+		return nil, fmt.Errorf("filter reportable findings: %w", err)
+	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := s.m.pg.FindingMetaByNodeID(taskID)
+	if err != nil {
+		log.Printf("[findings] task=%s meta: %v", t.ID, err)
+	}
+	warnings, err := s.m.pg.FindingHoneypotWarningSignals(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("load suspected honeypot findings: %w", err)
+	}
+	assetIDs := make([]int64, 0)
+	for _, item := range meta {
+		assetIDs = append(assetIDs, item.AssetIDs...)
+	}
+	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs), warnings), nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer
@@ -2284,8 +2745,25 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已拒绝详情读取: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+		return
+	}
+	if suppressed {
+		writeErr(w, http.StatusNotFound, "finding not found")
+		return
+	}
+	suspected, err := s.m.pg.FindingTargetHoneypotSuspected(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐疑似状态查询失败: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
+		return
+	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
+	dto.HoneypotSuspected = suspected
 	if f.TaskID != nil {
 		delivery, err := s.m.pg.GetFindingDeliveryReport(*f.TaskID, f.ID)
 		if err != nil {
@@ -2363,6 +2841,31 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	reportable := make([]*db.DBFinding, 0, len(fs))
+	for _, finding := range fs {
+		if finding == nil {
+			continue
+		}
+		if finding.TaskID != nil && finding.NodeID != nil {
+			suspected, err := s.m.pg.FindingTargetHoneypotSuspected(finding.ID)
+			if err != nil {
+				log.Printf("[findings-export] finding=%d 蜜罐疑似状态查询失败，已停止导出: %v", finding.ID, err)
+				writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在蜜罐疑似状态")
+				return
+			}
+			finding.HoneypotSuspected = suspected
+		}
+		suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(finding.ID)
+		if err != nil {
+			log.Printf("[findings-export] finding=%d 蜜罐报告状态查询失败，已停止导出: %v", finding.ID, err)
+			writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+			return
+		}
+		if !suppressed {
+			reportable = append(reportable, finding)
+		}
+	}
+	fs = reportable
 
 	stage, err := os.MkdirTemp("", "artex-finding-export-")
 	if err != nil {
@@ -2410,7 +2913,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 				f.TrafficBindings[i].Snapshot.ReqHead = ""
 				f.TrafficBindings[i].Snapshot.RespHead = ""
 			}
-			out = append(out, findingFromDB(f, assets))
+			out = append(out, findingDTOForExport(f, assets))
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
@@ -2419,6 +2922,13 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
+}
+
+func findingDTOForExport(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
+	dto := findingFromDB(f, assets)
+	dto.HoneypotSuspected = f.HoneypotSuspected
+	dto.Name = report.FindingReportTitle(f)
+	return dto
 }
 
 func findingProvenanceInTask(contextTask *Task, findingTaskID *int64) (sourceTaskID string, inherited, allowed bool) {
@@ -2457,6 +2967,16 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 	}
 	if f == nil {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已拒绝血缘读取: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+		return
+	}
+	if suppressed {
+		writeErr(w, http.StatusNotFound, "finding not found")
 		return
 	}
 	empty := map[string]any{"nodes": []any{}, "edges": []any{}}
@@ -2568,7 +3088,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
+	writeJSON(w, 200, s.findingDTOWithSuppressedReport(f, s.resolveAssetIDs(f.AssetIDs)))
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
@@ -3508,8 +4028,31 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
+const settingLowYield = "low_yield"
+
+type lowYieldSettings struct {
+	Minutes   int  `json:"minutes"`
+	AutoPause bool `json:"auto_pause"`
+}
+
+func validLowYieldMinutes(n int) bool {
+	return n >= 0 && int64(n) <= int64((1<<63-1)/time.Minute)
+}
+
+func readLowYieldSettings(pg *db.DB) lowYieldSettings {
+	var cfg lowYieldSettings
+	raw, ok, err := pg.GetSetting(settingLowYield)
+	if err != nil || (ok && (json.Unmarshal([]byte(raw), &cfg) != nil || !validLowYieldMinutes(cfg.Minutes))) {
+		log.Print("[settings] 无法读取无新增发现提醒配置，本次检查已关闭")
+		return lowYieldSettings{}
+	}
+	return cfg
+}
+
 func (s *Server) settingsPayload() map[string]any {
+	lowYield := readLowYieldSettings(s.m.pg)
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	isolationEnabled := s.m.AntiHoneypotEnabled()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
@@ -3536,14 +4079,145 @@ func (s *Server) settingsPayload() map[string]any {
 		// 操作约束注入范围(默认都开):把本任务的 allow/deny 约束拼进对应 agent 的系统提示。
 		"constraints_inject_planner": s.constraintInjectPlanner(),
 		"constraints_inject_worker":  s.constraintInjectWorker(),
-		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
-		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
+		// 读取实际值，以保留升级前手动关闭的选择。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
+		// 蜜罐识别与规避只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
+		"honeypot_avoidance_enabled":          isolationEnabled,
+		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
+		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
+		"sandbox_profile":                     s.sandboxProfile(),
+		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
+		"anti_honeypot_enabled":          isolationEnabled,
+		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		"low_yield_minutes":          lowYield.Minutes,
+		"low_yield_auto_pause":       lowYield.AutoPause,
+	}
+}
+
+// honeypotAvoidanceMetrics is deliberately best-effort: an unavailable
+// Supervisor must not make settings reads fail, and metrics must never include
+// task payloads, targets, credentials or container identifiers.
+func (s *Server) honeypotAvoidanceMetrics() map[string]any {
+	payload := map[string]any{
+		"available":                 false,
+		"active_runners":            0,
+		"queued_tasks":              int64(0),
+		"oldest_queue_wait_seconds": 0,
+		"network_denied_count":      int64(0),
+		"circuit_breaker_count":     int64(0),
+		"cpu_percent_peak":          float64(0),
+		"memory_bytes_peak":         uint64(0),
+	}
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return payload
+	}
+	if queued, oldest, err := s.m.pg.SandboxQueueStats(); err == nil {
+		payload["queued_tasks"] = queued
+		if !oldest.IsZero() {
+			wait := int(time.Since(oldest).Seconds())
+			if wait > 0 {
+				payload["oldest_queue_wait_seconds"] = wait
+			}
+		}
+	}
+	if counts, err := s.m.pg.HoneypotAvoidanceEventCounts(); err == nil {
+		payload["network_denied_count"] = counts.NetworkDeniedCount
+		payload["circuit_breaker_count"] = counts.CircuitBreakerCount
+	}
+	if !agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
+		return payload
+	}
+	metrics, fresh := s.latestSandboxMetrics()
+	if !fresh {
+		return payload
+	}
+	payload["available"] = true
+	payload["active_runners"] = metrics.ActiveRunners
+	payload["collected_at"] = metrics.CollectedAt
+	payload["tasks"] = metrics.Tasks
+	for _, task := range metrics.Tasks {
+		if task.CPUPercentPeak > payload["cpu_percent_peak"].(float64) {
+			payload["cpu_percent_peak"] = task.CPUPercentPeak
+		}
+		if task.MemoryBytesPeak > payload["memory_bytes_peak"].(uint64) {
+			payload["memory_bytes_peak"] = task.MemoryBytesPeak
+		}
+	}
+	return payload
+}
+
+const sandboxMetricsPollInterval = 15 * time.Second
+const sandboxMetricsCacheMaxAge = 45 * time.Second
+
+func (s *Server) latestSandboxMetrics() (runner.SandboxMetrics, bool) {
+	if s == nil {
+		return runner.SandboxMetrics{}, false
+	}
+	sample := s.taskRunners.Load()
+	if sample == nil {
+		return runner.SandboxMetrics{}, false
+	}
+	metrics := sample.overview()
+	if age := time.Since(metrics.CollectedAt); age < 0 || age > sandboxMetricsCacheMaxAge {
+		return runner.SandboxMetrics{}, false
+	}
+	return metrics, true
+}
+
+// collectSandboxMetricsLoop keeps lifecycle records durable without assigning
+// database access to the Supervisor or any Worker container.
+func (s *Server) collectSandboxMetricsLoop() {
+	s.collectSandboxMetrics()
+	ticker := time.NewTicker(sandboxMetricsPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.collectSandboxMetrics()
+		}
+	}
+}
+
+func (s *Server) collectSandboxMetrics() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
+	if !ok {
+		return
+	}
+	base := s.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, 5*time.Second)
+	defer cancel()
+	metrics, err := provider.SandboxMetrics(ctx)
+	if err != nil {
+		return
+	}
+	if !s.observeTaskRunners(metrics, time.Now()) {
+		return
+	}
+	s.checkStartupPauses(s.taskRunnerSnapshotAt(time.Now()))
+	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
+	for _, metric := range metrics.Tasks {
+		inputs = append(inputs, db.TaskSandboxMetricInput{
+			TaskID: metric.TaskID, CreatedAt: metric.CreatedAt, CreationMillis: metric.CreationMillis,
+			RuntimeSeconds: metric.RuntimeSeconds, CPUPercentPeak: metric.CPUPercentPeak,
+			MemoryBytesPeak: metric.MemoryBytesPeak, DestroyedAt: metric.DestroyedAt,
+			DestructionCause: metric.DestructionCause, CollectedAt: metrics.CollectedAt,
+		})
+	}
+	if err := s.m.pg.UpsertTaskSandboxMetrics(inputs); err != nil {
+		log.Printf("[sandbox-metrics] 持久化隔离 Runner 指标失败: %v", err)
 	}
 }
 
@@ -3585,6 +4259,7 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // agents (applyLLM) so the new proxy/traffic-tools/prompt state takes hold — when
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+	var sandboxProfileApply *agent.SandboxProfileApplyResult
 	var req struct {
 		TrafficCapture      *bool `json:"traffic_capture"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
@@ -3609,17 +4284,39 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 操作约束注入范围开关(默认都开);即时生效(planner/worker 每轮读),无需重建 agent。
 		ConstraintsInjectPlanner *bool `json:"constraints_inject_planner"`
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
-		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
+		// 省略时保留存储值，只有显式修改才切换压缩方式。
 		NoaCompaction *bool `json:"noa_compaction"`
+		// 新字段表达产品语义；旧字段保留给升级前客户端。
+		HoneypotAvoidanceEnabled *bool `json:"honeypot_avoidance_enabled"`
+		AntiHoneypotEnabled      *bool `json:"anti_honeypot_enabled"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		NotifyEnabled    *bool                  `json:"notify_enabled"`
+		NotifyBaseURL    *string                `json:"notify_public_base_url"`
+		NotifyDigestMins *int                   `json:"notify_digest_interval_min"`
+		SandboxProfile   *runner.SandboxProfile `json:"sandbox_profile"`
+		LowYieldMinutes  *int                   `json:"low_yield_minutes"`
+		LowYieldPause    *bool                  `json:"low_yield_auto_pause"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.LowYieldMinutes != nil && !validLowYieldMinutes(*req.LowYieldMinutes) {
+		writeErr(w, http.StatusBadRequest, "无新增发现的提醒窗口必须是有效的非负整数分钟数")
+		return
+	}
+	if req.SandboxProfile != nil {
+		if err := req.SandboxProfile.Validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var err error
+		sandboxProfileApply, err = s.saveSandboxProfile(r.Context(), *req.SandboxProfile)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存沙箱配置失败: "+err.Error())
+			return
+		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -3640,7 +4337,35 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	honeypotAvoidanceEnabled := req.HoneypotAvoidanceEnabled
+	if honeypotAvoidanceEnabled == nil {
+		honeypotAvoidanceEnabled = req.AntiHoneypotEnabled
+	}
+	if honeypotAvoidanceEnabled != nil {
+		if err := s.setAntiHoneypotEnabled(r.Context(), *honeypotAvoidanceEnabled); err != nil {
+			if *honeypotAvoidanceEnabled {
+				writeErr(w, http.StatusServiceUnavailable, "沙箱隔离与蜜罐捕获对抗需要就绪的专用 Worker Runner："+err.Error())
+				return
+			}
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
+	if req.LowYieldMinutes != nil || req.LowYieldPause != nil {
+		// Merge partial edits atomically. A full replacement also repairs an unreadable setting.
+		_, err := s.m.pg.ExecContext(r.Context(), `INSERT INTO settings(key, value)
+			VALUES ($1, jsonb_strip_nulls(jsonb_build_object('minutes', $2::bigint, 'auto_pause', $3::boolean))::text)
+			ON CONFLICT (key) DO UPDATE SET value=CASE
+				WHEN $2 IS NOT NULL AND $3 IS NOT NULL THEN EXCLUDED.value
+				ELSE (settings.value::jsonb || EXCLUDED.value::jsonb)::text
+			END, updated_at=now()`,
+			settingLowYield, req.LowYieldMinutes, req.LowYieldPause)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存无新增发现提醒配置失败")
+			return
+		}
+	}
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
 			writeErr(w, 500, err.Error())
@@ -3778,7 +4503,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, 200, s.settingsPayload())
+	payload := s.settingsPayload()
+	if sandboxProfileApply != nil {
+		payload["sandbox_profile_apply"] = sandboxProfileApply
+	}
+	writeJSON(w, 200, payload)
 }
 
 // testWebSearch runs a real "test" search with the given (or currently saved)
@@ -3892,8 +4621,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "任务正在删除，无法发送新消息")
 		return
 	}
-	// The main conversation participates in the window restriction because it
-	// can also ask the task's Agents to perform work.
+	// A task message may schedule or inspect work while execution is allowed.
 	var req struct {
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对任务工作目录)
@@ -3911,9 +4639,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// turn busy before its first activity/file write, including rule-mode turns.
 	// If deletion wins the race, the second barrier check rejects this request.
 	s.chatMu.Lock()
-	if s.engine.IsDeleting(t.ID) {
+	if s.engine.IsDeleting(t.ID) || db.IsTaskStopState(t.lifecycleSnapshot().Status) {
 		s.chatMu.Unlock()
-		writeErr(w, 409, "任务正在删除，无法发送新消息")
+		writeErr(w, 409, "任务正在删除、停止或已停止，无法发送新消息")
 		return
 	}
 	if s.chatBusy[t.ID] {
@@ -3923,16 +4651,14 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	window := t.windowSnapshot()
 	now := time.Now()
-	if !window.allowed(now) {
-		s.chatMu.Unlock()
-		if window.waitingToStart(now) {
-			writeErr(w, http.StatusConflict, "任务尚未到自动启动时间，请等待定时启动")
-		} else {
-			writeErr(w, http.StatusConflict, "渗透测试暂停时间已到，请先修改暂停时间")
-		}
-		return
+	// Pausing stops target work, not the operator conversation. Any turn started
+	// while a manual or scheduled pause applies is restricted to read-only task
+	// evidence by MainAgent.ChatPaused and deliberately has no run-window deadline.
+	pausedChat := t.lifecycleSnapshot().Paused || !window.allowed(now)
+	parent, endWindow := s.ctx, func() {}
+	if !pausedChat {
+		parent, endWindow = window.context(s.ctx)
 	}
-	parent, endWindow := window.context(s.ctx)
 	ctx, cancelCause := context.WithCancelCause(parent)
 	cancel := func(cause error) {
 		cancelCause(cause)
@@ -3987,6 +4713,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 			var hooks harness.HookRunner
 			if maTaskID > 0 {
+				if err := ensureTaskCyberspaceAuthorization(ctx, s.m, t); err != nil {
+					log.Printf("[task-authorization] task %s: 主 Agent 自动固化红队授权快照失败: %v", t.ID, err)
+					s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "红队专项授权快照不可用：" + err.Error(), MainSeg: segPtr})
+					return
+				}
 				selected, selectedErr := s.m.Assets().HasTaskCyberspaceSearchSelection(ctx, maTaskID)
 				authorized, authorizationErr := s.m.Assets().HasTaskCyberspaceAuthorization(ctx, maTaskID)
 				if selectedErr != nil || authorizationErr != nil {
@@ -4020,10 +4751,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			resume := func() { s.reviveTask(t) } // set_goals 新增目标 → 把任务拉回 running
 			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息,它据此用 Read/Bash 打开文件。
 			// taskDir = agent 的工作目录(CWD),与 chatUpload 落盘、ensureRunDir 一致。
-			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
+			taskDir := taskWorkspaceDir(s.m.dir, t.ID, t.WorkspaceKey)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			var err error
+			if pausedChat {
+				_, err = ma.ChatPaused(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			} else {
+				_, err = ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			}
 			s.engine.EndLLMCall(t.ID)
 			if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ctx.Err() == nil {
 				s.pauseTaskForLLM(t, errorKind)
@@ -4037,7 +4773,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
 		return
 	}
-	reply := s.fallbackChat(t, req.Message)
+	var reply string
+	if pausedChat {
+		reply = s.pausedFallbackChat(t)
+	} else {
+		reply = s.fallbackChat(t, req.Message)
+	}
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
 	s.finishTaskChat(t.ID, cancel)
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
@@ -4117,27 +4858,135 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	}
 }
 
+// pausedFallbackChat mirrors the no-LLM status response without interpreting
+// operator text as an intent. A paused task must never regain queued target work
+// merely because no LLM profile is available.
+func (s *Server) pausedFallbackChat(t *Task) string {
+	assetCounts, _ := s.m.Assets().CountsByType()
+	assets := 0
+	for _, count := range assetCounts {
+		assets += count
+	}
+	findings, _ := t.Store.ListByKind(db.KindFinding, 1000)
+	frontier, _ := t.Store.Frontier(1000)
+	return fmt.Sprintf("任务已暂停，当前仅提供只读态势：资产 %d，待领意图 %d，确认发现 %d。恢复任务后可继续下发意图或提示。", assets, len(frontier), len(findings))
+}
+
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
-	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
+	findings, hasOlderFindings, err := t.Store.ListByKindPage(db.KindFinding, 0, 1000)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	allFindings := findings
+	findings, err = s.reportableTaskFindings(t.ID, findings)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	warnings, err := s.m.pg.FindingHoneypotWarningSignals(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
+		return
+	}
+	warningLabels, err := s.m.pg.FindingHoneypotWarningLabels(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐标记")
+		return
+	}
+	honeypotSignals, honeypotCaptures, err := s.taskHoneypotReportData(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法读取任务蜜罐线索与敏感捕获交互")
+		return
+	}
+	reportableNodeIDs := make(map[int64]struct{}, len(findings))
+	for _, finding := range findings {
+		reportableNodeIDs[finding.ID] = struct{}{}
+	}
+	suppressedHoneypotFindings := make([]*db.Node, 0)
+	for _, finding := range allFindings {
+		if _, isSuspected := warnings[finding.ID]; !isSuspected {
+			continue
 		}
+		if _, isReportable := reportableNodeIDs[finding.ID]; isReportable {
+			continue
+		}
+		suppressedHoneypotFindings = append(suppressedHoneypotFindings, finding)
+	}
+	counts, err := s.m.Assets().CountsByTypeForTask(taskID)
+	if err != nil {
+		// 聚合读取中断时可能已有部分结果，不能将它们当作完整统计。
+		log.Printf("[report] task=%d 关联资产统计不可用", taskID)
+		counts = nil
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		TaskID: taskID, FirstRunAt: t.lifecycleSnapshot().FirstRunAt, IsolationEnabled: t.AntiHoneypotEnabled,
+		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
+		UnlistedFindingCount:   len(allFindings) - len(findings) - len(suppressedHoneypotFindings),
+		HasOlderFindings:       hasOlderFindings,
+		HoneypotWarningSignals: warnings, HoneypotWarningLabels: warningLabels,
+		HoneypotSignals: honeypotSignals, HoneypotCaptures: honeypotCaptures,
 	})
+	pending, err := t.Store.PendingFindingCandidates(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法核对待审候选数量")
+		return
+	}
+	if pending > 0 {
+		md += fmt.Sprintf("\n\n当前仍有 %d 条发现候选待审核（pending），未计入正式发现。\n", pending)
+	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))
+}
+
+func (s *Server) reportableTaskFindings(taskID string, findings []*db.Node) ([]*db.Node, error) {
+	if len(findings) == 0 || strings.TrimSpace(taskID) == "" || s.m == nil || s.m.pg == nil {
+		return findings, nil
+	}
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := s.m.pg.FindingMetaByNodeID(id)
+	if err != nil {
+		return nil, err
+	}
+	reportable, err := s.m.pg.ReportableFindingNodeIDs(id)
+	if err != nil {
+		return nil, err
+	}
+	legacySuppressed, err := s.m.pg.TaskTargetHoneypotReportSuppressed(id)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]*db.Node, 0, len(findings))
+	for _, finding := range findings {
+		if _, known := metadata[finding.ID]; !known {
+			// 旧图节点没有独立 finding 行，不能安全关联精确端点；只要任务
+			// 仍有蜜罐评估，就不能让它绕过报告门禁。
+			if legacySuppressed {
+				continue
+			}
+			filtered = append(filtered, finding)
+			continue
+		}
+		if _, allowed := reportable[finding.ID]; allowed {
+			filtered = append(filtered, finding)
+		}
+	}
+	return filtered, nil
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {

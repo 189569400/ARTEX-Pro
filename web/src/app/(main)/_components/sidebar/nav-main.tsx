@@ -4,10 +4,9 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { api } from "@/lib/api";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -72,6 +71,23 @@ interface NavCollapsibleItemProps {
   readonly isSubItemActive: (url: string) => boolean;
 }
 
+type NavPrefetchLinkProps = React.ComponentProps<typeof Link>;
+
+function NavPrefetchLink(props: NavPrefetchLinkProps) {
+  const [prefetchOnIntent, setPrefetchOnIntent] = React.useState(false);
+  const prefetchOnIntentNow = React.useCallback(() => setPrefetchOnIntent(true), []);
+
+  return (
+    <Link
+      {...props}
+      prefetch={prefetchOnIntent ? null : false}
+      onMouseEnter={prefetchOnIntentNow}
+      onFocus={prefetchOnIntentNow}
+      onTouchStart={prefetchOnIntentNow}
+    />
+  );
+}
+
 function CollapsedIconFallback({ title }: { title: string }) {
   return (
     <span className="flex size-4 shrink-0 items-center justify-center rounded-xs font-medium text-[10px] outline">
@@ -85,7 +101,7 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 }
 
 export function NavMain({ items }: NavMainProps) {
-  const rawPath = usePathname();
+  const rawPath = usePathname().replace(/\/+$/, "") || "/";
   // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
   const path = (() => {
     try {
@@ -171,10 +187,13 @@ function InterceptPendingBadge() {
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);
-      } catch { /* ignore */ }
+      } catch {
+        // 临时请求失败时保留上一次计数，下一轮继续刷新。
+        return;
+      }
     }
-    poll();
-    const t = setInterval(poll, 5000);
+    void poll();
+    const t = setInterval(() => void poll(), 5000);
     return () => { live = false; clearInterval(t); };
   }, []);
   if (count === 0) return null;
@@ -189,15 +208,14 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
   return (
     <SidebarMenuItem>
       <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
-        <Link
-          prefetch={false}
+        <NavPrefetchLink
           href={item.url}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
         >
           <NavLinkIcon item={item} showFallback={showIconFallback} />
           <span>{item.title}</span>
-        </Link>
+        </NavPrefetchLink>
       </SidebarMenuButton>
       {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
     </SidebarMenuItem>
@@ -238,8 +256,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
 
               return (
                 <DropdownMenuItem key={subItem.id} asChild disabled={subItem.disabled}>
-                  <Link
-                    prefetch={false}
+                  <NavPrefetchLink
                     href={subItem.url}
                     target={subItem.newTab ? "_blank" : undefined}
                     rel={subItem.newTab ? "noreferrer" : undefined}
@@ -248,7 +265,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
                   >
                     {SubIcon && <SubIcon />}
                     <span>{subItem.title}</span>
-                  </Link>
+                  </NavPrefetchLink>
                 </DropdownMenuItem>
               );
             })}
@@ -286,15 +303,14 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                     aria-disabled={subItem.disabled}
                     isActive={isSubItemActive(subItem.url)}
                   >
-                    <Link
-                      prefetch={false}
+                    <NavPrefetchLink
                       href={subItem.url}
                       target={subItem.newTab ? "_blank" : undefined}
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >
                       {SubIcon && <SubIcon />}
                       <span>{subItem.title}</span>
-                    </Link>
+                    </NavPrefetchLink>
                   </SidebarMenuSubButton>
                 </SidebarMenuSubItem>
               );

@@ -18,17 +18,47 @@ func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer m.Close()
-	task, err := m.CreateTask("seed ownership", "seed ownership", nil, 0, 0)
+	previousAntiHoneypotEnabled := m.AntiHoneypotEnabled()
+	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := m.PG().SetBool(settingAntiHoneypotEnabled, previousAntiHoneypotEnabled); err != nil {
+			t.Errorf("恢复系统蜜罐策略失败: %v", err)
+		}
+	}()
+	antiHoneypotEnabled := true
+	task, err := m.CreateTaskWithOptions("seed ownership", "seed ownership", pgdb.TaskCreateOptions{
+		AntiHoneypotEnabledOverride: &antiHoneypotEnabled,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	defer func() {
 		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true})
-	})
+	}()
 
-	host := fmt.Sprintf("seed-%s.example.test", task.ID)
 	s := &Server{m: m}
-	s.seed(task, "https://"+host)
+	seedAssetID := s.seed(task, "http://192.0.2.129:9209")
+	seedIntentID := s.seedFirstIntent(task, seedAssetID)
+	if seedAssetID <= 0 || seedIntentID <= 0 {
+		t.Fatalf("seed asset or intent was not created: asset=%d intent=%d", seedAssetID, seedIntentID)
+	}
+	intentAssetIDs, err := task.Store.IntentAssetIDs(seedIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(intentAssetIDs) != 1 || intentAssetIDs[0] != seedAssetID {
+		t.Fatalf("seed intent anchors=%v, want task seed asset %d", intentAssetIDs, seedAssetID)
+	}
+	candidate, created, err := m.PG().RecordTaskTargetHoneypotCandidate(pgdb.TaskTargetHoneypotInput{
+		TaskID: mustTaskID(t, task.ID), AssetID: seedAssetID, IntentID: seedIntentID,
+		Port: 9209, Scheme: "http",
+		Source: "worker", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil || !created || candidate == nil {
+		t.Fatalf("seed intent should report a task-scoped endpoint candidate: candidate=%+v created=%v err=%v", candidate, created, err)
+	}
 	taskID := mustTaskID(t, task.ID)
 	assets, err := m.Assets().QueryByTask(taskID, "", 20, 0)
 	if err != nil {
@@ -36,7 +66,7 @@ func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 	}
 	found := false
 	for _, asset := range assets {
-		if asset.Domain == host || asset.URL == "https://"+host {
+		if asset.IP == "192.0.2.129" && asset.ID == seedAssetID {
 			found = true
 			break
 		}
@@ -154,6 +184,35 @@ func TestStageTaskFilesRollbackRestoresWorkspaceTranscriptsAndNoaArchives(t *tes
 	}
 }
 
+func TestStageConversationFilesCleansLegacyAndIsolatedWorkspace(t *testing.T) {
+	dataDir := t.TempDir()
+	workspaceDir := filepath.Join(dataDir, "workspace")
+	legacySession := filepath.Join(dataDir, "sessions", "conv-31", "uploads", "legacy.txt")
+	newSession := filepath.Join(workspaceDir, "sessions", "conv-31", "uploads", "current.txt")
+	for path, body := range map[string]string{legacySession: "legacy", newSession: "current"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stage, err := stageConversationFiles(dataDir, 31, workspaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{legacySession, newSession} {
+		assertPathMissing(t, path)
+	}
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{legacySession, newSession} {
+		assertPathExists(t, path)
+	}
+}
+
 func TestStageTaskFilesRollbackReportsRestoreFailure(t *testing.T) {
 	dataDir := t.TempDir()
 	workspace := filepath.Join(dataDir, "tasks", "77")
@@ -202,7 +261,10 @@ func TestManagerDeleteTaskRestoresFilesAndTrafficWhenPostgresDeleteFails(t *test
 	if _, err := m.Assets().UpsertHTTPService(pgdb.UpsertHTTPServiceReq{URL: "https://" + host, TaskID: taskID}); err != nil {
 		t.Fatal(err)
 	}
-	createDeleteFixture(t, dataDir, filepath.Join("tasks", task.ID), true)
+	taskDir := taskWorkspaceDir(dataDir, task.ID, task.WorkspaceKey)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	transcriptPath := filepath.Join(dataDir, "transcripts", fmt.Sprintf("exp%d-main.jsonl", task.ExpID))
 	createDeleteFixture(t, dataDir, filepath.Join("transcripts", filepath.Base(transcriptPath)), false)
 
@@ -240,7 +302,7 @@ FOR EACH ROW WHEN (OLD.id = %d) EXECUTE FUNCTION %s()`, triggerName, taskID, fun
 	if got, err := m.pg.GetTask(taskID); err != nil || got == nil {
 		t.Fatalf("task row was lost after failed delete: task=%+v err=%v", got, err)
 	}
-	assertPathExists(t, filepath.Join(dataDir, "tasks", task.ID))
+	assertPathExists(t, taskDir)
 	assertPathExists(t, transcriptPath)
 	if got, err := os.ReadFile(trafficMarker); err != nil || string(got) != "original traffic" {
 		t.Fatalf("traffic tree was not restored: content=%q err=%v", got, err)

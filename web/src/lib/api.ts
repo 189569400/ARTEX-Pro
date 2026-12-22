@@ -30,10 +30,10 @@ import type {
   CoverageGraphData,
   CyberspaceAssetObservation,
   CyberspaceAssetPreview,
+  CyberspaceDiscoveryRun,
   CyberspaceProductFingerprintMode,
   CyberspaceSearchConfig,
   CyberspaceSearchProvider,
-	CyberspaceDiscoveryRun,
   CyberspaceTaskCandidatePage,
   CyberspaceTaskEvidence,
   CyberspaceTaskReview,
@@ -100,6 +100,12 @@ import type {
   TaskNode,
   TaskRunWindow,
   TaskScopeRow,
+  TaskSecurityEventPage,
+  TaskTargetHoneypot,
+  TaskTargetHoneypotAvoidanceResult,
+  TaskTargetHoneypotFilter,
+  TaskTargetHoneypotList,
+  TaskTargetHoneypotLLMAssessment,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -125,6 +131,106 @@ function getToken(): string | null {
   return token;
 }
 
+const SETTINGS_CACHE_TTL_MS = 5_000;
+let settingsSnapshot: Settings | null = null;
+let settingsSnapshotToken: string | null = null;
+let settingsSnapshotAt = 0;
+let settingsRequest: Promise<Settings> | null = null;
+let settingsRequestToken: string | null = null;
+let settingsGeneration = 0;
+
+function clearSettingsSnapshot(): void {
+  settingsSnapshot = null;
+  settingsSnapshotToken = null;
+  settingsSnapshotAt = 0;
+  settingsRequest = null;
+  settingsRequestToken = null;
+  settingsGeneration += 1;
+}
+
+function syncSettingsSnapshotSession(): string | null {
+  const token = getToken();
+  if (settingsSnapshotToken !== token) {
+    clearSettingsSnapshot();
+    settingsSnapshotToken = token;
+  }
+  return token;
+}
+
+function cacheSettingsSnapshot(settings: Settings, token: string | null): void {
+  if (typeof window === "undefined" || !token || syncSettingsSnapshotSession() !== token) return;
+  settingsSnapshot = settings;
+  settingsSnapshotToken = token;
+  settingsSnapshotAt = Date.now();
+}
+
+function fetchSettings(): Promise<Settings> {
+  if (typeof window === "undefined") return get<Settings>("/settings");
+
+  const token = syncSettingsSnapshotSession();
+  if (settingsSnapshot && Date.now() - settingsSnapshotAt < SETTINGS_CACHE_TTL_MS) {
+    return Promise.resolve(settingsSnapshot);
+  }
+  if (settingsRequest && settingsRequestToken === token) return settingsRequest;
+
+  const generation = settingsGeneration;
+  const request = get<Settings>("/settings")
+    .then((settings) => {
+      if (generation === settingsGeneration) cacheSettingsSnapshot(settings, token);
+      return settings;
+    })
+    .finally(() => {
+      if (settingsRequest === request) {
+        settingsRequest = null;
+        settingsRequestToken = null;
+      }
+    });
+  settingsRequest = request;
+  settingsRequestToken = token;
+  return request;
+}
+
+function fetchAndCacheSettings(patch: Partial<Settings>): Promise<Settings> {
+  const token = typeof window === "undefined" ? null : syncSettingsSnapshotSession();
+  const generation = ++settingsGeneration;
+  settingsRequest = null;
+  settingsRequestToken = null;
+  settingsSnapshotAt = 0;
+  return put<Settings>("/settings", patch).then((settings) => {
+    if (generation === settingsGeneration) {
+      settingsGeneration += 1;
+      cacheSettingsSnapshot(settings, token);
+    }
+    return settings;
+  });
+}
+
+function getCachedSettingsSnapshot(): Settings | null {
+  if (typeof window === "undefined") return null;
+  syncSettingsSnapshotSession();
+  return settingsSnapshot;
+}
+
+function hasFreshSettingsSnapshot(): boolean {
+  if (typeof window === "undefined") return false;
+  syncSettingsSnapshotSession();
+  return settingsSnapshot !== null && Date.now() - settingsSnapshotAt < SETTINGS_CACHE_TTL_MS;
+}
+
+export class ApiRequestError extends Error {
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+
+  constructor(message: string, method: string, path: string, status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.method = method;
+    this.path = path.split("?", 1)[0];
+    this.status = status;
+  }
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -138,6 +244,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (r.status === 401) {
     if (typeof window !== "undefined") {
+      clearSettingsSnapshot();
       localStorage.removeItem(AUTH_TOKEN_KEY);
       clearAuthCookie(window.location.port);
       window.location.href = "/login";
@@ -155,42 +262,10 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    throw new ApiRequestError(message, init?.method ?? "GET", path, r.status);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
-}
-
-async function downloadBinary(path: string, filename: string): Promise<void> {
-  if (MOCK) throw new Error("演示数据没有可下载的 Burp 流量包");
-  const token = getToken();
-  const response = await fetch(`/api${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (response.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem(AUTH_TOKEN_KEY);
-      clearAuthCookie(window.location.port);
-      window.location.href = "/login";
-    }
-    throw new Error("未授权");
-  }
-  if (!response.ok) {
-    let message = `下载失败：${response.status}`;
-    try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
-    } catch {
-      // Non-JSON errors keep the status-based message.
-    }
-    throw new Error(message);
-  }
-  const objectURL = URL.createObjectURL(await response.blob());
-  const anchor = document.createElement("a");
-  anchor.href = objectURL;
-  anchor.download = filename;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(objectURL), 30_000);
 }
 
 // sseUrl builds a URL for Server-Sent Events streams.
@@ -307,6 +382,97 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  taskReportFindings: (id: string, signal?: AbortSignal) =>
+    http<Finding[]>(`/tasks/${encodeURIComponent(id)}/report-findings`, { signal }).then(arr),
+  taskSecurityEvents: (
+    id: string,
+    input: { page?: number; size?: number; environmentOnly?: boolean; grouped?: boolean; search?: string; signal?: AbortSignal } = {},
+  ) => {
+    const page = input.page ?? 0;
+    const size = input.size ?? 25;
+    const query = new URLSearchParams({ page: String(page), size: String(size) });
+    if (input.environmentOnly) query.set("environment_only", "true");
+    if (input.grouped) query.set("grouped", "true");
+    if (input.search?.trim()) query.set("q", input.search.trim());
+    return http<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`, {
+      signal: input.signal,
+    }).then((r) => ({
+      events: arr(r.events),
+      page: r.page ?? page,
+      size: r.size ?? size,
+      total: r.total ?? 0,
+    }));
+  },
+  taskTargetHoneypots: (
+    id: string,
+    input: {
+      page?: number;
+      size?: number;
+      assetIds?: number[];
+      search?: string;
+      handled?: boolean;
+      filter?: TaskTargetHoneypotFilter | null;
+      includeSummary?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const page = input.page ?? 0;
+    const size = input.size ?? 25;
+    const query = new URLSearchParams({
+      page: String(page),
+      size: String(size),
+    });
+    if (input.filter) query.set("filter", input.filter);
+    else query.set("view", input.handled ? "handled" : "active");
+    if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
+    if (input.search?.trim()) query.set("q", input.search.trim());
+    if (input.includeSummary) query.set("include_summary", "1");
+    return http<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`, {
+      signal: input.signal,
+    }).then((r) => ({
+      enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
+      items: arr(r.items),
+      page: r.page ?? page,
+      size: r.size ?? size,
+      total: r.total ?? 0,
+      allTotal: r.total_all ?? r.total ?? 0,
+      summary: r.endpoint_summary ?? null,
+      evaluationSummary: r.evaluation_summary ?? null,
+      tokenUsage: arr(r.token_usage),
+    }));
+  },
+  reportTaskTargetHoneypot: (
+    id: string,
+    input: {
+      asset_id: number;
+      port: number;
+      scheme: "http" | "https" | "tcp";
+      intent_id?: number;
+      signal: TaskTargetHoneypot["signal"];
+      confidence: TaskTargetHoneypot["confidence"];
+    },
+  ) => post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots`, input),
+  retryTaskTargetHoneypotAssessment: (id: string, riskID: number) =>
+    post<{ assessment: TaskTargetHoneypotLLMAssessment }>(
+      `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/retry-assessment`,
+    ),
+  reviewTaskTargetHoneypot: (
+    id: string,
+    riskID: number,
+    verdict: "confirmed_honeypot" | "false_positive" | "inconclusive",
+  ) =>
+    post<{ verdict: typeof verdict; reviewed_at: string }>(
+      `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/operator-review`,
+      { verdict },
+    ),
+  isolateTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
+  resolveTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypot>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/resolve`),
+  restoreTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypot>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/restore`),
+  writeTaskReports: (id: string) =>
+    post<{ queued: number; started: number }>(`/tasks/${encodeURIComponent(id)}/report-recovery`),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -317,12 +483,12 @@ export const api = {
     companyIds?: number[];
     cyberspaceProviderIDs?: string[];
     cyberspaceSearchEnabled?: boolean;
-    cyberspaceAuthorizationConfirmed?: boolean;
-    cyberspaceAuthorizationScopes?: string[];
     timeoutSeconds?: number;
+    tokenLimit?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    honeypotAvoidanceEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
     runWindow?: TaskRunWindow;
   }) =>
@@ -336,12 +502,12 @@ export const api = {
       company_ids: input.companyIds ?? [],
       cyberspace_provider_ids: input.cyberspaceProviderIDs,
       cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
-      cyberspace_authorization_confirmed: input.cyberspaceAuthorizationConfirmed ?? false,
-      cyberspace_authorization_scopes: input.cyberspaceAuthorizationScopes ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
+      token_limit: input.tokenLimit ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      honeypot_avoidance_enabled: input.honeypotAvoidanceEnabled,
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       run_window: input.runWindow,
     }),
@@ -382,13 +548,18 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  controlTask: (id: string, action: "pause" | "resume") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${encodeURIComponent(id)}/control`, {
+  controlTask: (id: string, action: "pause" | "resume" | "stop") =>
+    post<{ id: string; paused: boolean; queued: boolean; status: Task["status"]; runner_released?: boolean }>(`/tasks/${encodeURIComponent(id)}/control`, {
       action,
+    }),
+  raiseTaskTokenLimit: (id: string, expected: number, limit: number) =>
+    put<{ token_limit: number }>(`/tasks/${encodeURIComponent(id)}/token-limit`, {
+      expected_token_limit: expected,
+      token_limit: limit,
     }),
   updateTaskRunWindow: (id: string, revision: number, window: TaskRunWindow | null) =>
     put<Task>(`/tasks/${encodeURIComponent(id)}/run-window`, { revision, window }),
-  controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
+  controlTasksBatch: (taskIds: string[], action: "pause" | "resume" | "stop") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
     const query = new URLSearchParams();
@@ -402,7 +573,8 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
+  archiveTask: (id: string, allowMissingTrafficBodies = false) =>
+    post<TaskArchive>(`/tasks/${id}/archive`, allowMissingTrafficBodies ? { allow_missing_traffic_bodies: true } : undefined),
   archiveTasks: (taskIds: string[]) =>
     post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
@@ -440,6 +612,7 @@ export const api = {
   setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
+  systemMonitor: (signal?: AbortSignal) => http<import("./types").SystemMonitorSample>("/system-monitor", { signal }),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact 碰过的占比 + 按类型的 总数/已测。
   taskCoverage: (id: string) =>
     get<{
@@ -470,15 +643,37 @@ export const api = {
   // ---- 操作约束管理（总览）----
   // 本任务全部操作约束（allow/deny）。
   taskConstraints: (id: string) =>
-    get<{ constraints: TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((response) => ({
+    get<{
+      constraints: TaskConstraint[] | null;
+      port_summary?: string;
+      port_pending?: boolean;
+      inject_planner?: boolean;
+      inject_worker?: boolean;
+    }>(`/tasks/${id}/constraints`).then((response) => ({
+      ...response,
       constraints: arr(response.constraints),
     })),
-  // 新增约束（不通知 planner，下一轮规划自然读到）。
-  addConstraint: (id: string, text: string, kind: TaskConstraint["kind"]) =>
-    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind }),
+  previewConstraintPorts: (id: string, input: string | { description: string; goal: string }) =>
+    post<{ state: "none" | "restricted"; allow: string[]; deny: string[] }>(
+      `/tasks/${id}/constraints/preview-ports`,
+      typeof input === "string" ? { text: input } : input,
+    ),
+  addConstraint: (
+    id: string,
+    text: string,
+    kind: TaskConstraint["kind"],
+    enforcement: TaskConstraint["enforcement"] = "ai",
+  ) =>
+    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind, enforcement }),
   // 修改约束（文本 + allow/deny）。
-  updateConstraint: (id: string, constraintId: string, text: string, kind: TaskConstraint["kind"]) =>
-    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind }),
+  updateConstraint: (
+    id: string,
+    constraintId: string,
+    text: string,
+    kind: TaskConstraint["kind"],
+    enforcement: TaskConstraint["enforcement"] = "ai",
+  ) =>
+    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind, enforcement }),
   // 删除约束。
   deleteConstraint: (id: string, constraintId: string) =>
     del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),
@@ -750,11 +945,6 @@ export const api = {
       evidence_version: number;
       current_evidence_version: number;
     }>(`/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/delivery-report`, { signal }),
-  downloadFindingBurpPackage: (taskId: string, findingId: string) =>
-    downloadBinary(
-      `/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/burp-package`,
-      `artex-finding-${findingId}-burp.zip`,
-    ),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
@@ -973,8 +1163,10 @@ export const api = {
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
 
   // ---- app settings (runtime toggles) ----
-  settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  settings: fetchSettings,
+  cachedSettings: getCachedSettingsSnapshot,
+  settingsCacheIsFresh: hasFreshSettingsSnapshot,
+  setSettings: fetchAndCacheSettings,
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;

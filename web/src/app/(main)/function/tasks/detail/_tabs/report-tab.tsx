@@ -86,7 +86,7 @@ function withReportStatus(document: ReportDocument): ReportDocument {
   const issues = document.issues?.length ? `草稿待补齐：${document.issues.join("、")}。` : "";
   return {
     ...document,
-    markdown: document.markdown.replace("\n\n", `\n\n> ${status}${issues}\n\n`),
+    markdown: document.markdown.replace("\n\n", `\n\n> ${status}${issues}\n\n> ${document.attribution}\n\n`),
   };
 }
 
@@ -101,14 +101,10 @@ async function loadTaskDeliveryReport(
   }
 
   const findings = new Map<string, Finding>();
-  for (let page = 1; ; page++) {
-    const response = await api.findingsPage({ task: taskId, page, pageSize: 100, sort: "severity" }, signal);
-    for (const item of response.items ?? []) {
-      if (item.task_id === taskId && item.finding_id && /^[1-9]\d*$/.test(item.finding_id)) {
-        findings.set(item.finding_id, item);
-      }
+  for (const item of await api.taskReportFindings(taskId, signal)) {
+    if (item.finding_id && /^[1-9]\d*$/.test(item.finding_id)) {
+      findings.set(item.finding_id, item);
     }
-    if (!response.items?.length || page * response.page_size >= response.total) break;
   }
 
   const items = [...findings];
@@ -135,13 +131,13 @@ async function loadTaskDeliveryReport(
           issues,
         } = prepareDeveloperDeliveryReport(saved.content, {
           name: finding.name,
+          honeypotSuspected: Boolean(finding.honeypot_suspected),
           category: finding.vulnclass,
           summary: finding.summary,
           findingId: id,
           cvssVector: saved.cvss_vector,
           reportEvidenceVersion: saved.evidence_version,
           currentEvidenceVersion: saved.current_evidence_version,
-          burpPackageAvailable: (finding.traffic_count ?? 0) > 0,
           hasDetailedReport: detailed,
         });
         if (!report) return { ...recorded, delivery: "missing", detailed };
@@ -154,6 +150,7 @@ async function loadTaskDeliveryReport(
           delivery: "saved",
           detailed,
           issues,
+          attribution: recorded.attribution,
           markdown: section,
         };
       }),
@@ -173,7 +170,7 @@ export function ReportTab({ task }: { task: Task }) {
   const taskId = task.id;
   const deadline = Date.parse(task.deadline_at ?? "");
   const closed =
-    ["done", "failed", "timeout"].includes(task.status) ||
+    ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status) ||
     task.run_window_status === "closed" ||
     deadline <= Date.now();
   const [state, setState] = React.useState<ReportState>({ status: "loading" });

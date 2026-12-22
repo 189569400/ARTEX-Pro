@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/evidence"
 )
@@ -37,6 +38,67 @@ func TestNormalizeCVSS4BaseVector(t *testing.T) {
 		if got, ok := normalizeCVSS4BaseVector(vector); ok {
 			t.Errorf("normalizeCVSS4BaseVector(%q) = (%q, true), want rejection", vector, got)
 		}
+	}
+}
+
+func TestParseDeliveryReportDraftRecoversEmbeddedJSONAndBuildsMissingSections(t *testing.T) {
+	const vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	raw, err := json.Marshal(deliveryReportDraft{
+		CVSSVector:  vector,
+		Description: "<!-- artex:developer-report-fields-v1 -->\n未登录访问文档下载接口后，服务端直接返回了部署手册正文。该接口可被匿名读取，内部部署信息因此暴露。\n触发位置：知识库文档下载功能。",
+		TestProcess: "未携带登录凭据请求下载接口，服务端返回 HTTP 200 和文档正文。目录枚举及其他文件范围未验证。",
+		Remediation: "在下载接口校验登录态，并按知识库归属限制下载范围；修复后匿名请求应返回 401，无权限用户应返回 403。",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := parseDeliveryReportDraft(
+		llm.Message{Content: []llm.ContentBlock{llm.TextBlock("以下是草稿：\n```json\n" + string(raw) + "\n```\n")}},
+		"end_turn",
+		llm.Usage{},
+		map[string]string{
+			"evidence_transport": "non-http",
+			"request_line_index": "1. GET /knowledge/download",
+			"test_time_hint":     "测试时间未记录",
+		},
+		7,
+	)
+	if err != nil {
+		t.Fatalf("parse wrapped JSON draft: %v", err)
+	}
+	if draft.CVSSVector != vector || draft.EvidenceVersion != 7 {
+		t.Fatalf("draft lost CVSS or evidence version: %+v", draft)
+	}
+	if !strings.Contains(draft.AttackChain, "GET /knowledge/download") || !strings.Contains(draft.AttackChain, "结果：请求对应的验证结果见测试过程。") {
+		t.Fatalf("fallback attack chain did not retain the recorded request: %s", draft.AttackChain)
+	}
+	if !strings.Contains(draft.BurpReproduction, "Burp 不适用") {
+		t.Fatalf("missing non-HTTP Burp section: %s", draft.BurpReproduction)
+	}
+	if strings.Contains(draft.Description, "artex:developer-") {
+		t.Fatalf("draft leaked developer marker: %s", draft.Description)
+	}
+}
+
+func TestParseDeliveryReportMarkdownDraftAllowsMissingBurpSection(t *testing.T) {
+	const vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	raw := "# 文档下载缺失认证\n\nCVSS 4.0：" + vector + " 评分 6.9（中危）\n\n" +
+		"## 描述\n\n未登录用户可直接下载知识库文档。\n\n" +
+		"## 攻击链路\n\n下载接口\n└─ 返回文档正文\n\n" +
+		"## 测试过程\n\n匿名请求下载接口后返回文档正文。\n\n" +
+		"## 修复建议\n\n下载前校验登录态和知识库访问权限。"
+	draft, err := parseDeliveryReportDraft(
+		llm.Message{Content: []llm.ContentBlock{llm.TextBlock(raw)}},
+		"end_turn",
+		llm.Usage{},
+		map[string]string{"evidence_transport": "non-http", "test_time_hint": "测试时间未记录"},
+		0,
+	)
+	if err != nil {
+		t.Fatalf("parse markdown draft without Burp section: %v", err)
+	}
+	if draft.CVSSVector != vector || !strings.Contains(draft.BurpReproduction, "Burp 不适用") {
+		t.Fatalf("markdown fallback lost CVSS or Burp handling: %+v", draft)
 	}
 }
 
@@ -117,7 +179,7 @@ func TestDeliveryReportRequestLineIndexPreservesEncodedPathsAndCounts(t *testing
 	}
 }
 
-func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing.T) {
+func TestDeliveryReportUsesReproductionPacketsWithoutRedactingCredentials(t *testing.T) {
 	dataDir := t.TempDir()
 	managerDir := filepath.Join(dataDir, "manager")
 	storeDir := filepath.Join(managerDir, "evidence")
@@ -149,18 +211,17 @@ func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing
 		ReqHash:  proofRequestHash, ReqLen: proofRequestLen, RespHash: proofResponseHash, RespLen: proofResponseLen,
 	}
 	s := &Server{m: &Manager{dir: managerDir}}
-	request, response, err := s.deliveryTrafficPackets([]db.FindingTrafficBinding{
+	bindings := []db.FindingTrafficBinding{
 		{Role: "baseline", Snapshot: baseline},
 		{Role: "proof", Snapshot: proof},
-	})
+	}
+	request, response, err := s.deliveryTrafficPackets(deliveryReproductionBindings(bindings))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, check := range []struct{ packet, want string }{
 		{request, "POST /proof"},
-		{request, "baseline request"},
 		{request, "proof request"},
-		{response, "baseline response"},
 		{response, "proof response"},
 	} {
 		if !strings.Contains(check.packet, check.want) {
@@ -179,6 +240,9 @@ func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing
 			t.Fatalf("delivery packet omitted original evidence %q: %s\n%s", evidence.want, request, response)
 		}
 	}
+	if strings.Contains(request, "baseline request") || strings.Contains(response, "baseline response") {
+		t.Fatalf("delivery packet included traffic outside the reproduction chain:\n%s\n%s", request, response)
+	}
 }
 
 func TestDeliveryTrafficEvidencePairsSeparatePacketsWithinEvidenceSection(t *testing.T) {
@@ -191,28 +255,33 @@ func TestDeliveryTrafficEvidencePairsSeparatePacketsWithinEvidenceSection(t *tes
 	proof.SourceTrafficID = "proof-source"
 	proof.URL = "https://report.test/write"
 	proof.CapturedAt = 1700000001
-	appendix, err := renderDeliveryTrafficEvidence(store, []db.FindingTrafficBinding{
+	appendix, err := renderDeliveryReproductionEvidence(store, []db.FindingTrafficBinding{
 		{ID: 11, Role: "baseline", Note: "写入前读取记录数", Snapshot: baseline},
 		{ID: 12, Role: "proof", Note: "验证写入结果\n## 不能变成章节", Snapshot: proof},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(appendix, "\n## ") || strings.Count(appendix, "```http\n") != 4 {
+	if strings.Contains(appendix, "\n## ") || strings.Count(appendix, "```http\n") != 2 {
 		t.Fatalf("evidence changed the report's section structure or combined packets: %s", appendix)
 	}
-	for _, want := range []string{"2023-11-15T06:13:20+08:00", "baseline-source", "proof-source", "写入前读取记录数", "头部由平台采集时整理", "HTTP 200\nContent-Type: application/json"} {
+	for _, want := range []string{"2023-11-15T06:13:21+08:00", "验证写入结果", "按利用顺序标记的复现链路", "POST /write HTTP/1.1", `{"id":3}`} {
 		if !strings.Contains(appendix, want) {
 			t.Errorf("evidence omitted provenance or stored bytes %q", want)
 		}
 	}
 	last := -1
-	for _, want := range []string{"#### 证据绑定 11", "GET /before HTTP/1.1", `{"count":2}`, "#### 证据绑定 12", "POST /write HTTP/1.1", `{"id":3}`} {
+	for _, want := range []string{"#### 复现步骤 1：验证写入结果", "POST /write HTTP/1.1", `{"id":3}`} {
 		index := strings.Index(appendix, want)
 		if index <= last {
 			t.Fatalf("request and response did not remain paired at %q: %s", want, appendix)
 		}
 		last = index
+	}
+	for _, unexpected := range []string{"baseline-source", "GET /before HTTP/1.1", `{"count":2}`, "证据绑定 11", "证据绑定 12"} {
+		if strings.Contains(appendix, unexpected) {
+			t.Fatalf("reproduction appendix included unrelated internal evidence %q: %s", unexpected, appendix)
+		}
 	}
 	for _, chunk := range strings.Split(appendix, "```http\n")[1:] {
 		packet, _, found := strings.Cut(chunk, "\n```")
@@ -237,7 +306,7 @@ func TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"采集时间：未留存", "源流量编号：未留存", "报文头未留存", "Base64", "AP8B", "不能直接粘贴重放", "HTTP 200"} {
+	for _, want := range []string{"采集时间：未留存", "请求地址：未留存", "报文头未留存", "Base64", "AP8B", "不能直接粘贴重放", "HTTP 200"} {
 		if !strings.Contains(appendix, want) {
 			t.Errorf("evidence omitted the limitation %q: %s", want, appendix)
 		}
@@ -248,6 +317,10 @@ func TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial(t *testing.T) {
 	missing, err := renderDeliveryTrafficEvidence(nil, nil)
 	if err != nil || !strings.Contains(missing, "未绑定 ARTEX HTTP 流量") || strings.Contains(missing, "\n## ") {
 		t.Fatalf("missing traffic was not reported inside the existing section: %q, %v", missing, err)
+	}
+	missingReproduction, err := renderDeliveryReproductionEvidence(nil, nil)
+	if err != nil || !strings.Contains(missingReproduction, "未绑定 ARTEX HTTP 流量") || strings.Contains(missingReproduction, "尚未标记") {
+		t.Fatalf("missing reproduction traffic was reported incorrectly: %q, %v", missingReproduction, err)
 	}
 }
 
@@ -435,8 +508,16 @@ VALUES(?,?,?,?,?)`, id, requestHead, responseHead, []byte(requestBody), []byte(r
 	if err := validateDeliveryReportTemplate(current.Content, vector); err != nil {
 		t.Fatalf("saved evidence broke the report template: %v", err)
 	}
-	if strings.Count(current.Content, deliveryEvidenceAppendixMarker) != 1 || !strings.Contains(current.Content, "baseline response") || !strings.Contains(current.Content, "proof response") {
-		t.Fatalf("saved report did not include all bound evidence once: %s", current.Content)
+	if strings.Contains(current.Content, deliveryEvidenceAppendixMarker) {
+		t.Fatalf("saved report retained the deprecated traffic appendix: %s", current.Content)
+	}
+	for _, forbidden := range []string{
+		"baseline response", "proof response", "query-secret", "header-secret",
+		"request-cookie", "body-secret", "response-cookie", "response-secret",
+	} {
+		if strings.Contains(current.Content, forbidden) {
+			t.Fatalf("saved report retained bound traffic content %q: %s", forbidden, current.Content)
+		}
 	}
 	if code := put(ownerID, current.Content, vector, traffic.Version); code != http.StatusOK {
 		t.Fatalf("resave generated evidence: status=%d", code)
@@ -470,9 +551,27 @@ func TestGeneratedDeliveryReportStoresReadableNarrative(t *testing.T) {
 		t.Fatalf("unexpected detailed report state: %v", err)
 	}
 	saved, err := s.m.pg.GetFindingDeliveryReport(*record.TaskID, finding.FindingID)
-	want := withFields("普通账号看到其他部门的目录。", "")
-	if err != nil || saved == nil || !saved.Exists || !saved.HasDetailedReport || stripDeliveryTrafficEvidence(saved.Content) != want {
-		t.Fatalf("generated report did not save its readable narrative: %v", err)
+	if err != nil || saved == nil || !saved.Exists || !saved.HasDetailedReport {
+		t.Fatalf("generated report did not save its readable narrative: err=%v saved=%+v", err, saved)
+	}
+	if err := validateDeliveryReportTemplate(saved.Content, vector); err != nil {
+		t.Fatalf("saved report broke the delivery template: %v", err)
+	}
+	for _, want := range []string{
+		"漏洞现象：普通账号看到其他部门的目录。",
+		"已确认影响：其他部门的目录名称可见。",
+		"触发位置：文档中心的预览页，日常操作是打开文档预览。",
+		"影响范围与限制：现有记录无法确认响应包含用户列表。",
+		"修复措施：服务端按当前用户权限限制可见目录。",
+	} {
+		if !strings.Contains(saved.Content, want) {
+			t.Fatalf("saved report omitted readable narrative %q: %s", want, saved.Content)
+		}
+	}
+	for _, forbidden := range []string{ledgerNote, "seq 5–11"} {
+		if strings.Contains(saved.Content, forbidden) {
+			t.Fatalf("saved report retained internal note %q: %s", forbidden, saved.Content)
+		}
 	}
 }
 
@@ -489,7 +588,7 @@ CVSS 4.0：%s  评分待复核
 
 ~~~text
 账号权限和利用前提未验证
-└─ 请求结果和业务影响未验证
+└─ GET /test：请求结果和业务影响未验证
 ~~~
 
 ## 测试过程
@@ -500,11 +599,13 @@ CVSS 4.0：%s  评分待复核
 
 ## Burp 复现
 
-以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。
+步骤 1：读取测试资源
+
+目标地址：https://report-fixture.example.test/test
 
 ~~~http
 GET /test HTTP/1.1
-Host: <需从授权账号重新捕获>
+Host: report-fixture.example.test
 ~~~
 
 ## 修复建议

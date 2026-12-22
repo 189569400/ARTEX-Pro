@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/wpsec/ARTEX-local/notify"
 )
@@ -216,46 +217,58 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO NOTHIN
 }
 
 func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTrafficEvidence) error {
+	changed, err := insertFindingTrafficTx(tx, findingID, prepared)
+	if err != nil || !changed {
+		return err
+	}
+	return bumpEvidenceVersionTx(tx, findingID)
+}
+
+func insertFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTrafficEvidence) (bool, error) {
+	if len(prepared) == 0 {
+		return false, nil
+	}
 	var position int
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(position)+1,0) FROM finding_traffic_bindings WHERE finding_id=$1`, findingID).Scan(&position); err != nil {
-		return err
+		return false, err
 	}
 	changed := false
 	for _, item := range prepared {
 		if err := InsertEvidenceSnapshotTx(tx, item.Snapshot); err != nil {
-			return err
+			return false, err
 		}
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
-			return err
+			return false, err
 		}
 		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
 VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
 		if err != nil {
-			return err
+			return false, err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if n > 0 {
 			changed = true
 			position++
 		}
 	}
-	if changed {
-		return bumpEvidenceVersionTx(tx, findingID)
-	}
-	return nil
+	return changed, nil
 }
 
 func bumpEvidenceVersionTx(tx *sql.Tx, findingID int64) error {
+	return invalidateEvidenceCheckTx(tx, findingID, "流量证据已变化，需重新核验")
+}
+
+func invalidateEvidenceCheckTx(tx *sql.Tx, findingID int64, note string) error {
 	_, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1,
-evidence_check_status=$2,evidence_check_note='流量证据已变化，需重新核验' WHERE id=$1`, findingID, EvidenceCheckNotAssessed)
+evidence_check_status=$2,evidence_check_note=$3 WHERE id=$1`, findingID, EvidenceCheckNotAssessed, note)
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec(`UPDATE exploration_nodes SET payload=payload || jsonb_build_object('evidence_check_status',$2::text,'evidence_check_note',$3::text)
-WHERE id=(SELECT node_id FROM findings WHERE id=$1)`, findingID, EvidenceCheckNotAssessed, "流量证据已变化，需重新核验")
+WHERE id=(SELECT node_id FROM findings WHERE id=$1)`, findingID, EvidenceCheckNotAssessed, note)
 	return err
 }
 
@@ -348,40 +361,389 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                         int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker    string
 	Counterevidence, EvidenceCheckStatus, EvidenceCheckNote string
+	VulnFamily, RootCauseKey                                string
 	AssetIDs                                                []int64
 	EvidenceQuotes                                          []FindingEvidenceQuote
+	TargetEndpoint                                          *FindingTargetEndpoint
+	// Candidate provenance. Omitting empty fields preserves legacy submission IDs.
+	EvidenceHintID int64        `json:"evidence_hint_id,omitempty"`
+	UnboundRefs    []TrafficRef `json:"unbound_refs,omitempty"`
 }
 
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
+	Merged    bool            `json:"merged,omitempty"`
 	Traffic   *FindingTraffic `json:"traffic"`
 }
 
-// ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
-// 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
-func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
-	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
+type findingIdentity struct {
+	Key          string `json:"key"`
+	Host         string `json:"host,omitempty"`
+	Port         int    `json:"port,omitempty"`
+	Scheme       string `json:"scheme,omitempty"`
+	VulnFamily   string `json:"vuln_family,omitempty"`
+	RootCauseKey string `json:"root_cause_key,omitempty"`
+}
+
+func normalizeFindingKeyToken(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	var builder strings.Builder
+	lastUnderscore := false
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			builder.WriteRune(r)
+			lastUnderscore = false
+			continue
+		}
+		if !lastUnderscore && builder.Len() > 0 {
+			builder.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	return strings.Trim(builder.String(), "_")
+}
+
+func normalizeFindingVulnFamily(provided, vulnClass, name string) string {
+	if value := normalizeFindingKeyToken(provided); value != "" {
+		switch value {
+		case "unauthorized_access", "unauth", "no_auth", "missing_auth", "缺少认证":
+			return "missing_authentication"
+		case "default_credential", "default_credentials", "weak_credentials", "weak_password", "弱口令":
+			return "default_credentials"
+		case "rce", "code_execution", "command_execution":
+			return "remote_code_execution"
+		case "idor", "access_control":
+			return "broken_access_control"
+		case "info_disclosure":
+			return "information_disclosure"
+		case "path_traversal":
+			return "file_read"
+		default:
+			return value
+		}
+	}
+	text := strings.ToLower(strings.TrimSpace(vulnClass + " " + name))
+	patterns := []struct {
+		family  string
+		needles []string
+	}{
+		{"default_credentials", []string{"默认凭据", "默认口令", "弱口令", "default_cred", "weak_pass", "default_password"}},
+		{"remote_code_execution", []string{"rce", "远程代码执行", "远程命令执行", "代码执行", "命令执行", "script console"}},
+		{"sql_injection", []string{"sql注入", "sqli", "sql injection"}},
+		{"template_injection", []string{"ssti", "模板注入", "template injection"}},
+		{"deserialization", []string{"反序列化", "deserial"}},
+		{"file_read", []string{"任意文件读取", "文件读取", "路径穿越", "file read", "path traversal", "directory traversal"}},
+		{"ssrf", []string{"ssrf", "服务端请求伪造"}},
+		{"xss", []string{"xss", "跨站脚本"}},
+		{"broken_access_control", []string{"idor", "越权"}},
+		{"missing_authentication", []string{"未授权", "unauth", "missing_auth", "anonymous", "无认证", "缺少身份认证"}},
+		{"information_disclosure", []string{"信息泄露", "敏感信息", "info_disclosure", "泄露", "exposure"}},
+	}
+	for _, pattern := range patterns {
+		for _, needle := range pattern.needles {
+			if strings.Contains(text, needle) {
+				return pattern.family
+			}
+		}
+	}
+	return normalizeFindingKeyToken(vulnClass)
+}
+
+func findingIdentityForInput(tx *sql.Tx, endpoint *FindingTargetEndpoint, in RecordFindingInput) (findingIdentity, error) {
+	identity := findingIdentity{
+		VulnFamily:   normalizeFindingVulnFamily(in.VulnFamily, in.VulnClass, in.Name),
+		RootCauseKey: normalizeFindingKeyToken(in.RootCauseKey),
+	}
+	if endpoint == nil || identity.VulnFamily == "" {
+		return identity, nil
+	}
+	var rawURL, domain, ip string
+	err := tx.QueryRow(`SELECT COALESCE(url,''), COALESCE(domain,''), COALESCE(ip,'') FROM assets WHERE id=$1`, endpoint.AssetID).Scan(&rawURL, &domain, &ip)
+	if errors.Is(err, sql.ErrNoRows) {
+		return identity, nil
+	}
+	if err != nil {
+		return identity, err
+	}
+	host := ""
+	if parsed, parseErr := parseHoneypotTargetURL(rawURL); parseErr == nil && parsed.host != "" {
+		host = parsed.host
+	} else if value := normalizeHoneypotTargetHost(domain); value != "" {
+		host = value
+	} else {
+		host = normalizeHoneypotTargetHost(ip)
+	}
+	if host == "" {
+		return identity, nil
+	}
+	identity.Host = host
+	identity.Port = endpoint.Port
+	identity.Scheme = endpoint.Scheme
+	identity.Key = fmt.Sprintf("%s|%d|%s|%s", host, endpoint.Port, endpoint.Scheme, identity.VulnFamily)
+	return identity, nil
+}
+
+func findDuplicateFindingTx(tx *sql.Tx, explorationID int64, identity findingIdentity) (int64, int64, map[string]any, bool, error) {
+	if identity.Key == "" || explorationID <= 0 {
+		return 0, 0, nil, false, nil
+	}
+	rows, err := tx.Query(`
+		SELECT node.id, finding.id, node.payload
+		FROM exploration_nodes node
+		JOIN findings finding ON finding.node_id=node.id AND finding.task_id IS NOT DISTINCT FROM (SELECT id FROM tasks WHERE exploration_id=$1 LIMIT 1)
+		WHERE node.exploration_id=$1 AND node.kind='finding'
+		  AND node.payload->'finding_identity'->>'key'=$2
+		ORDER BY node.id ASC`, explorationID, identity.Key)
+	if err != nil {
+		return 0, 0, nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nodeID, findingID int64
+		var rawPayload []byte
+		if err := rows.Scan(&nodeID, &findingID, &rawPayload); err != nil {
+			return 0, 0, nil, false, err
+		}
+		payload := map[string]any{}
+		decoder := json.NewDecoder(strings.NewReader(string(rawPayload)))
+		decoder.UseNumber()
+		if err := decoder.Decode(&payload); err != nil {
+			return 0, 0, nil, false, err
+		}
+		var existing findingIdentity
+		if rawIdentity, ok := payload["finding_identity"]; ok {
+			encoded, err := json.Marshal(rawIdentity)
+			if err != nil {
+				return 0, 0, nil, false, err
+			}
+			if err := json.Unmarshal(encoded, &existing); err != nil {
+				return 0, 0, nil, false, err
+			}
+		}
+		if existing.RootCauseKey != "" && identity.RootCauseKey != "" && existing.RootCauseKey != identity.RootCauseKey {
+			continue
+		}
+		return nodeID, findingID, payload, true, nil
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, nil, false, err
+	}
+	return 0, 0, nil, false, nil
+}
+
+// Retries must not append the same text or invalidate a reviewed report. Traffic
+// bindings have their own uniqueness constraint and may arrive on a later retry.
+func findingSubmissionID(in RecordFindingInput, identity findingIdentity) (string, error) {
+	in.EvidenceCheckStatus, in.EvidenceCheckNote = "", ""
+	in.VulnFamily, in.RootCauseKey = identity.VulnFamily, identity.RootCauseKey
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func mergeFindingTx(tx *sql.Tx, nodeID, findingID int64, payload map[string]any, in RecordFindingInput, identity findingIdentity, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+	submissionID, err := findingSubmissionID(in, identity)
+	if err != nil {
 		return nil, err
 	}
+	merged := make([]any, 0, 4)
+	if existing, ok := payload["merged_evidence"].([]any); ok {
+		merged = append(merged, existing...)
+	}
+	receipts, _ := payload["merged_evidence_receipts"].(map[string]any)
+	_, recorded := receipts[submissionID]
+	replayed := recorded || payload["submission_id"] == submissionID
+	for _, item := range merged {
+		if entry, ok := item.(map[string]any); ok && entry["submission_id"] == submissionID {
+			replayed = true
+			break
+		}
+	}
+	if replayed {
+		if err := AddFindingTrafficTx(tx, findingID, prepared); err != nil {
+			return nil, err
+		}
+		traffic, err := FindingTrafficTx(tx, findingID)
+		if err != nil {
+			return nil, err
+		}
+		return &RecordedFinding{FindingID: findingID, NodeID: nodeID, Merged: true, Traffic: traffic}, nil
+	}
+	mergedAt := time.Now().UTC().Format(time.RFC3339)
+	if len(merged) < 64 {
+		entry := map[string]any{
+			"submission_id":   submissionID,
+			"worker":          in.Worker,
+			"intent_id":       in.IntentID,
+			"vulnclass":       in.VulnClass,
+			"name":            in.Name,
+			"severity":        in.Severity,
+			"summary":         in.Summary,
+			"evidence":        in.Evidence,
+			"counterevidence": in.Counterevidence,
+			"evidence_quotes": in.EvidenceQuotes,
+			"vuln_family":     identity.VulnFamily,
+			"root_cause_key":  identity.RootCauseKey,
+			"target_endpoint": in.TargetEndpoint,
+			"merged_at":       mergedAt,
+		}
+		merged = append(merged, entry)
+	} else {
+		// The full text is already stored on the finding. After the 64-entry
+		// preview limit, keep provenance and quotes without copying it again.
+		if receipts == nil {
+			receipts = make(map[string]any)
+			payload["merged_evidence_receipts"] = receipts
+		}
+		receipts[submissionID] = map[string]any{
+			"worker":          in.Worker,
+			"intent_id":       in.IntentID,
+			"evidence_quotes": in.EvidenceQuotes,
+			"target_endpoint": in.TargetEndpoint,
+			"merged_at":       mergedAt,
+		}
+	}
+	payload["merged_evidence"] = merged
+	// Rechecks and exports read the formal quote array, not the provenance preview.
+	if len(in.EvidenceQuotes) > 0 {
+		raw, err := json.Marshal(in.EvidenceQuotes)
+		if err != nil {
+			return nil, err
+		}
+		var combined json.RawMessage
+		if err = tx.QueryRow(`UPDATE findings SET evidence_quotes=evidence_quotes || $2::jsonb WHERE id=$1 RETURNING evidence_quotes`, findingID, string(raw)).Scan(&combined); err != nil {
+			return nil, err
+		}
+		payload["evidence_quotes"] = combined
+	}
+	if rawIdentity, ok := payload["finding_identity"]; ok {
+		encoded, err := json.Marshal(rawIdentity)
+		if err != nil {
+			return nil, err
+		}
+		var existingIdentity findingIdentity
+		if err := json.Unmarshal(encoded, &existingIdentity); err != nil {
+			return nil, err
+		}
+		if existingIdentity.RootCauseKey == "" && identity.RootCauseKey != "" {
+			existingIdentity.RootCauseKey = identity.RootCauseKey
+			payload["finding_identity"] = existingIdentity
+		}
+	}
+	related := make([]any, 0, 2)
+	if existing, ok := payload["related_endpoints"].([]any); ok {
+		related = append(related, existing...)
+	}
+	if in.TargetEndpoint != nil {
+		duplicate := false
+		for _, item := range related {
+			if values, ok := item.(map[string]any); ok {
+				if fmt.Sprint(values["asset_id"]) == fmt.Sprint(in.TargetEndpoint.AssetID) &&
+					fmt.Sprint(values["port"]) == fmt.Sprint(in.TargetEndpoint.Port) &&
+					fmt.Sprint(values["scheme"]) == in.TargetEndpoint.Scheme {
+					duplicate = true
+					break
+				}
+			}
+		}
+		if !duplicate && len(related) < 32 {
+			related = append(related, map[string]any{"asset_id": in.TargetEndpoint.AssetID, "port": in.TargetEndpoint.Port, "scheme": in.TargetEndpoint.Scheme})
+		}
+	}
+	if len(related) > 0 {
+		payload["related_endpoints"] = related
+	}
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE exploration_nodes SET payload=$2::jsonb, updated_at=now() WHERE id=$1`, nodeID, string(rawPayload)); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Evidence) != "" {
+		block := fmt.Sprintf("[合并证据 worker=%s intent=%d vuln_family=%s]\n%s", in.Worker, in.IntentID, identity.VulnFamily, in.Evidence)
+		if _, err := tx.Exec(`UPDATE findings SET evidence=CASE WHEN btrim(evidence)='' THEN $2 ELSE evidence || E'\n\n' || $2 END WHERE id=$1`, findingID, block); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(in.Counterevidence) != "" {
+		block := fmt.Sprintf("[合并反证 worker=%s intent=%d]\n%s", in.Worker, in.IntentID, in.Counterevidence)
+		if _, err := tx.Exec(`UPDATE findings SET counterevidence=CASE WHEN btrim(COALESCE(counterevidence,''))='' THEN $2 ELSE counterevidence || E'\n\n' || $2 END WHERE id=$1`, findingID, block); err != nil {
+			return nil, err
+		}
+	}
+	bound, err := insertFindingTrafficTx(tx, findingID, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if bound || strings.TrimSpace(in.Evidence) != "" || strings.TrimSpace(in.Counterevidence) != "" || len(in.EvidenceQuotes) != 0 {
+		if err := invalidateEvidenceCheckTx(tx, findingID, "合并证据已变化，需重新核验"); err != nil {
+			return nil, err
+		}
+	}
+	out := &RecordedFinding{FindingID: findingID, NodeID: nodeID, Merged: true}
+	out.Traffic, err = FindingTrafficTx(tx, findingID)
+	return out, err
+}
+
+func validateFindingInputTx(tx *sql.Tx, in *RecordFindingInput) error {
+	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
+		return err
+	}
+	endpoint, err := normalizeFindingTargetEndpoint(in.TargetEndpoint)
+	if err != nil {
+		return err
+	}
+	if !findingEndpointInAssets(endpoint, in.AssetIDs) {
+		return fmt.Errorf("%w: target_endpoint.asset_id 必须包含在 asset_ids 中", ErrFindingTargetEndpointInvalid)
+	}
+	if avoided, err := findingTargetEndpointAvoided(tx, in.TaskID, endpoint); err != nil {
+		return err
+	} else if avoided {
+		return ErrFindingTargetHoneypotAvoided
+	}
+	// Host-level correlation informs honeypot classification, while only the
+	// endpoint's own containment rule may reject a vulnerability finding.
+	in.TargetEndpoint = endpoint
 	if in.TaskID > 0 {
 		var expID int64
 		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
-			return nil, err
+			return err
 		}
 		if expID != in.ExplorationID {
-			return nil, errors.New("漏洞所属任务与探索记录不匹配")
+			return errors.New("漏洞所属任务与探索记录不匹配")
 		}
 	}
 	if in.IntentID > 0 {
 		var ok bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent')`, in.IntentID, in.ExplorationID).Scan(&ok); err != nil {
-			return nil, err
+			return err
 		}
 		if !ok {
-			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
+			return errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
+	return nil
+}
+
+// ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
+// 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
+func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+	if err := validateFindingInputTx(tx, &in); err != nil {
+		return nil, err
+	}
+	identity, err := findingIdentityForInput(tx, in.TargetEndpoint, in)
+	if err != nil {
+		return nil, err
+	}
+	return recordValidatedFindingTx(ctx, tx, in, prepared, identity)
+}
+
+func recordValidatedFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence, identity findingIdentity) (*RecordedFinding, error) {
 	if in.EvidenceCheckStatus == "" {
 		in.EvidenceCheckStatus = EvidenceCheckNotAssessed
 	}
@@ -392,12 +754,27 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if err != nil {
 		return nil, err
 	}
-	payload, _ := json.Marshal(map[string]any{
+	if nodeID, findingID, existingPayload, duplicate, err := findDuplicateFindingTx(tx, in.ExplorationID, identity); err != nil {
+		return nil, err
+	} else if duplicate {
+		return mergeFindingTx(tx, nodeID, findingID, existingPayload, in, identity, prepared)
+	}
+	payloadMap := map[string]any{
 		"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary,
 		"evidence":        map[string]any{"by": in.Worker, "poc": in.Evidence},
 		"counterevidence": in.Counterevidence, "evidence_quotes": in.EvidenceQuotes,
 		"evidence_check_status": in.EvidenceCheckStatus, "evidence_check_note": in.EvidenceCheckNote,
-	})
+		"target_endpoint": in.TargetEndpoint,
+	}
+	if identity.Key != "" {
+		submissionID, err := findingSubmissionID(in, identity)
+		if err != nil {
+			return nil, err
+		}
+		payloadMap["submission_id"] = submissionID
+		payloadMap["finding_identity"] = identity
+	}
+	payload, _ := json.Marshal(payloadMap)
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -438,8 +815,15 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING id
 		Summary:   in.Summary,
 		AssetIDs:  assets,
 	})
-	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
+	// 首次写入的引用已用同一批快照核验。只有后续绑定变更才需要使旧结论失效。
+	bound, err := insertFindingTrafficTx(tx, out.FindingID, prepared)
+	if err != nil {
 		return nil, err
+	}
+	if bound {
+		if _, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, out.FindingID); err != nil {
+			return nil, err
+		}
 	}
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
@@ -491,7 +875,11 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	return rows.Err()
 }
 
-func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
+func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (int64, error) {
+	return d.SetFindingReportVersionByNodeIDWithReview(ctx, nodeID, report, version, nil)
+}
+
+func (d *DB) SetFindingReportVersionByNodeIDWithReview(ctx context.Context, nodeID int64, report string, version *int64, review *FindingEvidenceReview) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var id int64
 		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); err != nil {
@@ -502,6 +890,18 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		}
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
+		}
+		if suppressed, err := findingTargetHoneypotSuppressed(tx, id); err != nil {
+			return err
+		} else if suppressed {
+			return ErrFindingTargetHoneypotSuppressed
+		}
+		if review != nil {
+			updated, err := review.apply(ctx, tx, id, version)
+			if err != nil {
+				return err
+			}
+			version = &updated
 		}
 		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
 		if err != nil {

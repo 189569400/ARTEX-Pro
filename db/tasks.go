@@ -1,17 +1,21 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
 type Task struct {
 	ID            int64      `json:"id"`
+	WorkspaceKey  string     `json:"-"`
 	Name          string     `json:"name"` // 可选任务名称;空=未命名
 	CategoryID    *int64     `json:"category_id,omitempty"`
 	CategoryName  string     `json:"category_name,omitempty"`
@@ -39,7 +43,9 @@ type Task struct {
 	CreatedAt          time.Time  `json:"created_at"`
 	CompletedAt        *time.Time `json:"completed_at,omitempty"` // 进入终态(done/failed/timeout)的时刻;非终态为 nil
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。
-	TimeoutSeconds int        `json:"timeout_seconds"`        // 0=不限时
+	TimeoutSeconds int        `json:"timeout_seconds"` // 0=不限时
+	TokenLimit     int64      `json:"token_limit"`     // 0=不限 Token
+	TokenPauseKind string     `json:"token_pause_kind,omitempty"`
 	FirstRunAt     *time.Time `json:"first_run_at,omitempty"` // 首次真正开始运行的时刻(非 created_at);nil=尚未运行
 	DeadlineAt     *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds;nil=不限或未运行
 	// planner 心跳触发间隔(秒)：距上轮 plan 结束/任务开始满该值且期间无触发 → 触发一轮。
@@ -49,9 +55,10 @@ type Task struct {
 	// 覆盖度、不自动累积 task_scope(source=auto)、不给 agent 开放 add_task_scope/
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
-	CoverageEnabled   bool           `json:"coverage_enabled"`
-	RunWindow         *TaskRunWindow `json:"run_window,omitempty"`
-	RunWindowRevision int64          `json:"run_window_revision"`
+	CoverageEnabled     bool           `json:"coverage_enabled"`
+	AntiHoneypotEnabled bool           `json:"anti_honeypot_enabled"`
+	RunWindow           *TaskRunWindow `json:"run_window,omitempty"`
+	RunWindowRevision   int64          `json:"run_window_revision"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -74,8 +81,10 @@ type TaskDeletePreparation struct {
 // IsTerminal reports whether a task status is a terminal (finished) state.
 // 单一真源，替换散落各处的 done/failed 硬编码判定。
 func IsTerminal(status string) bool {
-	return status == "done" || status == "failed" || status == "timeout"
+	return status == "done" || status == "failed" || status == "timeout" || status == "stopped"
 }
+
+func IsTaskStopState(status string) bool { return status == "stopping" || status == "stopped" }
 
 // CreateTask creates an exploration + task in one transaction and returns the task.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时); deadline_at is
@@ -146,19 +155,29 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // TaskCreateOptions contains the task data that must be committed atomically
 // with the task/exploration row.
 type TaskCreateOptions struct {
+	// HTTP and orchestration tasks must establish a scope before execution.
+	RequirePortExtraction bool
+
 	Name                 string // 可选任务名称;空=未命名
 	CategoryID           *int64
 	SourceTaskIDs        []int64
 	CompanyIDs           []int64
 	LLMProfileIDs        []int64
 	TimeoutSeconds       int
+	TokenLimit           int64
 	PlanHeartbeatSeconds int
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
 	// 路径(编排 spawn、老 API)沿用原行为。仅 web 创建任务时可显式传 false 关闭。
 	CoverageEnabled *bool
+	// AntiHoneypotEnabled captures the system default when no task override was
+	// selected. The override pointer distinguishes an explicit opt-out from an
+	// older caller that still relies on the system default.
+	AntiHoneypotEnabled         bool
+	AntiHoneypotEnabledOverride *bool
 	// A nil provider list retains the behavior of tasks created before per-task selection.
 	CyberspaceProviderIDs []string
-	// CyberspaceAuthorizationConfirmed records the create-time acknowledgement.
+	// CyberspaceAuthorizationConfirmed asks the storage layer to persist the
+	// control-plane-derived creation-time snapshot.
 	CyberspaceAuthorizationConfirmed bool
 	CyberspaceAuthorizationScopes    []string
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
@@ -169,6 +188,9 @@ type TaskCreateOptions struct {
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
 // and the ordered task LLM chain in one transaction.
 func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOptions) (*Task, error) {
+	if opts.AntiHoneypotEnabledOverride != nil {
+		opts.AntiHoneypotEnabled = *opts.AntiHoneypotEnabledOverride
+	}
 	window, err := ValidateTaskRunWindow(opts.RunWindow)
 	if err != nil {
 		return nil, err
@@ -208,6 +230,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
 	}
+	if opts.TokenLimit < 0 {
+		return nil, fmt.Errorf("task token limit must be non-negative")
+	}
+	workspaceKey := uuid.NewString()
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
 	var categoryName string
@@ -227,21 +253,26 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		id := opts.LLMProfileIDs[0]
 		active = &id
 	}
+	portScope := `{"state":"none","allow":[],"deny":[]}`
+	if opts.RequirePortExtraction {
+		portScope = `{"state":"pending"}`
+	}
 	t := &Task{
-		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
+		WorkspaceKey: workspaceKey,
+		Name:         opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
 		Description: description, Goal: goal, ExplorationID: expID,
 		LLMProfileID: active, ActiveLLMProfileID: active,
 		LLMProfileIDs:  append([]int64(nil), opts.LLMProfileIDs...),
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
-		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
-		RunWindow:       window,
+		TimeoutSeconds: opts.TimeoutSeconds, TokenLimit: opts.TokenLimit, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
+		CoverageEnabled: coverageEnabled, AntiHoneypotEnabled: opts.AntiHoneypotEnabled,
+		RunWindow: window,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, cyberspace_provider_ids)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10::text[])
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.CyberspaceProviderIDs).
+	INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, token_limit, plan_heartbeat_seconds, coverage_enabled, anti_honeypot_enabled, cyberspace_provider_ids, workspace_key, port_scope)
+	VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12::text[],$13,$14::jsonb)
+	RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.TokenLimit, opts.PlanHeartbeatSeconds, coverageEnabled, opts.AntiHoneypotEnabled, opts.CyberspaceProviderIDs, workspaceKey, portScope).
 		Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -297,7 +328,7 @@ func insertTaskCyberspaceAuthorizationScopes(tx *sql.Tx, d *DB, taskID int64, in
 		if err != nil {
 			return fmt.Errorf("红队专项授权范围无效：%w", err)
 		}
-		scope := TaskScope{TaskID: taskID, Source: "manual", Reason: cyberspaceAuthorizationReason}
+		scope := TaskScope{TaskID: taskID, Source: "cyberspace", Reason: cyberspaceAuthorizationReason}
 		var authorizationKind, authorizationDomain, authorizationNet string
 		switch parsed.Kind {
 		case "domain":
@@ -423,14 +454,14 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 	return nil
 }
 
-const taskCols = `id, COALESCE(name,''), category_id,
+const taskCols = `id, COALESCE(workspace_key,''), COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, run_window, run_window_revision`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(anti_honeypot_enabled,false), first_run_at, deadline_at, run_window, run_window_revision, COALESCE(token_limit,0), token_pause_kind`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var window []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &window, &t.RunWindowRevision); err != nil {
+	if err := sc.Scan(&t.ID, &t.WorkspaceKey, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.AntiHoneypotEnabled, &t.FirstRunAt, &t.DeadlineAt, &window, &t.RunWindowRevision, &t.TokenLimit, &t.TokenPauseKind); err != nil {
 		return nil, err
 	}
 	var err error
@@ -519,7 +550,7 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 
 // SetPaused persists a task's paused flag.
 func (d *DB) SetPaused(id int64, paused bool) error {
-	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
+	_, err := d.Exec(`UPDATE tasks SET paused=$1, token_pause_kind=CASE WHEN $1 THEN token_pause_kind ELSE '' END WHERE id=$2`, paused, id)
 	return err
 }
 
@@ -568,26 +599,52 @@ func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+       completed_at = CASE WHEN $1 IN ('done','failed','timeout','stopped') THEN COALESCE(completed_at, now()) ELSE NULL END
  WHERE id = $2`, status, id)
 	return err
 }
 
 // SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
 // terminal, so a completed↔timeout race resolves to the first writer (won=true).
-// Returns won=false (no error) when another terminal status already stuck — the
-// caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
+// A pending review also blocks done. A deadline may still settle as timeout.
+// Non-terminal transitions and re-runs use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
-	res, err := d.Exec(`
-UPDATE tasks
-   SET status = $1,
-       completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
+	tx, err := d.Begin()
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	defer tx.Rollback()
+	// Serialize with a late submission. Read pending in a fresh statement after
+	// acquiring the task row, even if the submitter committed while we waited.
+	if status == "done" {
+		var expID int64
+		if err := tx.QueryRow("SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE", id).Scan(&expID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		var pending bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM finding_candidates WHERE exploration_id=$1 AND status='pending')", expID).Scan(&pending); err != nil {
+			return false, err
+		}
+		if pending {
+			return false, nil
+		}
+	}
+	res, err := tx.Exec(`
+UPDATE tasks
+   SET status = $1,
+       completed_at = COALESCE(completed_at, now())
+ WHERE id = $2 AND status NOT IN ('done','failed','timeout','stopping','stopped')`, status, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, tx.Commit()
 }
 
 // StampFirstRun records a task's first-real-run moment and computes its absolute
@@ -738,4 +795,18 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// RaisePausedTaskTokenLimit 以旧上限作为版本，避免过期页面覆盖另一窗口确认的额度。
+func (d *DB) RaisePausedTaskTokenLimit(ctx context.Context, taskID, expected, limit int64) (bool, error) {
+	result, err := d.ExecContext(ctx, `UPDATE tasks SET token_limit=$3,
+		token_pause_kind=CASE WHEN token_pause_kind='token_limit_reached' THEN '' ELSE token_pause_kind END
+		WHERE id=$1 AND deleted_at IS NULL AND paused=true AND token_limit=$2
+		  AND token_limit > 0 AND token_limit < $3
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')`, taskID, expected, limit)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }

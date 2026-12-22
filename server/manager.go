@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -28,7 +29,11 @@ import (
 // sharing the process-wide asset store. ID is the PG task id as a string; ExpID
 // is the exploration the task owns.
 type Task struct {
+	// A delayed terminal cleanup must finish before admission can revive this task.
+	runnerReleaseMu sync.Mutex
+
 	ID           string `json:"id"`
+	WorkspaceKey string `json:"-"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // 可选任务名称;空=未命名
 	CategoryID   *int64 `json:"category_id,omitempty"`
@@ -39,6 +44,7 @@ type Task struct {
 	CreatedAt    int64  `json:"created_at"`
 	CompletedAt  int64  `json:"completed_at,omitempty"` // 进入终态的 unix 秒;0=未完成
 	Paused       bool   `json:"paused"`
+	SandboxError string `json:"sandbox_lifecycle_error,omitempty"`
 	Queued       bool   `json:"queued"` // 因并发上限被挂起、等待空位自动启动;true=尚未开跑
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
@@ -57,16 +63,22 @@ type Task struct {
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
+	TokenLimit           int64                  `json:"token_limit"`
+	TokenPauseKind       string                 `json:"token_pause_kind,omitempty"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 兼容字段：蜜罐识别与规避策略快照(创建时定)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
+	portScopeMu          sync.Mutex
 	lifecycleMu          sync.RWMutex
+	startupPauseFailedAt time.Time
 	llmMu                sync.RWMutex
 	runWindowMu          sync.RWMutex
+	integrityInProgress  atomic.Int32
 	runWindow            taskRunWindowState
 	cancelFinalPlanner   context.CancelCauseFunc
 
@@ -82,10 +94,16 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
+	startupPauseFailedAt time.Time
+
+	TokenPauseKind string
+	TokenLimit     int64
+
 	Name          string
 	PinnedAt      int64
 	Status        string
 	Paused        bool
+	SandboxError  string
 	Queued        bool
 	QueuedAt      int64
 	QueueMode     string
@@ -109,10 +127,16 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
+		startupPauseFailedAt: t.startupPauseFailedAt,
+
+		TokenPauseKind: t.TokenPauseKind,
+		TokenLimit:     t.TokenLimit,
+
 		Name:          t.Name,
 		PinnedAt:      t.PinnedAt,
 		Status:        t.Status,
 		Paused:        t.Paused,
+		SandboxError:  t.SandboxError,
 		Queued:        t.Queued,
 		QueuedAt:      t.QueuedAt,
 		QueueMode:     t.QueueMode,
@@ -133,10 +157,14 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.lifecycleMu.Lock()
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
+	t.TokenPauseKind = state.TokenPauseKind
+	t.TokenLimit = state.TokenLimit
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
 	t.Paused = state.Paused
+	t.SandboxError = state.SandboxError
+	t.startupPauseFailedAt = state.startupPauseFailedAt
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode
@@ -220,12 +248,14 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	dir          string
+	workspaceDir string
+	pg           *pgdb.DB
+	newDatabase  bool
+	assets       *pgdb.AssetStore
+	traffic      *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrich       *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor  *intercept.Interceptor // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	serverMu  sync.Mutex
@@ -280,10 +310,10 @@ const (
 	// 任务并发上限:开关 + 上限数。默认关闭;开启后默认上限 5(见 defaultConcurrencyLimit)。
 	settingConcurrencyOn    = "task_concurrency_enabled"
 	settingConcurrencyLimit = "task_concurrency_limit"
-	// 实验功能:noa 模型驱动上下文压缩(norma v0.4.0)。默认关闭——开启后平台接入的四类
-	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
-	// 每 run 读一次,切换只影响之后启动的 run。
+	// 每次运行开始时读取，切换压缩方式无需重建 Agent。
 	settingNoaCompaction = "noa_compaction"
+	// 存储键沿用旧名，产品语义为“蜜罐识别与规避”；创建后保存到 tasks，不能在运行中切换。
+	settingAntiHoneypotEnabled = "anti_honeypot_enabled"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -363,12 +393,16 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	workspaceDir := filepath.Join(dir, "workspace")
+	if err := ensureWorkspaceRoot(workspaceDir); err != nil {
+		return nil, fmt.Errorf("create user workspace: %w", err)
+	}
 	dsn, source, err := pgdb.DSN()
 	if err != nil {
 		return nil, err
 	}
 	log.Printf("[pg] 数据库配置来源: %s", source)
-	pg, err := pgdb.Open(dsn)
+	pg, newDatabase, err := pgdb.OpenWithInitStatus(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +416,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, workspaceDir: workspaceDir, pg: pg, newDatabase: newDatabase, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -502,17 +536,31 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	return nil
 }
 
-// NoaCompactionEnabled reports whether the experimental noa context-compression
-// mechanism is on (默认关；settings.noa_compaction). Read per agent run via the
-// injected resolver, so a toggle takes effect on the next run without rebuild.
+// NoaCompactionEnabled defaults to on only for an absent key. A read failure
+// must not override an operator's opt-out and start archiving conversations.
 func (m *Manager) NoaCompactionEnabled() bool {
-	return m.pg.GetBool(settingNoaCompaction, false)
+	value, found, err := m.pg.GetSetting(settingNoaCompaction)
+	if err != nil {
+		log.Print("[noa] 无法读取压缩设置，使用内置压缩")
+		return false
+	}
+	return !found || value == "true" || value == "1"
 }
 
 // SetNoaCompaction persists the noa toggle. Effective on the next agent run —
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// 只有明确关闭才允许新任务默认不隔离。缺失、损坏或不可读的设置不能降低隔离要求。
+func (m *Manager) AntiHoneypotEnabled() bool {
+	value, found, err := m.pg.GetSetting(settingAntiHoneypotEnabled)
+	if err != nil {
+		log.Print("[sandbox] 无法读取隔离设置，新任务默认要求专用 Runner")
+		return true
+	}
+	return !found || (value != "false" && value != "0")
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；
@@ -747,6 +795,13 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+func (m *Manager) workspaceRoot() string {
+	if m.workspaceDir != "" {
+		return m.workspaceDir
+	}
+	return filepath.Join(m.dir, "workspace")
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -859,7 +914,7 @@ func (m *Manager) unregisterServer(s *Server) {
 	m.serverMu.Unlock()
 }
 
-// isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
+// isTerminalStatus reports whether a task has finished or been stopped.
 // Package-local shim over db.IsTerminal so all server files share one definition.
 func isTerminalStatus(status string) bool { return pgdb.IsTerminal(status) }
 
@@ -881,8 +936,9 @@ func unixNanoOrZero(t *time.Time) int64 {
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
-		Name:       pt.Name,
-		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
+		WorkspaceKey: pt.WorkspaceKey,
+		Name:         pt.Name,
+		CategoryID:   cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
@@ -894,9 +950,10 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		runWindow:       newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		TokenLimit: pt.TokenLimit, TokenPauseKind: pt.TokenPauseKind,
+		CoverageEnabled: pt.CoverageEnabled, AntiHoneypotEnabled: pt.AntiHoneypotEnabled,
+		runWindow:  newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
+		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }
@@ -940,9 +997,29 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 }
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	return m.createTaskWithOptions(description, goal, opts, nil)
+}
+
+func (m *Manager) createTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions, checkRunner func() error) (*Task, error) {
 	// Keep the nil list for tasks saved before explicit provider selection was introduced.
 	if opts.CyberspaceProviderIDs == nil {
 		opts.CyberspaceProviderIDs = []string{}
+	}
+	// Capture the task selection so later global setting changes never mutate an
+	// in-progress task's execution boundary or invalidate collected evidence.
+	if opts.AntiHoneypotEnabledOverride != nil {
+		if *opts.AntiHoneypotEnabledOverride && !m.AntiHoneypotEnabled() {
+			return nil, errAntiHoneypotDisabled
+		}
+		opts.AntiHoneypotEnabled = *opts.AntiHoneypotEnabledOverride
+	} else {
+		opts.AntiHoneypotEnabled = m.AntiHoneypotEnabled()
+	}
+	// 对即将落库的同一份快照校验，避免检查之后再读取一次已变化的全局设置。
+	if opts.AntiHoneypotEnabled && checkRunner != nil {
+		if err := checkRunner(); err != nil {
+			return nil, err
+		}
 	}
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
@@ -1187,6 +1264,9 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = paused
+			if !paused {
+				state.TokenPauseKind = ""
+			}
 		})
 	}
 	m.mu.Unlock()
@@ -1201,7 +1281,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // preservePosition applies only when the row is already queued. A repeated
 // admission keeps its FIFO timestamp; a task that was explicitly paused and is
 // now re-queued receives a fresh tail position.
-func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition, allowPausedResume bool) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1224,7 +1304,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
 	    END,
-	    paused=false,
+	    paused=false, token_pause_kind='',
 	    queued=$3,
 	    queued_at=CASE
 	        WHEN NOT $3 THEN NULL
@@ -1244,8 +1324,9 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
 	        ELSE deadline_at
 	    END
-	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
+	WHERE id=$1 AND deleted_at IS NULL AND status=$6 AND status NOT IN ('stopping','stopped')
+	  AND ($7 OR NOT paused OR (NOT anti_honeypot_enabled AND token_pause_kind <> 'token_usage_unavailable'))
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, allowPausedResume).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
@@ -1259,6 +1340,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
 			state.Paused = false
+			state.TokenPauseKind = ""
 			state.Queued = queued
 			state.QueueMode = committedMode
 			state.QueuedAt = 0
@@ -1288,6 +1370,10 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // bootstrap task still performs goal decomposition, but the next enqueue receives
 // a new queued_at timestamp and therefore moves to the FIFO tail.
 func (m *Manager) ApplyTaskPause(id string) error {
+	return m.applyTaskPause(context.Background(), id, false)
+}
+
+func (m *Manager) applyTaskPause(ctx context.Context, id string, allowAlreadyPaused bool) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1295,11 +1381,11 @@ func (m *Manager) ApplyTaskPause(id string) error {
 		return err
 	}
 	var mode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(ctx, `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
-		WHERE id=$1 AND deleted_at IS NULL AND paused=false
-		  AND status NOT IN ('done','failed','timeout')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
+		WHERE id=$1 AND deleted_at IS NULL AND ($2 OR NOT paused)
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
+		RETURNING COALESCE(queue_mode,'')`, n, allowAlreadyPaused).Scan(&mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}
@@ -1338,6 +1424,34 @@ func (m *Manager) ApplyTaskLLMPause(ctx context.Context, id, errorKind string) (
 			state.Paused = true
 			state.Queued = false
 			state.QueuedAt = 0
+			state.QueueMode = mode
+		})
+	}
+	m.mu.Unlock()
+	return true, nil
+}
+
+// ApplyTaskTokenLimitPause persists a token-budget pause and mirrors the
+// committed lifecycle transition onto the in-memory task handle.
+func (m *Manager) ApplyTaskTokenLimitPause(ctx context.Context, id string, used, limit int64, errorKind string) (bool, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	return m.applyTaskTokenLimitPauseLocked(ctx, id, used, limit, errorKind)
+}
+
+func (m *Manager) applyTaskTokenLimitPauseLocked(ctx context.Context, id string, used, limit int64, errorKind string) (bool, error) {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	mode, changed, err := m.pg.PauseTaskForTokenLimit(ctx, n, used, limit, errorKind)
+	if err != nil || !changed {
+		return changed, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			markTaskTokenPaused(state, errorKind)
 			state.QueueMode = mode
 		})
 	}
@@ -1459,7 +1573,7 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
-// won status on the live handle. won=false means another terminal already stuck.
+// won status on the live handle. Pending candidates can also block done.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -1489,6 +1603,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 func (m *Manager) SetTaskStatus(id, status string) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
+	if current, ok := m.Task(id); ok && pgdb.IsTaskStopState(current.lifecycleSnapshot().Status) {
+		return fmt.Errorf("task %s is stopping or stopped", id)
+	}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1521,6 +1638,10 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 // staged while PostgreSQL excludes asset/anchor writers. Both are restored on a
 // database failure and purged only after its commit.
 func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+	return m.deleteTask(id, opts, nil)
+}
+
+func (m *Manager) deleteTask(id string, opts DeleteTaskOptions, beforeDelete func(*pgdb.Task) error) (DeleteTaskResult, error) {
 	result := DeleteTaskResult{Deleted: id}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
@@ -1537,11 +1658,20 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *managedFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, registered.WorkspaceKey)
 		if err != nil {
 			return result, err
 		}
 		result.FilesDeleted = fileStage.deleted
+	}
+	// 控制器调用可能超时，须在 PostgreSQL 加锁前完成，并保留恢复暂存文件的机会。
+	if beforeDelete != nil {
+		if err := beforeDelete(registered); err != nil {
+			if restoreErr := fileStage.rollback(); restoreErr != nil {
+				return result, errors.Join(err, errTaskDeleteRestore, restoreErr)
+			}
+			return result, err
+		}
 	}
 
 	var trafficStage *traffic.HostDeleteStage
@@ -1592,6 +1722,8 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	}
 	return result, nil
 }
+
+var errTaskDeleteRestore = errors.New("删除已取消，暂存文件恢复失败，请先检查任务工作目录")
 
 // taskDeleteCommittedError means PostgreSQL deletion succeeded but purging one
 // of the recoverable staging directories failed. The task must stay deleted.
@@ -1659,10 +1791,14 @@ type managedFileDeleteStage struct {
 // stageTaskFiles atomically renames the task workspace, transcripts and noa
 // sidecars to a same-filesystem staging directory. The trailing dash in the
 // session prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*managedFileDeleteStage, error) {
+func stageTaskFiles(dataDir, taskID string, explorationID int64, workspaceKeys ...string) (*managedFileDeleteStage, error) {
 	var targets []string
 	prefix := fmt.Sprintf("exp%d-", explorationID)
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	workspaceKey := ""
+	if len(workspaceKeys) > 0 {
+		workspaceKey = workspaceKeys[0]
+	}
+	taskDir := taskWorkspaceDir(dataDir, taskID, workspaceKey)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, taskDir)
 	} else if !os.IsNotExist(err) {
@@ -1703,17 +1839,25 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*managedFileDe
 
 // stageConversationFiles collects only paths derived from the numeric conversation
 // id, so deleting one thread cannot match another thread with a similar prefix.
-func stageConversationFiles(dataDir string, conversationID int64) (*managedFileDeleteStage, error) {
+func stageConversationFiles(dataDir string, conversationID int64, workspaceDirs ...string) (*managedFileDeleteStage, error) {
 	if conversationID <= 0 {
 		return nil, errors.New("conversation id must be positive")
 	}
+	workspaceDir := dataDir
+	if len(workspaceDirs) > 0 && workspaceDirs[0] != "" {
+		workspaceDir = workspaceDirs[0]
+	}
 	sessionID := fmt.Sprintf("conv-%d", conversationID)
+	sessionPaths := []string{filepath.Join(dataDir, "sessions", sessionID)}
+	if workspaceDir != dataDir {
+		sessionPaths = append(sessionPaths, filepath.Join(workspaceDir, "sessions", sessionID))
+	}
 	paths := []string{
 		filepath.Join(dataDir, "transcripts", sessionID+".jsonl"),
 		filepath.Join(dataDir, "transcripts", sessionID),
-		filepath.Join(dataDir, "sessions", sessionID),
 		filepath.Join(dataDir, "noa", "chat-"+sessionID),
 	}
+	paths = append(paths, sessionPaths...)
 	targets := make([]string, 0, len(paths))
 	for _, path := range paths {
 		if _, err := os.Lstat(path); err == nil {
@@ -1891,11 +2035,28 @@ func (t *Task) NotifyDone(intentID int64) {
 	t.Notify()
 }
 
-// NotifyFinding records that a worker reported a finding on intentID (summary),
-// then wakes the planner — so the round spells out which intent found what.
+// Candidate bursts only need one wake. The authoritative queue survives restarts.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
+	kind := "finding"
+	if strings.HasPrefix(summary, agent.CandidateNoticePrefix) {
+		t.trigMu.Lock()
+		for i := range t.pendingTriggers {
+			if t.pendingTriggers[i].Kind == "finding_candidate" {
+				t.pendingTriggers[i].CandidateCount++
+				t.trigMu.Unlock()
+				return
+			}
+		}
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding_candidate", CandidateCount: 1, IntentID: intentID})
+		t.trigMu.Unlock()
+		t.Notify()
+		return
+	}
+	if strings.HasPrefix(summary, agent.DuplicateFindingNoticePrefix) {
+		kind = "finding_duplicate"
+	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: kind, IntentID: intentID, Detail: summary})
 	t.trigMu.Unlock()
 	t.Notify()
 }

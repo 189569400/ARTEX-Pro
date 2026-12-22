@@ -21,8 +21,10 @@ import {
   ArrowDownIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
+  BoxIcon,
   ChevronRightIcon,
   EyeIcon,
+  FilePenLineIcon,
   FolderInputIcon,
   GripVerticalIcon,
   Loader2Icon,
@@ -35,8 +37,9 @@ import {
   PlusIcon,
   SaveIcon,
   SearchIcon,
+  ShieldIcon,
   SlidersHorizontalIcon,
-  StarIcon,
+  SquareIcon,
   TagsIcon,
   Trash2Icon,
   Undo2Icon,
@@ -47,6 +50,7 @@ import { toast } from "sonner";
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskControlDialog } from "@/components/task-control-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { defaultRunWindow, TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
 import { TaskTemplateControls } from "@/components/task-template-controls";
@@ -122,6 +126,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { tokensFromMillions } from "@/lib/token-limit";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -235,6 +240,9 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
   { value: "queued", label: "排队中" },
   { value: "running", label: "运行中" },
   { value: "paused", label: "已暂停" },
+  { value: "sandbox_lifecycle_error", label: "沙箱状态异常" },
+  { value: "stopping", label: "停止中" },
+  { value: "stopped", label: "已停止" },
   { value: "done", label: "已完成" },
   { value: "failed", label: "失败" },
   { value: "timeout", label: "已超时" },
@@ -248,9 +256,10 @@ const UNCATEGORIZED_VALUE = "uncategorized";
 // (done/failed/timeout 为终态);paused 才可继续。行内按钮与批量控制共用此判断,
 // 两边不会出现一个可点、另一个不可点的分歧。
 const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
-const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout"]);
+const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout", "stopped"]);
 
 function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
+  if (status === "sandbox_lifecycle_error") return "pause";
   if (status === "paused") return "resume";
   if (PAUSABLE_STATUSES.has(status)) return "pause";
   return null;
@@ -304,6 +313,20 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
   return -compareTaskIDs(left.id, right.id);
 }
 
+// 隔离开关只表示配置。旧接口可能只返回运行或冻结标记。
+function taskOccupiesSandbox(task: Task) {
+  if (task.runner_exists !== undefined) return task.runner_exists;
+  return !task.runner_released && (task.runner_active === true || task.runner_paused === true);
+}
+
+function taskSandboxState(task: Task) {
+  if (task.runner_release_pending) return taskOccupiesSandbox(task) ? "releasing" : "unconfirmed";
+  if (!taskOccupiesSandbox(task)) return null;
+  if (task.runner_paused) return "frozen";
+  if (task.runner_active) return "active";
+  return "unknown";
+}
+
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
@@ -312,6 +335,7 @@ export default function TasksPage() {
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [sandboxOnly, setSandboxOnly] = React.useState(false);
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
@@ -358,6 +382,7 @@ export default function TasksPage() {
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
+      if (sandboxOnly && !taskOccupiesSandbox(t)) return false;
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
@@ -375,7 +400,7 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [tasks, query, statusFilter, categoryFilter, sandboxOnly]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
   const ordered = React.useMemo(() => {
@@ -393,10 +418,10 @@ export default function TasksPage() {
   );
 
   // reset to page 1 whenever filters or ordering change
-  // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: filters and ordering intentionally reset pagination.
   React.useEffect(() => {
     setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
+  }, [query, statusFilter, categoryFilter, sandboxOnly, sortField, sortDirection]);
 
   const paginated = React.useMemo(
     () => ordered.slice((page - 1) * pageSize, page * pageSize),
@@ -459,7 +484,7 @@ export default function TasksPage() {
     api
       .tasks()
       .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+        const next = r.tasks;
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
@@ -549,16 +574,36 @@ export default function TasksPage() {
   // 「先勾选再点批量」。清空 lastRef 让下一次轮询即使负载相同也照单接收,否则状态
   // 回写会被去重挡掉、按钮看起来没反应。
   const controlTask = React.useCallback(
-    async (id: string, action: "pause" | "resume") => {
+    async (id: string, action: "pause" | "resume" | "stop") => {
+      const label = { pause: "暂停", resume: "继续", stop: "停止" }[action];
       try {
         const result = await api.controlTask(id, action);
-        toast.success(
-          action === "pause" ? `任务 #${id} 已暂停` : `任务 #${id} 已继续${result.queued ? "，已进入队列" : ""}`,
-        );
+        toast.success(`任务 #${id} 已${label}${result.queued ? "，已进入队列" : ""}`);
       } catch (e) {
-        toast.error(`${action === "pause" ? "暂停" : "继续"}失败：${(e as Error).message}`);
+        toast.error(`${label}失败：${(e as Error).message}`);
       } finally {
         // 无论成败都刷新:失败多半是状态已变化,重新拉取才能让按钮回到正确形态。
+        lastRef.current = "";
+        load();
+      }
+    },
+    [load],
+  );
+
+  const writeTaskReports = React.useCallback(
+    async (task: Task) => {
+      try {
+        const result = await api.writeTaskReports(task.id);
+        if (result.started > 0) {
+          toast.success(`任务 #${task.id} 已开始撰写 ${result.started} 份报告`);
+        } else if (result.queued > 0) {
+          toast.info(`任务 #${task.id} 的报告恢复已在等待执行`);
+        } else {
+          toast.info(`任务 #${task.id} 没有需要补写的报告`);
+        }
+      } catch (error) {
+        toast.error(`撰写报告失败：${(error as Error).message}`);
+      } finally {
         lastRef.current = "";
         load();
       }
@@ -787,7 +832,7 @@ export default function TasksPage() {
       </TabsList>
       <TabsContent value="current">
         <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
+          <CardContent className="@container flex flex-col gap-4 px-0 pt-6">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
               <div className="relative w-full sm:max-w-xs">
                 <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
@@ -839,6 +884,16 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              <Button
+                type="button"
+                variant={sandboxOnly ? "default" : "outline"}
+                aria-pressed={sandboxOnly}
+                title="仅显示仍占用沙箱的任务，包含已冻结的容器"
+                onClick={() => setSandboxOnly((current) => !current)}
+              >
+                <BoxIcon aria-hidden="true" />
+                占用沙箱
+              </Button>
               <span className="text-muted-foreground text-xs tabular-nums">
                 {filtered.length}/{tasks.length} 条
               </span>
@@ -849,19 +904,21 @@ export default function TasksPage() {
                     取消选择
                   </Button>
                   {pausableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() => void controlSelectedTasks("pause", pausableTaskIDs)}
-                    >
-                      {batchControlling === "pause" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PauseIcon data-icon="inline-start" />
-                      )}
-                      暂停 {pausableTaskIDs.length}
-                    </Button>
+                    <TaskControlDialog
+                      action="pause"
+                      count={pausableTaskIDs.length}
+                      onConfirm={() => void controlSelectedTasks("pause", pausableTaskIDs)}
+                      trigger={
+                        <Button size="sm" variant="outline" disabled={batchControlling !== null}>
+                          {batchControlling === "pause" ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <PauseIcon data-icon="inline-start" />
+                          )}
+                          暂停 {pausableTaskIDs.length}
+                        </Button>
+                      }
+                    />
                   )}
                   {resumableTaskIDs.length > 0 && (
                     <Button
@@ -973,7 +1030,7 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="sticky right-0 z-10 w-[13rem] min-w-[13rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="sticky right-0 z-10 w-[15rem] min-w-[15rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
                       操作
                     </TableHead>
                   </TableRow>
@@ -988,6 +1045,7 @@ export default function TasksPage() {
                       nowSec={task.status === "running" ? nowSec : 0}
                       onDelete={deleteTask}
                       onControl={controlTask}
+                      onWriteReports={writeTaskReports}
                       onRename={renameTask}
                       onTogglePinned={toggleTaskPinned}
                       onArchive={queueTaskArchive}
@@ -1154,6 +1212,51 @@ function ConcurrencySettingsDialog() {
   );
 }
 
+const SANDBOX_BADGES = {
+  releasing: {
+    label: "沙箱待释放",
+    hint: "任务已结束，仍检测到沙箱容器，系统将重试释放",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+  unconfirmed: {
+    label: "释放待确认",
+    hint: "任务已结束，尚未确认释放。没有容器存活证据时不计入占用数量",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+  active: {
+    label: "沙箱运行中",
+    hint: "任务沙箱容器正在运行",
+    color: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  },
+  frozen: {
+    label: "沙箱已冻结",
+    hint: "任务沙箱容器仍保留，进程已冻结",
+    color: "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  },
+  unknown: {
+    label: "沙箱待确认",
+    hint: "任务沙箱容器仍存在，运行或冻结状态暂未确认",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+};
+
+function TaskSandboxBadge({ task }: { task: Task }) {
+  const state = taskSandboxState(task);
+  if (!state) return null;
+  const badge = SANDBOX_BADGES[state];
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge variant="outline" className={cn("h-auto rounded-md px-1.5", badge.color)}>
+          <BoxIcon aria-hidden="true" />
+          {badge.label}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent>{badge.hint}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 // TaskRow renders one row of the task table. Memoized so the per-second 运行时长 tick and
 // the POLL_MS list refresh only re-render the rows whose data actually moved — a table page
 // is 20 rows × (StatusBadge + Link + a Radix AlertDialog tree), far too heavy to rebuild
@@ -1163,6 +1266,7 @@ const TaskRow = React.memo(function TaskRow({
   nowSec,
   onDelete,
   onControl,
+  onWriteReports,
   onRename,
   onTogglePinned,
   onArchive,
@@ -1172,7 +1276,8 @@ const TaskRow = React.memo(function TaskRow({
   task: Task;
   nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
-  onControl: (id: string, action: "pause" | "resume") => Promise<void>;
+  onControl: (id: string, action: "pause" | "resume" | "stop") => Promise<void>;
+  onWriteReports: (task: Task) => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
   onArchive: (task: Task) => Promise<void>;
@@ -1192,13 +1297,24 @@ const TaskRow = React.memo(function TaskRow({
         <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
       <TableCell className="font-medium">
-        <div className="flex max-w-xs items-center gap-2">
+        <div className="flex @5xl:max-w-48 @6xl:max-w-56 @7xl:max-w-xs max-w-40 items-center gap-2">
+          {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span role="img" aria-label="已启用沙箱隔离与蜜罐识别" className="shrink-0 text-muted-foreground">
+                  <ShieldIcon aria-hidden="true" className="size-4" />
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>已启用沙箱隔离与蜜罐识别</TooltipContent>
+            </Tooltip>
+          ) : (
+            <span className="size-4 shrink-0" aria-hidden="true" />
+          )}
           <TaskNameEditor task={task} onRename={onRename} />
-          {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
         </div>
       </TableCell>
-      <TableCell className="text-muted-foreground max-w-40">
+      <TableCell className="@5xl:max-w-28 @6xl:max-w-40 max-w-24 text-muted-foreground">
         <Link
           href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1207,22 +1323,44 @@ const TaskRow = React.memo(function TaskRow({
           {task.description}
         </Link>
       </TableCell>
-      <TableCell className="text-muted-foreground max-w-40 truncate" title={task.goal}>
+      <TableCell className="@5xl:max-w-28 @6xl:max-w-40 max-w-24 truncate text-muted-foreground" title={task.goal}>
         {task.goal}
       </TableCell>
       <TableCell>
-        {task.run_window_status !== "pausing" && <StatusBadge domain="task" value={task.status} dot />}
+        <div className="flex items-center gap-1.5">
+          <span
+            className="inline-flex"
+            title={
+              task.sandbox_lifecycle_error ??
+              (task.status === "sandbox_lifecycle_error"
+                ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务"
+                : undefined)
+            }
+          >
+            <StatusBadge
+              domain="task"
+              value={
+                task.sandbox_lifecycle_error && !["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)
+                  ? "sandbox_lifecycle_error"
+                  : task.status
+              }
+              dot
+            />
+          </span>
+          <TaskSandboxBadge task={task} />
+        </div>
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
+        {!task.metrics_unavailable && typeof task.goals_total === "number" && task.goals_total > 0 ? (
           `${task.goals_met}/${task.goals_total}`
         ) : (
-          <span className="text-muted-foreground">—</span>
+          <span className="text-muted-foreground">{task.metrics_unavailable ? "不可用" : "—"}</span>
         )}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
         {(() => {
+          if (task.metrics_unavailable) return "不可用";
           const f = task.findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
           if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
@@ -1243,10 +1381,10 @@ const TaskRow = React.memo(function TaskRow({
         })()}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
-        {task.in_flight && task.in_flight > 0 ? (
+        {!task.metrics_unavailable && task.in_flight && task.in_flight > 0 ? (
           <span className="text-foreground font-medium">{task.in_flight}</span>
         ) : (
-          <span className="text-muted-foreground">0</span>
+          <span className="text-muted-foreground">{task.metrics_unavailable ? "不可用" : "0"}</span>
         )}
       </TableCell>
       <TableCell className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums">
@@ -1266,12 +1404,12 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell
         className="text-right text-xs whitespace-nowrap tabular-nums"
         title={
-          task.tokens
-            ? `输入 ${task.tokens.input_tokens} · 缓存 ${task.tokens.cache_read_tokens} · 输出 ${task.tokens.output_tokens}`
+          task.tokens && !task.token_usage_unavailable
+            ? `输入 ${task.tokens.input_tokens} · 缓存 ${task.tokens.cache_read_tokens} · 输出 ${task.tokens.output_tokens}${task.token_limit ? ` · 上限 ${task.token_limit}` : ""}`
             : undefined
         }
       >
-        {task.tokens ? (
+        {task.tokens && !task.token_usage_unavailable ? (
           <span className="text-muted-foreground">
             入 <span className="text-foreground">{fmtTokens(task.tokens.input_tokens)}</span>
             {" · 缓 "}
@@ -1280,10 +1418,11 @@ const TaskRow = React.memo(function TaskRow({
             <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
-          "—"
+          <span className="text-muted-foreground">{task.token_usage_unavailable ? "不可用" : "—"}</span>
         )}
+        {task.token_limit ? <div className="text-muted-foreground">上限 {fmtTokens(task.token_limit)}</div> : null}
       </TableCell>
-      <TableCell className="sticky right-0 z-10 w-[13rem] min-w-[13rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted">
+      <TableCell className="sticky right-0 z-10 w-[15rem] min-w-[15rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted">
         <div className="flex items-center justify-end gap-0.5 [&>*]:shrink-0">
           <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
             <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
@@ -1291,6 +1430,8 @@ const TaskRow = React.memo(function TaskRow({
             </Link>
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
+          <TaskStopAction task={task} onStop={onControl} />
+          <TaskReportAction task={task} onWriteReports={onWriteReports} />
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
           <TaskArchiveAction task={task} onArchive={onArchive} />
           <DeleteTaskDialog task={task} onDelete={onDelete} />
@@ -1426,6 +1567,36 @@ function TaskPinAction({ task, onTogglePinned }: { task: Task; onTogglePinned: (
   );
 }
 
+function manualReportRecoveryReason(task: Task): string | null {
+  if (task.status !== "paused") return "暂停任务后可撰写报告";
+  return null;
+}
+
+function TaskReportAction({ task, onWriteReports }: { task: Task; onWriteReports: (task: Task) => Promise<void> }) {
+  const [pending, setPending] = React.useState(false);
+  const blockedReason = manualReportRecoveryReason(task);
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      disabled={pending || !!blockedReason}
+      aria-label={`撰写任务 #${task.id} 的报告`}
+      title={blockedReason ?? "撰写报告（可重新启动失败的报告恢复）"}
+      onClick={async () => {
+        setPending(true);
+        try {
+          await onWriteReports(task);
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      {pending ? <Loader2Icon className="animate-spin" /> : <FilePenLineIcon />}
+    </Button>
+  );
+}
+
 // 三态图标分开写而非嵌套三元:仓库 Biome 基线禁 noNestedTernary。
 function taskControlIcon(pending: boolean, action: "pause" | "resume" | null) {
   if (pending) return <Loader2Icon className="animate-spin" />;
@@ -1433,8 +1604,36 @@ function taskControlIcon(pending: boolean, action: "pause" | "resume" | null) {
   return <PauseIcon />;
 }
 
-// TaskControlButton 是行内的暂停/继续开关。终态任务渲染为 disabled 而不是隐藏,
-// 这样各行操作列宽度一致,按钮位置不会随状态跳动。
+function TaskStopAction({ task, onStop }: { task: Task; onStop: (id: string, action: "stop") => Promise<void> }) {
+  const [busy, setBusy] = React.useState(false);
+  const retry = task.status === "stopping";
+  const canStop = retry || taskControlAction(task.status) !== null;
+
+  const label = retry ? "重试停止" : "停止任务";
+  const description = retry ? label : "停止任务、报告生成，并释放沙箱";
+  async function stop() {
+    setBusy(true);
+    try {
+      await onStop(task.id, "stop");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const button = (
+    <Button
+      size="icon"
+      variant="ghost"
+      disabled={busy || !canStop}
+      aria-label={`${label} #${task.id}`}
+      title={canStop ? description : "该状态不可停止"}
+      onClick={retry ? () => void stop() : undefined}
+    >
+      {busy ? <Spinner /> : <SquareIcon />}
+    </Button>
+  );
+  return canStop && !retry ? <TaskControlDialog action="stop" trigger={button} onConfirm={() => void stop()} /> : button;
+}
+
 function TaskControlButton({
   task,
   onControl,
@@ -1445,28 +1644,32 @@ function TaskControlButton({
   const [pending, setPending] = React.useState(false);
   const action = taskControlAction(task.status);
   const windowPausing = task.run_window_status === "pausing";
-  const resumeLabel = "继续任务";
-  const label = action === "resume" ? resumeLabel : "暂停任务";
-  return (
+  const retryingPause = task.status === "sandbox_lifecycle_error";
+  let label = "暂停任务";
+  if (action === "resume") label = "继续任务";
+  else if (retryingPause) label = "重试沙箱暂停";
+  async function control() {
+    if (!action) return;
+    setPending(true);
+    try {
+      await onControl(task.id, action);
+    } finally {
+      setPending(false);
+    }
+  }
+  const button = (
     <Button
       size="icon"
       variant="ghost"
       aria-label={label}
       title={windowPausing ? "渗透测试暂停中" : action ? label : "该状态不可暂停或继续"}
       disabled={!action || pending || windowPausing}
-      onClick={async () => {
-        if (!action) return;
-        setPending(true);
-        try {
-          await onControl(task.id, action);
-        } finally {
-          setPending(false);
-        }
-      }}
+      onClick={action === "resume" ? () => void control() : undefined}
     >
       {taskControlIcon(pending, action)}
     </Button>
   );
+  return action === "pause" ? <TaskControlDialog action="pause" trigger={button} onConfirm={() => void control()} /> : button;
 }
 
 function archiveBlockReason(task: Task): string {
@@ -1553,6 +1756,32 @@ const ARCHIVE_PROCESSING_STATES = new Set<TaskArchiveState>([
 ]);
 
 const ARCHIVE_FAILED_STATES = new Set<TaskArchiveState>(["archive_failed", "restore_failed", "delete_failed"]);
+
+const ARCHIVE_PHASE_LABEL: Record<string, string> = {
+  queued: "等待处理",
+  starting: "准备数据",
+  stage_files: "暂存工作区",
+  snapshot_database: "导出任务数据",
+  snapshot_traffic: "导出流量",
+  compress: "压缩归档包",
+  compact_traffic: "整理流量存储",
+  compact_database: "整理任务存储",
+  verify_package: "校验归档包",
+  restore_traffic: "还原流量",
+  restore_files: "还原工作区",
+  restore_database: "还原任务数据",
+  consume_package: "完成还原",
+  stage_package_delete: "暂存归档包",
+  delete_metadata: "清理归档记录",
+};
+
+function archiveElapsed(archive: TaskArchive) {
+  if (!archive.archive_started_at) return null;
+  const start = Date.parse(archive.archive_started_at);
+  const end = archive.archived_at ? Date.parse(archive.archived_at) : Date.parse(archive.updated_at);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return end - start < 1000 ? "< 1s" : fmtDuration(Math.floor((end - start) / 1000));
+}
 
 function archiveStateLabel(state: TaskArchiveState): string {
   const labels: Record<TaskArchiveState, string> = {
@@ -1660,6 +1889,8 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [total, setTotal] = React.useState(0);
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
+  const [polling, setPolling] = React.useState(false);
+  const [retrying, setRetrying] = React.useState<number | null>(null);
   const pendingRestoreIDs = React.useRef(new Set<number>());
 
   const load = React.useCallback(async () => {
@@ -1681,6 +1912,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
         let restored = false;
         states.forEach((state, index) => {
+          if (state.status === "fulfilled") {
+            if (!ARCHIVE_PROCESSING_STATES.has(state.value.state)) pendingRestoreIDs.current.delete(pending[index]);
+            return;
+          }
           if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
           if (!state.reason.message.includes("归档不存在")) return;
           pendingRestoreIDs.current.delete(pending[index]);
@@ -1688,6 +1923,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         });
         if (restored) onChanged();
       }
+      setPolling(
+        pendingRestoreIDs.current.size > 0 || result.items.some((archive) => ARCHIVE_PROCESSING_STATES.has(archive.state)),
+      );
     } catch (error) {
       toast.error(`读取归档列表失败：${(error as Error).message}`);
     } finally {
@@ -1697,9 +1935,14 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   React.useEffect(() => {
     void load();
+  }, [load]);
+
+  // 稳定归档不会自行变化；只在后台操作仍在推进时刷新，避免空闲页每两秒重渲染整张表。
+  React.useEffect(() => {
+    if (!polling) return;
     const timer = setInterval(() => void load(), 2_000);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, polling]);
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -1720,6 +1963,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   const afterAction = React.useCallback(() => {
     setSelected(new Set());
+    setPolling(true);
     void load();
     onChanged();
   }, [load, onChanged]);
@@ -1779,15 +2023,18 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     }
   }
 
-  async function retry(archive: TaskArchive) {
+  async function retry(archive: TaskArchive, allowMissingTrafficBodies = false) {
+    setRetrying(archive.id);
     try {
-      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id));
+      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id), allowMissingTrafficBodies);
       if (archive.state === "restore_failed") await api.restoreTaskArchive(archive.id);
       if (archive.state === "delete_failed") await api.deleteTaskArchive(archive.id);
       toast.success("已重新加入处理队列");
       afterAction();
     } catch (error) {
       toast.error(`重试失败：${(error as Error).message}`);
+    } finally {
+      setRetrying(null);
     }
   }
 
@@ -1953,23 +2200,49 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                             {warning}
                           </p>
                         ))}
-                        <span className="text-muted-foreground text-xs">
-                          {archive.phase} · {archive.progress}%
-                        </span>
+                        {processing && (
+                          <span className="text-muted-foreground text-xs">
+                            {ARCHIVE_PHASE_LABEL[archive.phase] ?? "处理中"} · {archive.progress}%
+                          </span>
+                        )}
+                        {archiveElapsed(archive) && (
+                          <span className="text-muted-foreground text-xs">归档耗时 {archiveElapsed(archive)}</span>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="flex justify-end gap-0.5">
+                      <div className="flex flex-wrap justify-end gap-0.5">
                         {ARCHIVE_FAILED_STATES.has(archive.state) && (
                           <Button
-                            size="icon"
-                            variant="ghost"
+                            size="sm"
+                            variant="outline"
+                            disabled={retrying !== null}
                             onClick={() => void retry(archive)}
-                            aria-label="重试归档操作"
-                            title="重试"
                           >
-                            <Undo2Icon />
+                            {retrying === archive.id ? <Spinner /> : <Undo2Icon />}
+                            {archive.state === "archive_failed" ? "重试归档" : "重试"}
                           </Button>
+                        )}
+                        {archive.can_archive_without_traffic_bodies && (
+                          <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                              <Button size="sm" variant="outline" disabled={retrying !== null}>
+                                按现有数据归档
+                              </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>按现有数据归档？</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  归档会保留任务、报告和可读取的流量，并注明缺失的流量正文。还原后仍可查看对应流量的其他记录。
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogCancel>取消</AlertDialogCancel>
+                                <AlertDialogAction onClick={() => void retry(archive, true)}>确认归档</AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
                         )}
                         {canRestore && (
                           <Button
@@ -3101,14 +3374,18 @@ function CreateTaskSheet({
   const [cyberspaceProviders, setCyberspaceProviders] = React.useState<CyberspaceSearchProvider[] | null>(null);
   const [redTeamSpecialEnabled, setRedTeamSpecialEnabled] = React.useState(false);
   const [cyberspaceProviderIDs, setCyberspaceProviderIDs] = React.useState<string[]>([]);
-  const [cyberspaceAuthorizationScopes, setCyberspaceAuthorizationScopes] = React.useState("");
-  const [cyberspaceAuthorizationConfirmed, setCyberspaceAuthorizationConfirmed] = React.useState(false);
   const [cyberspaceProviderError, setCyberspaceProviderError] = React.useState(false);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
+  const [tokenLimitM, setTokenLimitM] = React.useState(""); // Token 上限(M);空/0 = 不限
+  const tokenLimit = tokensFromMillions(tokenLimitM);
   const [runWindowEnabled, setRunWindowEnabled] = React.useState(false);
   const [runWindow, setRunWindow] = React.useState(defaultRunWindow);
+  const [honeypotAvoidanceAvailable, setHoneypotAvoidanceAvailable] = React.useState(false);
+  const [honeypotAvoidanceSettingsLoaded, setHoneypotAvoidanceSettingsLoaded] = React.useState(false);
+  const [honeypotAvoidanceSettingsFailed, setHoneypotAvoidanceSettingsFailed] = React.useState(false);
+  const [honeypotAvoidanceEnabled, setHoneypotAvoidanceEnabled] = React.useState(false);
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
@@ -3148,6 +3425,32 @@ function CreateTaskSheet({
     };
   }, [open]);
 
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .settings()
+      .then((settings) => {
+        if (!active) return;
+        const enabled = settings.honeypot_avoidance_enabled ?? settings.anti_honeypot_enabled ?? true;
+        setHoneypotAvoidanceAvailable(enabled);
+        setHoneypotAvoidanceEnabled(enabled);
+        setHoneypotAvoidanceSettingsFailed(false);
+        setHoneypotAvoidanceSettingsLoaded(true);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setHoneypotAvoidanceAvailable(false);
+        setHoneypotAvoidanceEnabled(false);
+        setHoneypotAvoidanceSettingsFailed(true);
+        setHoneypotAvoidanceSettingsLoaded(true);
+        toast.error("读取沙箱隔离与蜜罐捕获对抗配置失败：" + (error as Error).message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
   async function pickFiles(files: FileList | null) {
@@ -3170,6 +3473,19 @@ function CreateTaskSheet({
     }
   }
 
+  function localDateTimeNow(): string {
+    const now = new Date();
+    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
+    return local.toISOString().slice(0, 16);
+  }
+
+  function honeypotAvoidanceHint(): string {
+    if (!honeypotAvoidanceSettingsLoaded) return "正在读取系统配置…";
+    if (honeypotAvoidanceSettingsFailed) return "读取系统配置失败；创建时将由服务端沿用系统默认策略。";
+    if (!honeypotAvoidanceAvailable) return "系统配置未开启此功能，当前任务不可勾选。";
+    return "默认开启；可在本任务中关闭。";
+  }
+
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
       toast.error("请填写描述与目标");
@@ -3179,17 +3495,13 @@ function CreateTaskSheet({
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
+    if (tokenLimit === null) {
+      toast.error("Token 上限无效，请填写非负且不超出安全范围的 M 值");
+      return;
+    }
     if (redTeamSpecialEnabled) {
       if (cyberspaceProviderIDs.length === 0) {
         toast.error("红队专项至少需要选择一个可用搜索来源");
-        return;
-      }
-      if (!cyberspaceAuthorizationConfirmed) {
-        toast.error("请确认红队专项授权范围");
-        return;
-      }
-      if (!cyberspaceAuthorizationScopes.trim()) {
-        toast.error("请填写红队专项授权范围");
         return;
       }
     }
@@ -3214,15 +3526,13 @@ function CreateTaskSheet({
         companyIds: companyIDs,
         cyberspaceProviderIDs: redTeamSpecialEnabled ? cyberspaceProviderIDs : [],
         cyberspaceSearchEnabled: redTeamSpecialEnabled,
-        cyberspaceAuthorizationConfirmed: redTeamSpecialEnabled && cyberspaceAuthorizationConfirmed,
-        cyberspaceAuthorizationScopes: redTeamSpecialEnabled
-          ? cyberspaceAuthorizationScopes.split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean)
-          : [],
         timeoutSeconds: timeoutSec,
+        tokenLimit,
         seedFirstIntent,
         runWindow: runWindowEnabled ? runWindow : undefined,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        honeypotAvoidanceEnabled: honeypotAvoidanceSettingsFailed ? undefined : honeypotAvoidanceEnabled,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3237,12 +3547,12 @@ function CreateTaskSheet({
       setCompanyIDs([]);
       setRedTeamSpecialEnabled(false);
       setCyberspaceProviderIDs([]);
-      setCyberspaceAuthorizationScopes("");
-      setCyberspaceAuthorizationConfirmed(false);
       setLLMProfileIDs([]);
       setTimeoutMin("");
+      setTokenLimitM("");
       setRunWindowEnabled(false);
       setRunWindow(defaultRunWindow());
+      setHoneypotAvoidanceEnabled(honeypotAvoidanceAvailable);
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
@@ -3266,9 +3576,11 @@ function CreateTaskSheet({
           setCyberspaceProviders(null);
           setRedTeamSpecialEnabled(false);
           setCyberspaceProviderIDs([]);
-          setCyberspaceAuthorizationScopes("");
-          setCyberspaceAuthorizationConfirmed(false);
           setCyberspaceProviderError(false);
+          setHoneypotAvoidanceAvailable(false);
+          setHoneypotAvoidanceSettingsLoaded(false);
+          setHoneypotAvoidanceSettingsFailed(false);
+          setHoneypotAvoidanceEnabled(false);
         }
         setOpen(nextOpen);
       }}
@@ -3421,7 +3733,7 @@ function CreateTaskSheet({
             <FieldSet className="gap-3">
               <FieldLegend variant="label">红队专项</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。系统会从任务起始目标自动固化红队授权快照；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
               </FieldDescription>
               <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -3436,36 +3748,6 @@ function CreateTaskSheet({
                 />
                 网络空间搜索引擎（实验功能）
               </label>
-              {redTeamSpecialEnabled && (
-                <div className="grid gap-3 rounded-md border p-3">
-                  <div className="grid gap-2">
-                    <Label htmlFor="task-cyberspace-authorization-scopes">授权范围</Label>
-                    <Textarea
-                      id="task-cyberspace-authorization-scopes"
-                      rows={4}
-                      value={cyberspaceAuthorizationScopes}
-                      disabled={creating}
-                      onChange={(event) => setCyberspaceAuthorizationScopes(event.target.value)}
-                      placeholder={"已授权域名\n已授权 IP\n已授权 CIDR"}
-                      className="font-mono text-sm"
-                    />
-                    <FieldDescription>
-                      每行一项，仅填写已获授权的域名、IP 或 CIDR。范围必须覆盖描述或目标中的起始域名/IP；CDN、WAF 和共享入口地址只作为关联信息。
-                    </FieldDescription>
-                  </div>
-                  <label htmlFor="task-cyberspace-authorization-confirmed" className="flex items-start gap-2 text-sm">
-                    <Checkbox
-                      id="task-cyberspace-authorization-confirmed"
-                      checked={cyberspaceAuthorizationConfirmed}
-                      disabled={creating}
-                      onCheckedChange={(checked) => setCyberspaceAuthorizationConfirmed(checked === true)}
-                    />
-                    <span>
-                      我确认以上范围已获授权，允许 ARTEX-Pro 自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
-                    </span>
-                  </label>
-                </div>
-              )}
               <FieldDescription>
                 每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、
                 证书组织及被动服务信息。范围内归属明确的资产会自动安排测试；其余有价值线索由人工逐项复核。
@@ -3532,22 +3814,49 @@ function CreateTaskSheet({
             </FieldSet>
 
             <Field>
-              <Label htmlFor="enable-run-window" className="flex items-center gap-2">
+              <label htmlFor="task-honeypot-avoidance" className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  id="task-honeypot-avoidance"
+                  checked={honeypotAvoidanceEnabled}
+                  disabled={!honeypotAvoidanceAvailable || !honeypotAvoidanceSettingsLoaded || creating}
+                  onCheckedChange={(checked) => setHoneypotAvoidanceEnabled(checked === true)}
+                />
+                沙箱隔离与蜜罐捕获对抗
+              </label>
+              <FieldDescription>
+                测试环境将在沙箱中运行。拦截与异常可在任务总览的「操作约束」中查看。
+                {honeypotAvoidanceHint()}
+              </FieldDescription>
+            </Field>
+
+            <Field>
+              <label htmlFor="enable-run-window" className="flex items-center gap-2 text-sm">
                 <Checkbox
                   id="enable-run-window"
                   checked={runWindowEnabled}
-                  onCheckedChange={(value) => setRunWindowEnabled(value === true)}
+                  disabled={creating}
+                  onCheckedChange={(value) => {
+                    const enabled = value === true;
+                    setRunWindowEnabled(enabled);
+                    if (enabled) {
+                      setRunWindow((current) => ({
+                        ...current,
+                        end: undefined,
+                        start_at: localDateTimeNow(),
+                      }));
+                    }
+                  }}
                 />
                 设置定时任务
-              </Label>
-              {runWindowEnabled && (
-                <>
-                  <TaskRunWindowFields value={runWindow} onChange={setRunWindow} />
-                  <FieldDescription>
-                    指定年月日自动启动和自动暂停，各执行一次。暂停后任务进入暂停状态，已有漏洞报告会继续补全。
-                  </FieldDescription>
-                </>
-              )}
+              </label>
+              <TaskRunWindowFields
+                value={runWindow}
+                onChange={setRunWindow}
+                disabled={!runWindowEnabled || creating}
+              />
+              <FieldDescription>
+                指定年月日自动启动和自动暂停，各执行一次。开启时，启动时间默认为当前时间。任务暂停时，自动撰写报告也会暂停。暂停期间仍可手动撰写报告，恢复任务后可继续自动补写。
+              </FieldDescription>
             </Field>
 
             {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}
@@ -3555,9 +3864,47 @@ function CreateTaskSheet({
               <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
                 <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
                 高级设置
-                <span className="text-muted-foreground ml-auto text-xs font-normal">超时 · 心跳 · 首个意图</span>
+                <span className="text-muted-foreground ml-auto text-xs font-normal">
+                  {tokenLimit === null ? (
+                    <span className="text-destructive">Token 上限无效</span>
+                  ) : tokenLimit > 0 ? (
+                    `上限 ${tokenLimit.toLocaleString("zh-CN")} 个 Token`
+                  ) : (
+                    "Token 上限 · 超时 · 心跳 · 首个意图"
+                  )}
+                </span>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
+                <div className="grid gap-2">
+                  <Label htmlFor="token-limit-m">Token 上限（M，可选）</Label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id="token-limit-m"
+                      inputMode="decimal"
+                      aria-invalid={tokenLimit === null}
+                      aria-describedby="token-limit-preview"
+                      className="w-40"
+                      placeholder="留空或 0 = 不限"
+                      value={tokenLimitM}
+                      onChange={(e) => setTokenLimitM(e.target.value)}
+                    />
+                    <span
+                      id="token-limit-preview"
+                      aria-live="polite"
+                      className={tokenLimit === null ? "text-destructive text-xs" : "text-muted-foreground text-xs"}
+                    >
+                      {tokenLimit === null
+                        ? "请输入有效的非负数，或留空取消限制"
+                        : tokenLimit === 0
+                          ? "不限 Token"
+                          : `上限 ${tokenLimit.toLocaleString("zh-CN")} 个 Token`}
+                    </span>
+                  </div>
+                  <p className="text-muted-foreground text-xs">
+                    1 M 等于 1,000,000 个 Token，输入和输出合计。模型返回用量后，累计达到或超过上限时自动暂停，
+                    并通知已启用且匹配本任务的渠道。最后一次请求可能超出上限。
+                  </p>
+                </div>
                 <div className="grid gap-2">
                   <Label htmlFor="timeout-min">任务超时（分钟，可选）</Label>
                   <Input
@@ -3626,7 +3973,10 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">取消</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button
+            onClick={createTask}
+            disabled={creating || uploading || tokenLimit === null || !honeypotAvoidanceSettingsLoaded}
+          >
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? "创建中" : "创建"}
           </Button>

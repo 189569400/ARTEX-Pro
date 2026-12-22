@@ -10,8 +10,13 @@ jobs:
   # ① 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
     runs-on: ubuntu-latest
+    outputs:
+      stable: ${{ steps.channel.outputs.stable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate release tag
+        id: channel
+        run: bash scripts/release-channel.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: "22"
@@ -44,7 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -80,7 +85,7 @@ jobs:
 
   # ③ 汇总所有 zip → 创建 GitHub Release
   release:
-    needs: binaries
+    needs: [frontend, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -99,11 +104,13 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
           generate_release_notes: true
+          prerelease: ${{ needs.frontend.outputs.stable != 'true' }}
+          make_latest: ${{ needs.frontend.outputs.stable == 'true' && 'true' || 'false' }}
 
   # ④ 多架构镜像 → 推 Docker Hub（复用 binaries 编好的 Linux 二进制，
   #    镜像里只装工具 + 放二进制；arm64 仅需模拟 apt 层，构建快很多）
   docker:
-    needs: binaries
+    needs: [frontend, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -130,10 +137,11 @@ jobs:
         id: meta
         with:
           images: ghcr.io/wpsec/artex-pro
+          flavor: |
+            latest=${{ needs.frontend.outputs.stable == 'true' }}
           tags: |
             type=semver,pattern={{version}}
             type=ref,event=tag
-            type=raw,value=latest
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

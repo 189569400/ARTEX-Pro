@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	pgdb "github.com/wpsec/ARTEX-local/db"
 	"github.com/klauspost/compress/zstd"
+	pgdb "github.com/wpsec/ARTEX-local/db"
 )
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
@@ -17,6 +17,7 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	taskID := "42"
 	explorationID := int64(73)
 	taskFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.txt")
+	artifactFile := filepath.Join(dataDir, "tasks", taskID, "artifacts", "backup.bin")
 	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
 	unrelatedTranscript := filepath.Join(dataDir, "transcripts", "exp74-worker-1.jsonl")
 	for path, body := range map[string]string{
@@ -30,6 +31,13 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	artifactBody := []byte{0x00, 0xff, 0x42, 0x69, 0x6e}
+	if err := os.MkdirAll(filepath.Dir(artifactFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifactFile, artifactBody, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, explorationID)
@@ -89,8 +97,72 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 			t.Fatalf("restored %s = %q, %v; want %q", path, got, err, want)
 		}
 	}
+	if got, err := os.ReadFile(artifactFile); err != nil || !bytes.Equal(got, artifactBody) {
+		t.Fatalf("restored binary task artifact=%v err=%v", got, err)
+	}
 	if err := extractTaskArchivePackage(archivePath, "deadbeef", filepath.Join(dataDir, "bad-checksum")); err == nil {
 		t.Fatal("checksum mismatch was accepted")
+	}
+}
+
+func TestTaskArchivePackageFilesRoundTripWithWorkspaceKey(t *testing.T) {
+	dataDir := t.TempDir()
+	taskID := "42"
+	workspaceKey := "6e8f2f27-4c80-4af7-9f12-e915a0c4e31b"
+	taskFile := filepath.Join(taskWorkspaceDir(dataDir, taskID, workspaceKey), "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("isolated task evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stage, err := stageTaskArchiveFiles(dataDir, 2, taskID, 73, workspaceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &pgdb.TaskArchiveSnapshot{
+		FormatVersion: pgdb.TaskArchiveFormatVersion,
+		TaskID:        42,
+		Tables: map[string]json.RawMessage{
+			"tasks": json.RawMessage(`[{"id":42,"workspace_key":"` + workspaceKey + `"}]`),
+		},
+	}
+	archivePath := taskArchivePath(dataDir, 2, taskID)
+	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	extracted := filepath.Join(dataDir, "restore")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	key, err := taskArchiveWorkspaceKey(snapshot)
+	if err != nil || key != workspaceKey {
+		t.Fatalf("archive workspace key=%q err=%v", key, err)
+	}
+	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 2, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installed.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(taskFile); err != nil || string(got) != "isolated task evidence" {
+		t.Fatalf("restored isolated task file=%q err=%v", got, err)
+	}
+}
+
+func TestTaskArchiveWorkspaceKeyKeepsLegacyArchivePath(t *testing.T) {
+	key, err := taskArchiveWorkspaceKey(&pgdb.TaskArchiveSnapshot{
+		Tables: map[string]json.RawMessage{"tasks": json.RawMessage(`[{"id":42}]`)},
+	})
+	if err != nil || key != "" {
+		t.Fatalf("legacy archive key=%q err=%v, want empty key", key, err)
 	}
 }
 

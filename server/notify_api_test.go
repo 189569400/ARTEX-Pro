@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,10 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/wpsec/ARTEX-local/notify"
 )
 
@@ -26,9 +30,7 @@ import (
 //
 // 清理：用例结束时删掉本用例产生的事件（级联删投递）与渠道，不给真实渠道留积压。
 //
-// 断言口径：stepRealtime/stepDigest 不返回值、内部记日志，因此这里断言的是
-// **可观测的外部行为**（假接收端收到了什么、投递行落到什么状态），而不是函数的
-// 返回值——这比对返回值打桩更接近真实调用路径。
+// stepRealtime 和 stepDigest 返回发送尝试次数，送达结果需同时核对接收端与投递记录。
 
 // notifyFixture 是本文件用例的公共装置。
 type notifyFixture struct {
@@ -92,9 +94,18 @@ func newNotifyFixture(t *testing.T) *notifyFixture {
 	return f
 }
 
-// record 走真实的证据写入路径落一条漏洞，返回 finding id。
-// 这条路会在**同一事务**里登记推送事件——正是本功能的挂点。
+const notifyTestCVSSVector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:H/VI:L/VA:H/SC:N/SI:N/SA:N"
+
+// record 走真实的证据写入路径落一条漏洞，并补齐测试所需的最终交付报告。
 func (f *notifyFixture) record(t *testing.T, vulnclass, severity string) int64 {
+	t.Helper()
+	findingID := f.recordWithoutReport(t, vulnclass, severity)
+	f.completeFindingReport(t, findingID)
+	return findingID
+}
+
+// recordWithoutReport 留下 reporter 尚未完成的漏洞，用于验证通知不会提前送达。
+func (f *notifyFixture) recordWithoutReport(t *testing.T, vulnclass, severity string) int64 {
 	t.Helper()
 	out, err := f.s.evidenceStore().Record(context.Background(), db.RecordFindingInput{
 		TaskID:        f.taskID,
@@ -110,6 +121,19 @@ func (f *notifyFixture) record(t *testing.T, vulnclass, severity string) int64 {
 		t.Fatalf("记录漏洞失败: %v", err)
 	}
 	return out.FindingID
+}
+
+func (f *notifyFixture) completeFindingReport(t *testing.T, findingID int64) {
+	t.Helper()
+	report, err := f.pg.GetFindingDeliveryReport(f.taskID, findingID)
+	if err != nil || report == nil {
+		t.Fatalf("读取漏洞交付报告失败: report=%v err=%v", report, err)
+	}
+	content := "CVSS 4.0：" + notifyTestCVSSVector + " 评分 7.2（高危）\n描述：已完成测试和评估。"
+	if err := f.pg.SaveFindingDeliveryReport(context.Background(), f.taskID, findingID,
+		report.CurrentEvidenceVersion, content, notifyTestCVSSVector); err != nil {
+		t.Fatalf("保存完成的漏洞交付报告失败: %v", err)
+	}
 }
 
 // channel 读回渠道配置（供逐渠道调用 stepX 使用）。
@@ -254,6 +278,309 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	}
 	if pending != 0 {
 		t.Fatalf("投递后仍有 %d 条未标记 sent", pending)
+	}
+}
+
+func TestTokenLimitPauseRetriesUnavailableWebhookAfterRestart(t *testing.T) {
+	f := newNotifyFixture(t)
+	var attempts atomic.Int32
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`); err != nil {
+			t.Errorf("响应模拟通知失败: %v", err)
+		}
+	}))
+	defer hook.Close()
+	channelID := f.createChannel(t, map[string]any{
+		"name": "额度通知重试", "kind": notify.KindDingTalk, "mode": db.NotifyModeDigest,
+		"config": map[string]any{"webhook": hook.URL},
+	})
+	ctx := t.Context()
+	if _, err := f.pg.ExecContext(ctx, `UPDATE tasks SET token_limit=1000 WHERE id=$1`, f.taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := f.pg.PauseTaskForTokenLimit(ctx, f.taskID, 1000, 1000, "token_limit_reached"); err != nil || !changed {
+		t.Fatalf("暂停失败: changed=%v err=%v", changed, err)
+	}
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	channel := f.channel(t, channelID)
+	check := func(state string, count int32) {
+		t.Helper()
+		var total int
+		err := f.pg.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries
+			WHERE channel_id=$1 AND state=$2 AND attempts=$3`, channelID, state, count).Scan(&total)
+		if err != nil || total != 1 || attempts.Load() != count {
+			t.Fatalf("投递状态应为 %s，行数=%d，HTTP 请求=%d，错误=%v", state, total, attempts.Load(), err)
+		}
+	}
+	channel.RatePerMin = 1
+	now := time.Now()
+	f.n.stepChannel(ctx, channel, "", now)
+	check(db.NotifyStatePending, 1)
+	// 用数据库时钟推进这条投递，避免依赖测试机器的墙钟和真实重试等待时间。
+	if _, err := f.pg.ExecContext(ctx, `UPDATE notification_deliveries SET next_attempt_at=now()
+		WHERE channel_id=$1 AND state=$2`, channelID, db.NotifyStatePending); err != nil {
+		t.Fatal(err)
+	}
+	// 即使渠道返回 503，已发出的请求仍计入限流。重试到期也要等到有发送额度。
+	f.n.stepChannel(ctx, channel, "", now)
+	check(db.NotifyStatePending, 1)
+	restarted := newNotifier(f.s)
+	for range 2 {
+		restarted.stepChannel(ctx, channel, "", now.Add(time.Minute))
+	}
+	check(db.NotifyStateSent, 2)
+	task, err := f.pg.GetTask(f.taskID)
+	if err != nil || task == nil || !task.Paused {
+		t.Fatalf("通知重试期间应保持暂停: %v", err)
+	}
+}
+
+func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		limit, used    int64
+		calls          int
+		rejected       error
+		title, summary string
+		usedDisplay    string
+		interrupted    bool
+	}{
+		{"用量触顶", 1000, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 0.001M", "0.001M", false},
+		{"单次实际用量超过上限", 1, 1000, 1, errTaskTokenLimitReached, "达到 Token 上限", "达到设置上限 0.000001M", "0.001M", false},
+		{"模型未返回用量", 1000, 0, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", false},
+		{"非流式仅返回输入用量", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", false},
+		{"已输出内容后断流", 1000, 100, 1, errTaskTokenUsageUnavailable, "Token 用量无法确认", "请检查 ARTEX 用量记录", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNotifyFixture(t)
+			hook := newFakeWebhook(t)
+			channelID := f.createChannel(t, map[string]any{
+				"name":   "Token 上限通知",
+				"kind":   notify.KindDingTalk,
+				"config": map[string]any{"webhook": hook.URL},
+			})
+			body := fmt.Sprintf(`{"description":"合成任务","goal":"额度验证","token_limit":%d,"honeypot_avoidance_enabled":false}`, tc.limit)
+			response := f.request(http.MethodPost, "/api/tasks", body)
+			if response.Code != http.StatusCreated {
+				t.Fatalf("创建任务失败，状态码 %d", response.Code)
+			}
+			var dto TaskDTO
+			if err := json.Unmarshal(response.Body.Bytes(), &dto); err != nil {
+				t.Fatal(err)
+			}
+			id, err := parseTaskID(dto.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := f.pg.Exec(`DELETE FROM task_llm_usage_reservations WHERE task_id=$1`, dto.ID); err != nil {
+					t.Errorf("清理 Token 预留失败: %v", err)
+				}
+				if _, err := f.pg.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, dto.ID); err != nil {
+					t.Errorf("清理测试用量失败: %v", err)
+				}
+				if err := f.pg.DeleteTask(id); err != nil {
+					t.Errorf("清理测试任务失败: %v", err)
+				}
+			})
+			if dto.TokenLimit != tc.limit {
+				t.Fatalf("创建返回上限 %d，期望 %d", dto.TokenLimit, tc.limit)
+			}
+			// HTTP 测试装置已取消后台执行，单独为计量和暂停提供有效的上下文。
+			s := &Server{m: f.s.m, engine: NewEngine(f.s.m), ctx: t.Context()}
+			provider := &scriptedLLMProvider{events: []llm.StreamEvent{
+				{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 900, CacheReadTokens: 100}},
+				{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 100}},
+				{Type: llm.SEMessageStop},
+			}}
+			if tc.rejected == errTaskTokenUsageUnavailable {
+				provider.events = []llm.StreamEvent{
+					{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: int(tc.used)}},
+					{Type: llm.SETextDelta, Text: "合成回复"},
+				}
+				if tc.interrupted {
+					provider.err = io.ErrUnexpectedEOF
+				} else {
+					provider.events = append(provider.events, llm.StreamEvent{Type: llm.SEMessageStop})
+				}
+			}
+			s.llmOn = true
+			s.llmProv = llmrec.WrapWithUsageObserverAndAdmission(provider, f.pg, "fixture", "fixture", "", "",
+				func() bool { return false }, s.taskTokenUsageRecorded, s.admitTaskTokenCall)
+			runtime := &taskLLMRuntime{s: s, taskID: dto.ID, agentKey: "goals"}
+			req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("合成请求")}, MaxTokens: 100}
+			task, ok := s.m.Task(dto.ID)
+			if !ok {
+				t.Fatal("未找到新建任务")
+			}
+			// 装置的已取消 Server 会让自动 admission 失败并保留 paused 状态；
+			// 清除该装置状态，使本测试从一次正常运行中的任务开始。
+			initialLifecycle := task.lifecycleSnapshot()
+			if err := s.m.ApplyTaskAdmission(dto.ID, initialLifecycle.Status, initialLifecycle.Status, false, "", false, false); err != nil {
+				t.Fatalf("准备运行中的任务失败: %v", err)
+			}
+			if tc.interrupted {
+				var streamErr error
+				for _, err := range runtime.Stream(t.Context(), req) {
+					if err != nil {
+						streamErr = err
+						break
+					}
+				}
+				if !errors.Is(streamErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("应保留原始断流错误，实际 %v", streamErr)
+				}
+			} else if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
+				t.Fatalf("首次调用结果异常: %v", err)
+			}
+			persisted, err := f.pg.GetTask(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted == nil {
+				t.Fatal("首次调用后任务未持久化")
+			}
+			lifecycle := task.lifecycleSnapshot()
+			if !persisted.Paused || persisted.TokenLimit != tc.limit || !lifecycle.Paused || !s.engine.IsPaused(dto.ID) {
+				t.Fatalf("首次调用后任务状态不一致：db_paused=%t db_limit=%d want_limit=%d memory_paused=%t engine_paused=%t",
+					persisted.Paused, persisted.TokenLimit, tc.limit, lifecycle.Paused, s.engine.IsPaused(dto.ID))
+			}
+			if _, _, _, err := runtime.Complete(t.Context(), req); !errors.Is(err, tc.rejected) {
+				t.Fatalf("再次调用应拒绝，实际 %v，模型调用次数 %d", err, provider.calls)
+			}
+			if tc.rejected != errTaskTokenUsageUnavailable {
+				if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, tc.rejected) {
+					t.Fatalf("无可用额度时继续任务应被拒绝，实际 %v", err)
+				}
+				if !task.lifecycleSnapshot().Paused || !s.engine.IsPaused(dto.ID) {
+					t.Fatal("继续失败后任务应保持暂停")
+				}
+			}
+			used, err := f.pg.TaskLLMTokenTotal(dto.ID)
+			wantUsed := int64(tc.used)
+			if err != nil || used != wantUsed || provider.calls != tc.calls {
+				t.Fatalf("模型调用 %d 次，用量 %d，错误 %v", provider.calls, used, err)
+			}
+			f.deliver(t, channelID, "")
+			f.deliver(t, channelID, "")
+			if hook.count() != 1 {
+				t.Fatalf("应只收到一条通知，实际 %d 条", hook.count())
+			}
+			message := markdownText(t, hook.last(t))
+			expected := []string{tc.title, tc.summary, "自动暂停"}
+			if tc.rejected != errTaskTokenUsageUnavailable {
+				expected = append(expected, tc.usedDisplay+" 个输入与输出 Token")
+			}
+			for _, want := range expected {
+				if !strings.Contains(message, want) {
+					t.Fatalf("通知缺少 %q，实际内容：%s", want, message)
+				}
+			}
+			if tc.rejected == errTaskTokenUsageUnavailable && strings.Contains(message, "预留") {
+				t.Fatal("用量无法确认时不能声称按预留额度计费")
+			}
+			var state string
+			if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
+JOIN notification_events e ON e.id=d.event_id
+WHERE d.channel_id=$1 AND e.kind=$2 AND e.snapshot->>'task_id'=$3
+ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, dto.ID).Scan(&state); err != nil {
+				t.Fatalf("读取通知投递状态失败: %v", err)
+			}
+			if state != db.NotifyStateSent {
+				t.Fatalf("投递状态 %q，期望 %q", state, db.NotifyStateSent)
+			}
+			if tc.rejected == errTaskTokenLimitReached {
+				path := "/api/tasks/" + dto.ID + "/token-limit"
+				update := fmt.Sprintf(`{"expected_token_limit":%d,"token_limit":2000}`, tc.limit)
+				results := make(chan int, 2)
+				for range 2 {
+					go func() { results <- f.request(http.MethodPut, path, update).Code }()
+				}
+				first, second := <-results, <-results
+				if !(first == http.StatusOK && second == http.StatusConflict || first == http.StatusConflict && second == http.StatusOK) {
+					t.Fatalf("并发调额应仅成功一次，实际 %d 和 %d", first, second)
+				}
+				updated, err := f.pg.GetTask(id)
+				if err != nil || updated == nil || !updated.Paused || updated.TokenLimit != 2000 ||
+					!task.lifecycleSnapshot().Paused || !s.engine.IsPaused(dto.ID) || taskDTO(task, "paused").TokenLimit != 2000 {
+					t.Fatalf("调额应保持原任务暂停并同步新上限: %v", err)
+				}
+				if remaining, enabled, err := s.taskTokenBudgetRemaining(dto.ID); err != nil || !enabled || remaining != 1000 {
+					t.Fatalf("调额后应保留累计用量，剩余 %d: %v", remaining, err)
+				}
+				lifecycle := task.lifecycleSnapshot()
+				if err := s.m.ApplyTaskAdmission(dto.ID, lifecycle.Status, lifecycle.Status, false, "", false, false); err != nil {
+					t.Fatalf("调额后清除暂停状态失败: %v", err)
+				}
+				s.engine.Resume(task)
+				if task.lifecycleSnapshot().Paused || s.engine.IsPaused(dto.ID) {
+					t.Fatal("调额后任务未恢复")
+				}
+				if _, _, _, err := runtime.Complete(t.Context(), req); err != nil {
+					t.Fatalf("再次调用失败: %v", err)
+				}
+				total, err := f.pg.TaskLLMTokenTotal(dto.ID)
+				if err != nil || total != 2000 || !task.lifecycleSnapshot().Paused || provider.calls != 2 {
+					t.Fatalf("第二次触顶应再次暂停，用量 %d，调用 %d 次: %v", total, provider.calls, err)
+				}
+				f.deliver(t, channelID, "")
+				if hook.count() != 2 {
+					t.Fatalf("两次独立暂停各应投递一次，实际 %d 次", hook.count())
+				}
+				if !strings.Contains(markdownText(t, hook.last(t)), "达到设置上限 0.002M") {
+					t.Fatal("第二次暂停通知未包含新上限")
+				}
+			}
+		})
+	}
+}
+
+func TestNotifyWaitsForCurrentFindingReport(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	chID := f.createChannel(t, map[string]any{
+		"name":   "等待报告完成",
+		"kind":   notify.KindDingTalk,
+		"config": map[string]any{"webhook": hook.URL},
+	})
+	findingID := f.recordWithoutReport(t, "待完成测试的漏洞", "high")
+
+	f.deliver(t, chID, "")
+	if hook.count() != 0 {
+		t.Fatalf("交付报告未完成时不应发送，实际发送 %d 条", hook.count())
+	}
+	var attempts int
+	if err := f.pg.QueryRow(`SELECT attempts FROM notification_deliveries WHERE channel_id=$1 LIMIT 1`, chID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Fatalf("未完成报告的投递不应消耗重试次数，得到 %d", attempts)
+	}
+
+	f.completeFindingReport(t, findingID)
+	if _, err := f.pg.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID); err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(t, chID, "")
+	if hook.count() != 0 {
+		t.Fatalf("报告对应的证据版本已过期时不应发送，实际发送 %d 条", hook.count())
+	}
+
+	f.completeFindingReport(t, findingID)
+	f.deliver(t, chID, "")
+	if hook.count() != 1 {
+		t.Fatalf("最新报告完成后应发送 1 条，实际 %d 条", hook.count())
+	}
+	body := markdownText(t, hook.last(t))
+	if strings.Contains(body, "待评估") || !strings.Contains(body, "CVSS 4.0：7.2") {
+		t.Fatalf("通知应展示最终评分且不能含待评估占位：\n%s", body)
 	}
 }
 
@@ -675,8 +1002,57 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSandboxProfileSettingsValidatePersistAndReturn(t *testing.T) {
+	f := newNotifyFixture(t)
+	body, err := json.Marshal(map[string]any{
+		"sandbox_profile": map[string]int{
+			"cpu_cores": 2, "memory_gib": 4, "pids": 512,
+			"artifact_total_gib": 3, "artifact_max_files": 128,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.request("PUT", "/api/settings", string(body)); r.Code != http.StatusOK {
+		t.Fatalf("保存沙箱配置失败 %d: %s", r.Code, r.Body)
+	}
+	t.Cleanup(func() {
+		if _, err := f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingSandboxProfile); err != nil {
+			t.Errorf("清理沙箱配置失败: %v", err)
+		}
+	})
+	response := f.request("GET", "/api/settings", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("读取沙箱配置失败 %d: %s", response.Code, response.Body)
+	}
+	var settings struct {
+		SandboxProfile struct {
+			CPUCores         int `json:"cpu_cores"`
+			MemoryGiB        int `json:"memory_gib"`
+			PIDs             int `json:"pids"`
+			ArtifactTotalGiB int `json:"artifact_total_gib"`
+			ArtifactMaxFiles int `json:"artifact_max_files"`
+		} `json:"sandbox_profile"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &settings); err != nil {
+		t.Fatal(err)
+	}
+	profile := settings.SandboxProfile
+	if profile.CPUCores != 2 || profile.MemoryGiB != 4 || profile.PIDs != 512 || profile.ArtifactTotalGiB != 3 || profile.ArtifactMaxFiles != 128 {
+		t.Fatalf("returned sandbox profile=%+v", profile)
+	}
+	for _, invalid := range []string{
+		`{"sandbox_profile":{"cpu_cores":0,"memory_gib":1,"pids":256,"artifact_total_gib":2,"artifact_max_files":256}}`,
+		`{"sandbox_profile":{"cpu_cores":1,"memory_gib":1,"pids":64,"artifact_total_gib":2,"artifact_max_files":256}}`,
+	} {
+		if r := f.request("PUT", "/api/settings", invalid); r.Code != http.StatusBadRequest {
+			t.Errorf("非法沙箱配置应返回 400，得到 %d: %s", r.Code, r.Body)
+		}
+	}
+}
+
 // TestNotifyDeepLinkUsesPublicBaseURL 覆盖回链拼接：配了 public_base_url 时
-// 单条消息必须用带按钮的 ActionCard，且链接指向漏洞详情页。
+// 单条 Markdown 消息应包含指向漏洞详情页的链接。
 func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	f := newNotifyFixture(t)
 	hook := newFakeWebhook(t)
@@ -689,13 +1065,12 @@ func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	f.deliver(t, chID, "https://artex.example.com")
 
 	body := hook.last(t)
-	card, _ := body["actionCard"].(map[string]any)
-	if card == nil {
-		t.Fatalf("有回链时应用 ActionCard，得到 msgtype=%v", body["msgtype"])
+	if body["msgtype"] != "markdown" {
+		t.Fatalf("钉钉渠道应使用 Markdown，得到 msgtype=%v", body["msgtype"])
 	}
 	want := fmt.Sprintf("https://artex.example.com/function/findings/detail?id=%d", finding)
-	if card["singleURL"] != want {
-		t.Fatalf("回链不对\n期望 %s\n得到 %v", want, card["singleURL"])
+	if text := markdownText(t, body); !strings.Contains(text, want) {
+		t.Fatalf("详情回链不在 Markdown 正文中\n期望包含 %s\n得到 %s", want, text)
 	}
 }
 
@@ -947,5 +1322,58 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			"（notifyMaxSendsPerChannelPerTick=%d × notifySendTimeout=%v）——"+
 			"改这三个常量中的任意一个都要同步检查另外两个",
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
+	}
+}
+
+func TestNotifyCancellationDuringSend(t *testing.T) {
+	f := newNotifyFixture(t)
+	ctx := t.Context()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer hook.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	id := f.createChannel(t, map[string]any{"name": "取消测试", "kind": notify.KindDingTalk, "config": map[string]any{"webhook": hook.URL}})
+	f.record(t, "fixture", "high")
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	ch := f.channel(t, id)
+	claims, err := f.pg.ClaimRealtimeDeliveries(ctx, id, 1, time.Minute)
+	if err != nil || len(claims) != 1 {
+		t.Fatal(len(claims), err)
+	}
+	done := make(chan int, 1)
+	go func() { done <- f.n.sendRealtimeDeliveries(ctx, ch, claims, "") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no webhook request")
+	}
+	if err := f.pg.SetNotificationChannelEnabled(ctx, id, false); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if attempts := <-done; attempts != 1 {
+		t.Fatal("already sent", attempts)
+	}
+	if attempts := f.n.sendRealtimeDeliveries(ctx, ch, claims, ""); attempts != 0 {
+		t.Fatal("sent after cancellation", attempts)
+	}
+	var skipped bool
+	if err := f.pg.QueryRow(`SELECT state='skipped' AND sent_at IS NULL AND last_error='渠道已停用' FROM notification_deliveries WHERE id=$1`, claims[0].ID).Scan(&skipped); err != nil || !skipped {
+		t.Fatal("cancellation overwritten", err)
 	}
 }

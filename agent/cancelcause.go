@@ -33,10 +33,14 @@ var (
 		"编排 Agent 调用了 pause_task 工具暂停本任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复后重新执行")
 	AbortWAFBlocked = cause("waf_blocked", "目标的 WAF 或访问频率控制已拦截测试",
 		"任务检测到目标 WAF、挑战页或访问频率控制信号，已自动暂停以避免继续触发防护。系统不会自动规避拦截或重试；请由操作员核对授权、测试窗口和节奏后手动恢复")
+	AbortHoneypotDetected = cause("honeypot_detected", "运行环境出现蜜罐或反制信号",
+		"蜜罐识别与规避执行边界检测到可信异常，已立即暂停本任务并取消同任务正在执行的 Planner 和 Worker。系统不会自动绕过目标防护；请由操作员核对安全事件、授权范围和运行环境后再决定是否恢复")
 	AbortLLMUnavailable = cause("llm_unavailable", "LLM 异常导致任务暂停",
 		"任务的 LLM 调用在既有重试后仍超时，或已无可用额度，因此已暂停。已获得的测试成果和对话记录会保留；检查服务或补充额度后可继续任务")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
 		"任务正在删除（DELETE /api/tasks/{id}），删除屏障已取消该任务正在运行的 Planner、Worker 和主 Agent；本次运行结果不会再被使用")
+	AbortTaskStoppedByUser = cause("task_stopped_by_user", "用户停止了任务",
+		"任务执行和报告生成已取消。已保存的结果会保留。")
 	AbortPausedOnReload = cause("paused_on_reload", "后端恢复了任务的暂停状态",
 		"后端启动时根据数据库中持久化的状态恢复了任务暂停。本次运行被取消；正常情况下恢复阶段没有正在运行的 Agent")
 	AbortGoalMet = cause("goal_met", "规划者判定任务目标已达成",
@@ -51,6 +55,10 @@ var (
 		"用户暂停了正在运行的 Worker。本次调用被取消，意图转为 paused；已经登记的意图、事实、漏洞和活动记录全部保留，恢复后从头重新执行")
 	AbortWorkWAFBlocked = cause("work_waf_blocked", "目标防护已阻断这条 Worker 意图",
 		"已确认目标的 WAF、挑战页或访问频率控制阻断了当前 Worker。该意图已暂停并保留已获取成果；同任务的其他独立资产可以继续执行")
+	AbortWorkTargetHoneypotIsolated = cause("target_honeypot_isolated", "疑似蜜罐目标已被任务内隔离",
+		"操作员已确认当前意图直接关联的目标资产疑似蜜罐。系统仅停止该资产关联的意图并写入任务级精确拦截规则；同任务其他资产继续执行。解除隔离不会自动重跑本意图")
+	AbortWorkTargetHoneypotAvoided = cause("target_honeypot_avoided", "已规避疑似蜜罐目标",
+		"Worker 识别到当前意图直接关联的目标存在明确蜜罐线索。系统已在当前任务内立即规避该资产并停止关联意图，等待操作员确认隔离或解除规避；同任务其他资产继续执行")
 	AbortWorkCancelledByUser = cause("work_cancelled_by_user", "用户删除了这条 Worker 意图",
 		"用户删除了正在运行的 Worker。本次调用被取消；Worker 退出写入区后，服务端按用户选择的删除模式处理该意图——假删除仅标记为已删除并保留全部产出，真删除会级联移除该意图及仅由它支撑的下游节点")
 	AbortWorkFinished = cause("work_finished", "Worker 已正常结束并释放 context",

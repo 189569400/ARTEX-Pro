@@ -19,6 +19,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/intercept"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 // isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE
@@ -159,6 +160,10 @@ type Engine struct {
 	// such as the main Agent. Server wires it during startup; Engine keeps a safe
 	// fallback for focused tests that construct it directly.
 	pauseLLM func(t *Task, errorKind string) bool
+	// runnerTaskClose destroys the remote task boundary after a terminal state or
+	// critical signal. It is configured once during Server startup.
+	runnerTaskClose       func(taskID int64, cause string) error
+	pendingIntegrityPause sync.Map
 }
 
 type taskRuntime struct {
@@ -368,6 +373,10 @@ func (e *Engine) pauseWorkForWAF(t *Task, intentID int64, tool string, signal wa
 // with lifecycle admission and tells AbortDelete whether the persisted task is
 // paused/queued if cleanup fails.
 func (e *Engine) BeginDelete(taskID string) bool {
+	return e.beginTaskBarrier(taskID, agent.AbortTaskDeleted)
+}
+
+func (e *Engine) beginTaskBarrier(taskID string, cause error) bool {
 	e.deleteMu.Lock()
 	if _, loaded := e.deleting.LoadOrStore(taskID, true); loaded {
 		e.deleteMu.Unlock()
@@ -375,7 +384,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	}
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.cancelExec(taskID, cause)
 	return true
 }
 
@@ -467,8 +476,15 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
+	e.stopTaskRuntime(taskID, agent.AbortTaskDeleted)
+	if numericID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numericID > 0 {
+		e.closeRunnerTaskWithCause(numericID, runner.TaskDestructionCauseDeleted)
+	}
+	e.AbortDelete(taskID, false)
+}
 
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+func (e *Engine) stopTaskRuntime(taskID string, cause error) {
+	e.cancelExec(taskID, cause)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
 	if rt != nil {
@@ -481,7 +497,7 @@ func (e *Engine) StopTask(taskID string) {
 
 	e.execMu.Lock()
 	if cancel := e.execCancel[taskID]; cancel != nil {
-		cancel(agent.AbortTaskDeleted)
+		cancel(cause)
 	}
 	delete(e.execCancel, taskID)
 	delete(e.execCtx, taskID)
@@ -497,6 +513,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
+	e.pendingIntegrityPause.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
 	e.settling.Delete(taskID)
@@ -504,9 +521,6 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
-	e.deleteMu.Lock()
-	e.deleting.Delete(taskID)
-	e.deleteMu.Unlock()
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight
@@ -531,7 +545,7 @@ func (e *Engine) Resume(t *Task) {
 	}
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
-	if e.IsDeleting(t.ID) {
+	if e.IsDeleting(t.ID) || t.integrityInProgress.Load() > 0 || e.integrityPausePending(t.ID) {
 		return
 	}
 	e.paused.Delete(t.ID)
@@ -569,16 +583,24 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 
 // IsPaused reports whether task execution is currently held.
 func (e *Engine) IsPaused(taskID string) bool {
+	if e.integrityPausePending(taskID) {
+		return true
+	}
 	v, ok := e.paused.Load(taskID)
 	if ok && v.(bool) {
 		return true
 	}
 	if e.m != nil {
 		if task, exists := e.m.Task(taskID); exists {
-			return !task.windowSnapshot().allowed(time.Now())
+			return task.integrityInProgress.Load() > 0 || !task.windowSnapshot().allowed(time.Now())
 		}
 	}
 	return false
+}
+
+func (e *Engine) integrityPausePending(taskID string) bool {
+	_, pending := e.pendingIntegrityPause.Load(taskID)
+	return pending
 }
 
 // Started reports whether the engine loops are running for a task.
@@ -633,6 +655,41 @@ func NewEngine(m *Manager) *Engine {
 // during startup before task runtimes are restored.
 func (e *Engine) SetLLMPauseHandler(fn func(t *Task, errorKind string) bool) {
 	e.pauseLLM = fn
+}
+
+func (e *Engine) SetRunnerTaskCloser(fn func(taskID int64)) {
+	if fn == nil {
+		e.runnerTaskClose = nil
+		return
+	}
+	e.runnerTaskClose = func(taskID int64, _ string) error {
+		fn(taskID)
+		return nil
+	}
+}
+
+// SetRunnerTaskCloserWithCause preserves the classified reason at the control
+// plane rather than inferring it after a Runner has already been removed.
+func (e *Engine) SetRunnerTaskCloserWithCause(fn func(taskID int64, cause string) error) {
+	e.runnerTaskClose = fn
+}
+
+func (e *Engine) closeRunnerTask(taskID int64) {
+	e.closeRunnerTaskWithCause(taskID, runner.TaskDestructionCauseClosed)
+}
+
+func (e *Engine) closeRunnerTaskWithCause(taskID int64, cause string) {
+	if e.m != nil && cause != runner.TaskDestructionCauseDeleted {
+		if task, ok := e.m.Task(strconv.FormatInt(taskID, 10)); ok {
+			e.releaseTerminalRunner(task, taskID, cause)
+			return
+		}
+	}
+	if taskID > 0 && e.runnerTaskClose != nil {
+		if err := e.runnerTaskClose(taskID, cause); err != nil {
+			log.Printf("[runner] 释放任务 %d 的执行环境失败: %v", taskID, err)
+		}
+	}
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -893,6 +950,31 @@ func (e *Engine) KillWork(intentID int64) error {
 	return nil
 }
 
+func (e *Engine) stopWorkForTargetHoneypot(intentID int64, cause error) error {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run == nil {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或尚未启动）", intentID)
+	}
+	run.cancel(cause)
+	return nil
+}
+
+// StopWorkForTargetHoneypotAvoidance ends only work directly associated with an
+// automatically detected target risk. It is intentionally task-local so unrelated
+// assets do not lose test coverage.
+func (e *Engine) StopWorkForTargetHoneypotAvoidance(intentID int64) error {
+	return e.stopWorkForTargetHoneypot(intentID, agent.AbortWorkTargetHoneypotAvoided)
+}
+
+// StopWorkForTargetHoneypotIsolation ends only work directly associated with an
+// operator-confirmed target risk. Unlike runner integrity events, it must not stop
+// unrelated assets in the same task.
+func (e *Engine) StopWorkForTargetHoneypotIsolation(intentID int64) error {
+	return e.stopWorkForTargetHoneypot(intentID, agent.AbortWorkTargetHoneypotIsolated)
+}
+
 // Broadcaster exposes the engine's live activity pub/sub (used by the SSE handler).
 func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
@@ -1007,9 +1089,20 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	// Opening a task or restoring a scheduler must not bypass initial scope extraction.
+	if t.Store != nil {
+		pending, err := t.Store.PortScopePending()
+		if err != nil {
+			log.Printf("[constraints] task %s 端口范围读取失败: %v", t.ID, err)
+			return
+		}
+		if pending {
+			return
+		}
+	}
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if e.IsDeleting(t.ID) || db.IsTaskStopState(t.lifecycleSnapshot().Status) {
 		e.deleteMu.RUnlock()
 		return
 	}
@@ -1031,12 +1124,20 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
-	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
+	// 没有待审候选时，仅在没有活动意图时启动首轮规划。带种子意图的任务:种子已
 	// 是 open,或已被上面刚起的 worker 抢先 claim 成 running——两种都算「有活干」,一律跳过
 	// 首轮 planner,worker 直接领种子意图开跑,跑完由 NotifyDone/心跳唤醒 planner。
 	// ⚠️ 不能用 Frontier(只数 open):worker 领取(open→running)与本检查存在竞态,会误 kick。
 	// 重启自动恢复时也可能只剩 running 意图,同样应跳过。
-	if has, _ := t.Store.HasActiveIntent(); !has {
+	pending, err := t.Store.PendingFindingCandidates(ctx)
+	if err != nil {
+		log.Printf("[planner] task %s 读取待审候选失败: %v", t.ID, err)
+	}
+	hasActive, activeErr := t.Store.HasActiveIntent()
+	if activeErr != nil {
+		log.Printf("[planner] task %s 读取活动意图失败: %v", t.ID, activeErr)
+	}
+	if !hasActive || pending > 0 {
 		t.Notify() // kick the first planning round (acted on once LLM is ready)
 	}
 }
@@ -1103,11 +1204,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.isSettling(t.ID) {
 			return
 		}
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
-		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
-		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
+		// 直投任务有候选时仅做审核。队列清空后仍由 frontier 判定完成，
+		// 避免 Planner 重判目标并取消仍在执行的直投意图。
+		pending, err := t.Store.PendingFindingCandidates(ctx)
+		if err != nil {
+			log.Printf("[planner] task %s 读取待审候选失败: %v", t.ID, err)
+			// 继续本轮规划，避免丢失已消耗的触发；done 守卫仍会复查待审队列。
+			pending = 0
+		}
+		if open, err := t.Store.HasOpenGoal(); err == nil && !open && pending == 0 {
 			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
 				if e.IsPaused(t.ID) || e.IsDeleting(t.ID) {
@@ -1120,6 +1225,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+					if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
+						e.closeRunnerTaskWithCause(taskID, runner.TaskDestructionCauseCompleted)
+					}
 				}
 			}
 			return // goalless 分支永不进入 planner.Plan
@@ -1135,6 +1243,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
+		if err := ensureTaskCyberspaceAuthorization(ectx, e.m, t); err != nil {
+			log.Printf("[planner] task %s: 自动固化红队授权快照失败: %v", t.ID, err)
+			return
+		}
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
@@ -1147,6 +1259,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
+		if left, readErr := t.Store.PendingFindingCandidates(ectx); readErr != nil {
+			log.Printf("[planner] task %s 核对待审候选失败: %v", t.ID, readErr)
+		} else if left > 0 && left != pending {
+			// 审核有进展（含 Planner 本轮自行提交候选）时立即续轮，无变化时保留心跳兜底。
+			t.Notify()
+		}
 		if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ectx.Err() == nil && !e.isSettling(t.ID) {
 			if e.pauseTaskForLLM(t, errorKind) {
 				log.Printf("[task-llm] task %s 规划因 %s 自动暂停", t.ID, errorKind)
@@ -1171,6 +1289,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 				// 归为 stopped(而非 blocked)。
 				e.cancelExec(t.ID, agent.AbortGoalMet)
+				e.closeRunnerTaskWithCause(taskIDInt, runner.TaskDestructionCauseCompleted)
 			}
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
@@ -1261,6 +1380,7 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
@@ -1299,42 +1419,50 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
 	}
-	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	if e.m != nil && e.m.assets != nil && wTaskID > 0 {
 		selected, selectErr := e.m.assets.HasTaskCyberspaceSearchSelection(workCtx, wTaskID)
 		authorized, authorizationErr := e.m.assets.HasTaskCyberspaceAuthorization(workCtx, wTaskID)
 		if selectErr != nil || authorizationErr != nil {
 			log.Printf("[waf-pause] task %s: 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectErr, authorizationErr)
-		} else if selected && authorized {
-			var detectionNoted sync.Once
-			var defenseDetected atomic.Bool
-			handleWAF = func(tool string, signal wafSignal) {
-				if signal.Detected {
-					defenseDetected.Store(true)
+		} else {
+			if selected && !authorized {
+				if err := ensureTaskCyberspaceAuthorization(workCtx, e.m, t); err != nil {
+					log.Printf("[waf-pause] task %s: 自动固化红队授权快照失败: %v", t.ID, err)
+				} else {
+					authorized = true
 				}
-				if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
-					signal.Confirmed = true
-					signal.Detected = true
-					signal.Status = db.TaskCyberspaceWAFStatusBlocked
-				}
-				if db.ValidTaskCyberspaceWAFStatus(signal.Status) {
-					e.persistCandidateWAFSignal(t, iid, tool, signal)
-				}
-				if !signal.Detected {
-					return
-				}
-				if signal.Confirmed {
-					e.pauseWorkForWAF(t, iid, tool, signal)
-					return
-				}
-				detectionNoted.Do(func() {
-					e.noteWAFRisk(t, iid, tool, signal)
-					if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
-						log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
-					}
-				})
 			}
-			hooks.onWAF = handleWAF
+			if selected && authorized {
+				var detectionNoted sync.Once
+				var defenseDetected atomic.Bool
+				handleWAF = func(tool string, signal wafSignal) {
+					if signal.Detected {
+						defenseDetected.Store(true)
+					}
+					if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
+						signal.Confirmed = true
+						signal.Detected = true
+						signal.Status = db.TaskCyberspaceWAFStatusBlocked
+					}
+					if db.ValidTaskCyberspaceWAFStatus(signal.Status) {
+						e.persistCandidateWAFSignal(t, iid, tool, signal)
+					}
+					if !signal.Detected {
+						return
+					}
+					if signal.Confirmed {
+						e.pauseWorkForWAF(t, iid, tool, signal)
+						return
+					}
+					detectionNoted.Do(func() {
+						e.noteWAFRisk(t, iid, tool, signal)
+						if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
+							log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
+						}
+					})
+				}
+				hooks.onWAF = handleWAF
+			}
 		}
 	}
 	e.BeginLLMCall(t.ID)
@@ -1453,6 +1581,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
+		return true
+	}
+	if errors.Is(workCause, agent.AbortWorkTargetHoneypotAvoided) || errors.Is(workCause, agent.AbortWorkTargetHoneypotIsolated) {
+		if err := transitionIntentStateWithReason(t.Store, intent.ID, "running", "blocked", db.IntentBlockedTargetHoneypot); err != nil {
+			log.Printf("[honeypot-avoidance] task %s intent #%d 规避状态落库失败: %v", t.ID, intent.ID, err)
+		}
+		log.Printf("[target-honeypot] task %s intent #%d 已因目标资产隔离停止(blocked)", t.ID, intent.ID)
+		e.touch(t.ID)
+		t.Notify()
 		return true
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).

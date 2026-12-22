@@ -179,21 +179,39 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 	return out, err
 }
 
+func (s *Store) prepareFinding(ctx context.Context, refs []db.TrafficRef, quotes []db.FindingEvidenceQuote) (db.CandidateEvidence, error) {
+	var result db.CandidateEvidence
+	if len(refs) > 0 && s.Traffic == nil {
+		return result, db.ErrEvidenceNotFound
+	}
+	prepared, err := s.prepare(ctx, refs)
+	if err != nil {
+		return result, err
+	}
+	bindings := make([]db.FindingTrafficBinding, 0, len(prepared))
+	for i, item := range prepared {
+		bindings = append(bindings, db.FindingTrafficBinding{SnapshotID: item.Snapshot.ID, Role: item.Ref.Role, Position: i, Snapshot: item.Snapshot})
+	}
+	result.Prepared = prepared
+	result.Quotes, result.Status, result.Note = s.checkEvidenceQuotes(ctx, quotes, bindings)
+	return result, nil
+}
+
+func (s *Store) SubmitCandidate(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (*db.FindingCandidate, error) {
+	return s.DB.SubmitFindingCandidate(ctx, in, refs, s.prepareFinding)
+}
+
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		result, err := s.prepareFinding(ctx, refs, in.EvidenceQuotes)
 		if err != nil {
 			return err
 		}
-		bindings := make([]db.FindingTrafficBinding, 0, len(prepared))
-		for i, item := range prepared {
-			bindings = append(bindings, db.FindingTrafficBinding{SnapshotID: item.Snapshot.ID, Role: item.Ref.Role, Position: i, Snapshot: item.Snapshot})
-		}
-		in.EvidenceQuotes, in.EvidenceCheckStatus, in.EvidenceCheckNote = s.checkEvidenceQuotes(ctx, in.EvidenceQuotes, bindings)
-		out, err = db.RecordFindingTx(ctx, tx, in, prepared)
+		in.EvidenceQuotes, in.EvidenceCheckStatus, in.EvidenceCheckNote = result.Quotes, result.Status, result.Note
+		out, err = db.RecordFindingTx(ctx, tx, in, result.Prepared)
 		return err
 	})
 	return
@@ -357,11 +375,13 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
 	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
-WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
+WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)
+AND NOT EXISTS(SELECT 1 FROM finding_candidate_traffic c WHERE c.snapshot_id=s.id)`, now); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM traffic_evidence_snapshots s WHERE unreferenced_at<$1
-AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now.Add(-24*time.Hour)); err != nil {
+AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)
+AND NOT EXISTS(SELECT 1 FROM finding_candidate_traffic c WHERE c.snapshot_id=s.id)`, now.Add(-24*time.Hour)); err != nil {
 			return err
 		}
 		rows, err := tx.Query(`SELECT req_hash FROM traffic_evidence_snapshots UNION SELECT resp_hash FROM traffic_evidence_snapshots`)

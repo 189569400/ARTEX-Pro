@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/wpsec/ARTEX-local/llmrec"
 )
 
 // A long task goal repeated per event was the dominant bloat. These tests pin the
@@ -67,6 +70,19 @@ func TestMergeTriggeredRunsWritesTaskGoalOnce(t *testing.T) {
 	}
 }
 
+func TestTriggerQueueSeparatesTasksInAllMode(t *testing.T) {
+	s := &Server{triggerQ: map[string][]triggeredRun{"reporter": {
+		{taskID: 1, message: "first"}, {taskID: 1, message: "second"}, {taskID: 2, message: "unrelated"},
+	}}}
+	first := s.nextTriggerRun("reporter", triggerBehavior{mergeMode: "all"})
+	if first.taskID != 1 || !strings.Contains(first.message, "second") || strings.Contains(first.message, "unrelated") {
+		t.Fatalf("不同任务共用了报告执行范围：%+v", first)
+	}
+	if next := s.nextTriggerRun("reporter", triggerBehavior{mergeMode: "all"}); next.taskID != 2 {
+		t.Fatalf("其他任务的报告未独立排队：%+v", next)
+	}
+}
+
 func TestFinalTriggerMessageSingleFirePrependsHeaderOnce(t *testing.T) {
 	item := sameTaskFires(1)[0]
 	msg := finalTriggerMessage(item)
@@ -86,6 +102,16 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 	item := triggeredRun{message: "定时触发正文"}
 	if finalTriggerMessage(item) != "定时触发正文" {
 		t.Fatalf("interval fire message must pass through unchanged")
+	}
+}
+
+func TestTriggeredRunContextCarriesTaskAndAgent(t *testing.T) {
+	ctx := triggeredRunContext(context.Background(), triggeredRun{taskID: 72, agentKey: "reporter"})
+	if got := llmrec.TaskIDFrom(ctx); got != "72" {
+		t.Fatalf("triggered run task id = %q, want 72", got)
+	}
+	if got := llmrec.TaskIDFrom(triggeredRunContext(context.Background(), triggeredRun{agentKey: "reporter"})); got != "" {
+		t.Fatalf("trigger without task must stay unattributed, got %q", got)
 	}
 }
 

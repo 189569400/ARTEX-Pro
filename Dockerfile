@@ -6,10 +6,13 @@
 # 不再模拟 Next/Go 编译，速度快得多。
 #
 # 本地镜像构建请先用 build.sh 编译匹配架构的二进制，再按 README 的 Compose 命令构建。
+ARG DOCKER_CLI_VERSION=29.10.1
 ARG ZAP_VERSION=2.17.0
+FROM docker:${DOCKER_CLI_VERSION}-cli AS docker-cli-runtime
+
 FROM ghcr.io/zaproxy/zaproxy:${ZAP_VERSION} AS zap-runtime
 ARG ZAP_VERSION=2.17.0
-ARG ZAP_MCP_ADDON_VERSION=0.4.0
+ARG ZAP_MCP_ADDON_VERSION=0.5.0
 RUN zap.sh -cmd -silent -addoninstall mcp \
     && installed_addons="$(zap.sh -cmd -silent -addonlist)" \
     && printf '%s\n' "$installed_addons" \
@@ -61,13 +64,20 @@ FROM python:3.12-slim-bookworm
 ARG TARGETARCH
 # 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
 # Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-      openjdk-17-jre-headless \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap proxychains4 \
+      openjdk-17-jre-headless; \
+    curl -fsSL https://deb.nodesource.com/setup_20.x -o /tmp/nodesource_setup.sh; \
+    bash /tmp/nodesource_setup.sh; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends nodejs; \
+    command -v node; \
+    command -v npm; \
+    node --version; \
+    npm --version; \
+    rm -rf /var/lib/apt/lists/* /tmp/nodesource_setup.sh
 # 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
 # @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
 # @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
@@ -80,6 +90,8 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
 RUN npm install -g puppeteer-core@23.11.1 \
     && chromium_path="$(NODE_PATH="$(npm root -g)" node -e 'process.stdout.write(require("playwright").chromium.executablePath())')" \
     && ln -sf "$chromium_path" /usr/bin/chromium
+COPY --from=docker-cli-runtime /usr/local/bin/docker /usr/local/bin/docker
+COPY third_party/docker-cli/LICENSE /usr/share/doc/docker-cli/LICENSE
 COPY --from=zap-runtime /zap /opt/zap
 COPY --from=zap-runtime /zap/ApacheLicense-2.0.txt /usr/share/doc/puppeteer-core/LICENSE
 COPY --from=wafw00f-runtime /opt/wafw00f /opt/wafw00f
@@ -96,8 +108,14 @@ COPY dist/${TARGETARCH}/artex /app/artex
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
 COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh
+RUN chmod +x /app/artex /app/start.sh \
+    && mkdir -p /run/artex/skills \
+    && chmod 0755 /run/artex /run/artex/skills
 COPY skills/ /app/skills/
+# 主服务保持既有 root 启动方式；专用 Worker Runner 由部署层显式切换到此 UID，
+# 避免为隔离模式另建一份工具镜像。
+RUN groupadd --gid 65532 artex-runner \
+    && useradd --uid 65532 --gid artex-runner --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin artex-runner
 # data/（SQLite + jwt.key）持久化点
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

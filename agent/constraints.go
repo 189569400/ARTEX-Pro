@@ -15,12 +15,19 @@ func constraintBlock(ts *db.ExplorationStore) string {
 	if ts == nil {
 		return ""
 	}
-	rows, err := ts.ListConstraints()
-	if err != nil || len(rows) == 0 {
-		return ""
+	rows, policy, err := ts.ConstraintsWithPolicy()
+	if err != nil {
+		return "\n\n【操作约束】无法确认任务约束，禁止执行目标操作。"
 	}
+	return renderConstraints(rows, policy.Summary())
+}
+
+func renderConstraints(rows []db.Constraint, ports string) string {
 	var allow, deny []string
 	for _, c := range rows {
+		if c.Enforcement == db.ConstraintTargetPort {
+			continue
+		}
 		text := strings.TrimSpace(c.Text)
 		if text == "" {
 			continue
@@ -31,11 +38,14 @@ func constraintBlock(ts *db.ExplorationStore) string {
 			deny = append(deny, "- "+text)
 		}
 	}
-	if len(allow) == 0 && len(deny) == 0 {
+	if len(allow) == 0 && len(deny) == 0 && ports == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("\n\n【操作约束（最高优先级，凌驾于下方一切探索/拓面启发式；每生成一条意图、每执行一个动作前都必须先自检是否违反，违反即不得进行）】：")
+	if ports != "" {
+		b.WriteString("\n目标端口强制边界（仅收紧授权，优先于自由文本）：" + ports)
+	}
 	if len(allow) > 0 {
 		b.WriteString("\n允许的操作：\n")
 		b.WriteString(strings.Join(allow, "\n"))

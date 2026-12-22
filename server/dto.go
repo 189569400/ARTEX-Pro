@@ -30,43 +30,56 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	ID                 string             `json:"id"`
-	ExplorationID      int64              `json:"exploration_id"`
-	Name               string             `json:"name"` // 可选任务名称;空=未命名
-	CategoryID         *int64             `json:"category_id,omitempty"`
-	CategoryName       string             `json:"category_name,omitempty"`
-	Pinned             bool               `json:"pinned"`
-	PinnedAt           string             `json:"pinned_at,omitempty"`
-	Description        string             `json:"description"`
-	Goal               string             `json:"goal"`
-	Status             string             `json:"status"` // created | running | paused | done | failed
-	CreatedAt          string             `json:"created_at"`
-	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
-	CompletedAt        string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
-	CompletedUnix      int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
-	LastActivity       int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
-	Paused             bool               `json:"paused"`
-	Queued             bool               `json:"queued"`
-	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
-	GoalsTotal         int                `json:"goals_total"`
-	GoalsMet           int                `json:"goals_met"`
-	InFlight           int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
-	Findings           FindingSeverityDTO `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
-	LLMProfileID       *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
-	LLMProfileIDs      []int64            `json:"llm_profile_ids"`
-	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
-	LLMFailoverState   string             `json:"llm_failover_state"`
-	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs      []string           `json:"source_task_ids"`
-	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
-	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
-	RunWindow          *db.TaskRunWindow  `json:"run_window,omitempty"`
-	RunWindowRevision  int64              `json:"run_window_revision"`
-	RunWindowStatus    string             `json:"run_window_status,omitempty"`
-	RunWindowNextAt    string             `json:"run_window_next_at,omitempty"`
-	DeadlineAt         string             `json:"deadline_at,omitempty"`
-	ReportStatus       string             `json:"report_status,omitempty"` // writing | complete; scheduled pause only
+	ID                  string             `json:"id"`
+	ExplorationID       int64              `json:"exploration_id"`
+	Name                string             `json:"name"` // 可选任务名称;空=未命名
+	CategoryID          *int64             `json:"category_id,omitempty"`
+	CategoryName        string             `json:"category_name,omitempty"`
+	Pinned              bool               `json:"pinned"`
+	PinnedAt            string             `json:"pinned_at,omitempty"`
+	Description         string             `json:"description"`
+	Goal                string             `json:"goal"`
+	Status              string             `json:"status"` // created | running | paused | done | failed
+	CreatedAt           string             `json:"created_at"`
+	CreatedUnix         int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
+	CompletedAt         string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
+	CompletedUnix       int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
+	LastActivity        int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
+	Paused              bool               `json:"paused"`
+	SandboxError        string             `json:"sandbox_lifecycle_error,omitempty"`
+	Queued              bool               `json:"queued"`
+	RunnerExists        bool               `json:"runner_exists"`
+	RunnerActive        bool               `json:"runner_active"` // 容器存在且未冻结
+	RunnerPaused        bool               `json:"runner_paused,omitempty"`
+	RunnerReleased      bool               `json:"runner_released,omitempty"`
+	Tokens              TokenTotalDTO      `json:"tokens"` // whole-task token consumption
+	TokenLimit          int64              `json:"token_limit"`
+	TokenPauseKind      string             `json:"token_pause_kind,omitempty"`
+	GoalsTotal          int                `json:"goals_total"`
+	GoalsMet            int                `json:"goals_met"`
+	InFlight            int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
+	Findings            FindingSeverityDTO `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
+	LLMProfileID        *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
+	LLMProfileIDs       []int64            `json:"llm_profile_ids"`
+	ActiveLLMProfileID  *int64             `json:"active_llm_profile_id,omitempty"`
+	LLMFailoverState    string             `json:"llm_failover_state"`
+	LLMFailoverReason   string             `json:"llm_failover_reason,omitempty"`
+	SourceTaskIDs       []string           `json:"source_task_ids"`
+	ArchiveBlockedBy    string             `json:"archive_blocked_by_task_id,omitempty"`
+	CompanyIDs          []int64            `json:"company_ids"`
+	CoverageEnabled     bool               `json:"coverage_enabled"`           // 资产覆盖度功能开关(创建时定)
+	HoneypotAvoidance   bool               `json:"honeypot_avoidance_enabled"` // 蜜罐识别与规避策略快照(创建时定)
+	AntiHoneypotEnabled bool               `json:"anti_honeypot_enabled"`      // 兼容旧客户端；与 honeypot_avoidance_enabled 保持一致
+	RunWindow           *db.TaskRunWindow  `json:"run_window,omitempty"`
+	RunWindowRevision   int64              `json:"run_window_revision"`
+	RunWindowStatus     string             `json:"run_window_status,omitempty"`
+	RunWindowNextAt     string             `json:"run_window_next_at,omitempty"`
+	DeadlineAt          string             `json:"deadline_at,omitempty"`
+	ReportStatus        string             `json:"report_status,omitempty"` // writing | complete; scheduled pause only
+
+	MetricsUnavailable    bool `json:"metrics_unavailable,omitempty"`
+	TokenUsageUnavailable bool `json:"token_usage_unavailable,omitempty"`
+	RunnerReleasePending  bool `json:"runner_release_pending,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -131,35 +144,40 @@ func taskDTO(t *Task, status string) TaskDTO {
 		}
 	}
 	return TaskDTO{
-		ID:                 t.ID,
-		ExplorationID:      t.ExpID,
-		Name:               lifecycle.Name,
-		CategoryID:         lifecycle.CategoryID,
-		CategoryName:       lifecycle.CategoryName,
-		Pinned:             lifecycle.PinnedAt > 0,
-		PinnedAt:           completedRFC(lifecycle.PinnedAt),
-		Description:        t.Description,
-		Goal:               t.Goal,
-		Status:             status,
-		CreatedAt:          rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:        t.CreatedAt,
-		CompletedAt:        completedRFC(lifecycle.CompletedAt),
-		CompletedUnix:      lifecycle.CompletedAt,
-		Paused:             lifecycle.Paused,
-		Queued:             lifecycle.Queued,
-		LLMProfileID:       llmState.ProfileID,
-		LLMProfileIDs:      profileIDs,
-		ActiveLLMProfileID: llmState.ActiveID,
-		LLMFailoverState:   llmState.FailoverState,
-		LLMFailoverReason:  llmState.FailoverReason,
-		SourceTaskIDs:      sourceIDs,
-		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
-		RunWindow:          window.policy,
-		RunWindowRevision:  window.revision,
-		RunWindowStatus:    windowStatus,
-		RunWindowNextAt:    nextAt,
-		DeadlineAt:         completedRFC(lifecycle.DeadlineAt),
+		ID:                  t.ID,
+		ExplorationID:       t.ExpID,
+		Name:                lifecycle.Name,
+		CategoryID:          lifecycle.CategoryID,
+		CategoryName:        lifecycle.CategoryName,
+		Pinned:              lifecycle.PinnedAt > 0,
+		PinnedAt:            completedRFC(lifecycle.PinnedAt),
+		Description:         t.Description,
+		Goal:                t.Goal,
+		Status:              status,
+		CreatedAt:           rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:         t.CreatedAt,
+		CompletedAt:         completedRFC(lifecycle.CompletedAt),
+		CompletedUnix:       lifecycle.CompletedAt,
+		Paused:              lifecycle.Paused,
+		SandboxError:        lifecycle.SandboxError,
+		Queued:              lifecycle.Queued,
+		LLMProfileID:        llmState.ProfileID,
+		LLMProfileIDs:       profileIDs,
+		ActiveLLMProfileID:  llmState.ActiveID,
+		LLMFailoverState:    llmState.FailoverState,
+		LLMFailoverReason:   llmState.FailoverReason,
+		SourceTaskIDs:       sourceIDs,
+		CompanyIDs:          lifecycle.CompanyIDs,
+		CoverageEnabled:     t.CoverageEnabled,
+		TokenLimit:          lifecycle.TokenLimit,
+		TokenPauseKind:      lifecycle.TokenPauseKind,
+		HoneypotAvoidance:   t.AntiHoneypotEnabled,
+		AntiHoneypotEnabled: t.AntiHoneypotEnabled,
+		RunWindow:           window.policy,
+		RunWindowRevision:   window.revision,
+		RunWindowStatus:     windowStatus,
+		RunWindowNextAt:     nextAt,
+		DeadlineAt:          completedRFC(lifecycle.DeadlineAt),
 	}
 }
 
@@ -270,11 +288,12 @@ func goalDTOs(in []*db.Node) []GoalDTO {
 
 // ConstraintDTO is one operation constraint (allow/deny) for the 总览「约束管理」UI.
 type ConstraintDTO struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"` // allow | deny
-	Text   string `json:"text"`
-	Origin string `json:"origin,omitempty"`
-	TS     string `json:"ts,omitempty"`
+	Enforcement string `json:"enforcement"`
+	ID          string `json:"id"`
+	Kind        string `json:"kind"` // allow | deny
+	Text        string `json:"text"`
+	Origin      string `json:"origin,omitempty"`
+	TS          string `json:"ts,omitempty"`
 }
 
 func taskNodeDTOs(in []*db.Node) []TaskNodeDTO {
@@ -339,20 +358,23 @@ type FindingDTO struct {
 	EvidenceQuotes        []db.FindingEvidenceQuote  `json:"evidence_quotes"`
 	Counterevidence       string                     `json:"counterevidence"`
 
-	ID                                   string `json:"id"`
-	FindingID                            string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
-	VulnClass                            string `json:"vulnclass"`
-	Name                                 string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
-	Severity                             string `json:"severity"`       // critical | high | medium | low
-	Status                               string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary                              string `json:"summary"`
-	Evidence                             string `json:"evidence"`
-	Report                               string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
-	DeliveryReport                       string `json:"delivery_report,omitempty"`
-	DeliveryReportCVSSVector             string `json:"delivery_report_cvss_vector,omitempty"`
-	DeliveryReportEvidenceVersion        *int64 `json:"delivery_report_evidence_version,omitempty"`
-	DeliveryReportCurrentEvidenceVersion *int64 `json:"delivery_report_current_evidence_version,omitempty"`
-	DeliveryReportStale                  bool   `json:"delivery_report_stale,omitempty"`
+	ID                                   string                    `json:"id"`
+	FindingID                            string                    `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	VulnClass                            string                    `json:"vulnclass"`
+	Name                                 string                    `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
+	Severity                             string                    `json:"severity"`       // critical | high | medium | low
+	Status                               string                    `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	Summary                              string                    `json:"summary"`
+	Evidence                             string                    `json:"evidence"`
+	Report                               string                    `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	DeliveryReport                       string                    `json:"delivery_report,omitempty"`
+	DeliveryReportCVSSVector             string                    `json:"delivery_report_cvss_vector,omitempty"`
+	DeliveryReportEvidenceVersion        *int64                    `json:"delivery_report_evidence_version,omitempty"`
+	DeliveryReportCurrentEvidenceVersion *int64                    `json:"delivery_report_current_evidence_version,omitempty"`
+	DeliveryReportStale                  bool                      `json:"delivery_report_stale,omitempty"`
+	HoneypotSuspected                    bool                      `json:"honeypot_suspected,omitempty"`
+	HoneypotSignal                       string                    `json:"honeypot_signal,omitempty"`
+	TargetEndpoint                       *db.FindingTargetEndpoint `json:"target_endpoint,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -414,6 +436,7 @@ type findingPayload struct {
 	EvidenceCheckNote   string                    `json:"evidence_check_note"`
 	EvidenceQuotes      []db.FindingEvidenceQuote `json:"evidence_quotes"`
 	Counterevidence     string                    `json:"counterevidence"`
+	TargetEndpoint      *db.FindingTargetEndpoint `json:"target_endpoint"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
@@ -431,6 +454,7 @@ func findingDTO(n *db.Node) FindingDTO {
 		EvidenceCheckNote:   p.EvidenceCheckNote,
 		EvidenceQuotes:      p.EvidenceQuotes,
 		Counterevidence:     p.Counterevidence,
+		TargetEndpoint:      p.TargetEndpoint,
 		TS:                  rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
@@ -446,8 +470,15 @@ func findingDTO(n *db.Node) FindingDTO {
 // per-task view shows the same triage state and anchored assets as the global page;
 // nodes with no row keep the 'pending' default and no finding_id (not editable).
 // assets pre-resolves the anchored asset rows for label rendering.
-func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {
-	return findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
+func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset, warnings map[int64]string) []FindingDTO {
+	out := findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
+	for index, node := range in {
+		if signal, ok := warnings[node.ID]; ok {
+			out[index].HoneypotSuspected = true
+			out[index].HoneypotSignal = signal
+		}
+	}
+	return out
 }
 
 func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {

@@ -356,7 +356,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	sort.Strings(domains)
 	accepted := make([]db.TaskCyberspaceCandidate, 0, min(len(domains), db.MaxDiscoveredTaskDomains))
 	dnsDomains := append(append([]string(nil), domains...), boundary)
-	resolutionsByDomain := resolveCyberspaceDomains(ctx, dnsDomains)
+	resolutionsByDomain := resolveCyberspaceDomains(ctx, dnsDomains, c.dnsResolver())
 	domainsByAddress := make(map[string]map[string]struct{})
 	cnameDomainsByAddress := make(map[string]map[string]struct{})
 	edgeSignalsByAddress := make(map[string]map[string]struct{})
@@ -1381,7 +1381,22 @@ func isCyberspaceAutoHandlingReason(reason string) bool {
 	return reason == cyberspaceAutoDomainReason || reason == cyberspaceAutoOwnedIPReason || reason == cyberspaceAutoDirectDNSIPReason || reason == cyberspaceAutoCNAMEOwnedIPReason
 }
 
-func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]cyberspaceDNSResolution {
+type cyberspaceDNSResolver interface {
+	LookupCNAME(context.Context, string) (string, error)
+	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+}
+
+func (c *cyberspaceSearch) dnsResolver() cyberspaceDNSResolver {
+	if c != nil && c.resolver != nil {
+		return c.resolver
+	}
+	return net.DefaultResolver
+}
+
+func resolveCyberspaceDomains(ctx context.Context, domains []string, resolver cyberspaceDNSResolver) map[string]cyberspaceDNSResolution {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	type result struct {
@@ -1398,8 +1413,8 @@ func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]
 			defer group.Done()
 			for domain := range jobs {
 				queryCtx, queryCancel := context.WithTimeout(lookupCtx, 2*time.Second)
-				chain := resolveCyberspaceCNAMEChain(queryCtx, domain)
-				addresses, err := net.DefaultResolver.LookupIPAddr(queryCtx, domain)
+				chain := resolveCyberspaceCNAMEChain(queryCtx, resolver, domain)
+				addresses, err := resolver.LookupIPAddr(queryCtx, domain)
 				queryCancel()
 				resolved := map[string]struct{}{}
 				if err == nil {
@@ -1440,7 +1455,7 @@ func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]
 	return resolved
 }
 
-func resolveCyberspaceCNAMEChain(ctx context.Context, domain string) []string {
+func resolveCyberspaceCNAMEChain(ctx context.Context, resolver cyberspaceDNSResolver, domain string) []string {
 	current := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if current == "" {
 		return nil
@@ -1448,7 +1463,7 @@ func resolveCyberspaceCNAMEChain(ctx context.Context, domain string) []string {
 	chain := make([]string, 0, 4)
 	seen := map[string]struct{}{current: {}}
 	for len(chain) < 6 {
-		canonical, err := net.DefaultResolver.LookupCNAME(ctx, current)
+		canonical, err := resolver.LookupCNAME(ctx, current)
 		canonical = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(canonical)), ".")
 		if err != nil || canonical == "" || canonical == current {
 			break

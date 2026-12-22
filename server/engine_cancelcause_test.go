@@ -202,7 +202,7 @@ func TestResumeDoesNotClearDeleteBarrier(t *testing.T) {
 	}
 }
 
-func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
+func TestShutdownDuringBootstrapAdmissionKeepsTaskPaused(t *testing.T) {
 	e := NewEngine(nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -210,8 +210,14 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 	s := &Server{engine: e, ctx: ctx}
 	e.Pause(task.ID, agent.AbortPausedByUser)
 
-	s.startAdmittedTask(task, "bootstrap")
-	if e.IsPaused(task.ID) {
-		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
+	if err := s.startAdmittedTask(task, "bootstrap"); err == nil {
+		t.Fatal("bootstrap admission succeeded after server shutdown")
+	}
+	if !e.IsPaused(task.ID) {
+		t.Fatal("shutdown admission cleared the task pause barrier")
+	}
+	state := task.lifecycleSnapshot()
+	if !state.Paused || state.Queued || state.QueuedAt != 0 {
+		t.Fatalf("shutdown did not preserve a paused, dequeued task: %+v", state)
 	}
 }

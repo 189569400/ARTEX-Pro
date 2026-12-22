@@ -20,6 +20,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/evidence"
+	"github.com/wpsec/ARTEX-local/report"
 )
 
 const (
@@ -95,6 +96,15 @@ func (s *Server) deliveryReportAccess(w http.ResponseWriter, r *http.Request) (d
 		writeErr(w, http.StatusNotFound, "漏洞不属于当前任务或其继承范围")
 		return deliveryReportAccess{}, false
 	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(findingID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return deliveryReportAccess{}, false
+	}
+	if suppressed {
+		writeErr(w, http.StatusConflict, "该漏洞绑定的服务端点存在未解除的蜜罐风险，不能读取、保存或生成交付报告")
+		return deliveryReportAccess{}, false
+	}
 	return deliveryReportAccess{task: task, taskID: taskID, finding: finding, findingID: findingID}, true
 }
 
@@ -142,16 +152,8 @@ func (s *Server) saveFindingDeliveryReport(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	content, err := s.appendDeliveryTrafficEvidence(r.Context(), access.findingID, *input.EvidenceVersion, input.Content)
-	if errors.Is(err, db.ErrEvidenceConflict) {
-		writeErr(w, http.StatusConflict, "漏洞证据已变化，请刷新后重新保存")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "附加完整 HTTP 流量证据失败："+err.Error())
-		return
-	}
-	err = s.m.pg.SaveFindingDeliveryReport(r.Context(), access.taskID, access.findingID, *input.EvidenceVersion, content, vector)
+	content := normalizeDeliveryNarrative(stripDeliveryTrafficEvidence(input.Content), false)
+	err := s.m.pg.SaveFindingDeliveryReport(r.Context(), access.taskID, access.findingID, *input.EvidenceVersion, content, vector)
 	if errors.Is(err, db.ErrEvidenceConflict) || errors.Is(err, db.ErrTaskArchiveState) {
 		writeErr(w, http.StatusConflict, "证据已变化或任务正在归档，请刷新后重新保存")
 		return
@@ -173,44 +175,35 @@ func (s *Server) generateFindingDeliveryReport(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	traffic, err := s.m.pg.GetFindingTraffic(r.Context(), access.findingID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "读取已绑定流量失败："+err.Error())
+	ctx, finish, ok := s.startTaskBoundRun(r.Context(), access.taskID)
+	if !ok {
+		writeErr(w, http.StatusConflict, "任务正在停止或已停止，无法生成报告")
 		return
 	}
-	if traffic.Version != access.finding.EvidenceVersion {
-		writeErr(w, http.StatusConflict, "漏洞证据刚刚发生变化，请重新生成")
-		return
-	}
-	requestPacket, responsePacket, err := s.deliveryTrafficPackets(traffic.Bindings)
-	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "读取已绑定的真实流量失败："+err.Error())
-		return
-	}
-	draft, err := s.completeDeliveryReport(r.Context(), access,
-		requestPacket,
-		responsePacket,
-		traffic.Version,
-		len(traffic.Bindings) > 0,
-		deliveryEvidenceTimeIndex(traffic.Bindings),
-		deliveryEvidenceTestTimeHint(traffic.Bindings),
+	defer finish()
+	evidenceVersion := access.finding.EvidenceVersion
+	draft, err := s.completeDeliveryReport(ctx, access,
+		"",
+		"",
+		evidenceVersion,
+		false,
+		"没有关联流量采集时间。",
+		"测试时间未记录",
 	)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "生成交付报告草稿失败："+err.Error())
 		return
 	}
-	latestTraffic, err := s.m.pg.GetFindingTraffic(r.Context(), access.findingID)
+	latestFinding, err := s.m.pg.GetFinding(access.findingID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "复核漏洞证据版本失败")
 		return
 	}
-	if latestTraffic.Version != traffic.Version {
+	if latestFinding == nil || latestFinding.EvidenceVersion != evidenceVersion {
 		writeErr(w, http.StatusConflict, "生成期间漏洞证据发生变化，请重新生成")
 		return
 	}
-	draft.RequestPacket = requestPacket
-	draft.ResponsePacket = responsePacket
-	draft.EvidenceVersion = traffic.Version
+	draft.EvidenceVersion = evidenceVersion
 	draft.CVSSVector, ok = normalizeCVSS4BaseVector(draft.CVSSVector)
 	if !ok {
 		writeErr(w, http.StatusBadGateway, "模型返回的 CVSS 4.0 Base 向量无效，请重试")
@@ -427,31 +420,22 @@ func stripRedundantDeliveryDraftSubheading(content, section string) string {
 	return strings.TrimSpace(strings.Join(result, "\n"))
 }
 
-func ensureDeliveryBurpSection(content, evidencePacket, evidenceTransport string, synthetic bool) string {
-	packet := deliveryBurpEvidenceRequest(evidencePacket)
+func ensureDeliveryBurpSection(content, evidenceTransport string, synthetic bool) string {
 	isNonHTTP := evidenceTransport == "non-http" || evidenceTransport == "non_http"
-	if isNonHTTP || (evidenceTransport != "http" && packet == "" && strings.Contains(content, "Burp 不适用")) {
-		return ensureDeliveryNonHTTPBurpSection()
+	if isNonHTTP || strings.Contains(content, "Burp 不适用") {
+		return ensureDeliveryNonHTTPBurpSection(content)
 	}
 
 	var section strings.Builder
 	if synthetic {
 		section.WriteString("离线合成请求样例，不能直接发送到真实目标。\n")
 	}
-	section.WriteString("以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测，不代表已通过 Burp 发送或验证。认证信息按采集值保留；正文含二进制数据时以 Base64 留存，重放前须还原原始字节。\n")
-	if packet == "" {
-		packet = "<METHOD> <PATH> HTTP/1.1\r\nHost: <需从授权账号重新捕获>"
-		section.WriteString("原始请求未完整留存；此模板不能直接发送，缺失字段需从授权账号重新捕获。\n")
+	section.WriteString("以下请求包是交付报告的 Burp 复现包来源，供渗透测试工程师在授权目标中按利用顺序导入 Burp Repeater 复现或复测，不代表已通过 Burp 发送或验证。请求包不关联平台 HTTP 流量或内部证据编号；认证信息、业务参数和正文按报告原值保留。\n")
+	if content = strings.TrimSpace(content); content == "" {
+		section.WriteString("完整请求包尚未提供。保存前必须补齐至少一个包含请求行和 Host 的 http 代码块。")
 	} else {
-		var missingHost bool
-		packet, missingHost = deliveryBurpEnsureHostHeader(packet)
-		if missingHost {
-			section.WriteString("原始请求未记录 Host；当前请求含占位符，需从授权账号重新捕获后再发送。\n")
-		}
+		section.WriteString(content)
 	}
-	section.WriteString("```http\n")
-	section.WriteString(packet)
-	section.WriteString("\n```")
 	return strings.TrimSpace(section.String())
 }
 
@@ -478,8 +462,18 @@ func deliveryBurpEnsureHostHeader(packet string) (string, bool) {
 	return strings.Join(lines, "\r\n"), true
 }
 
-func ensureDeliveryNonHTTPBurpSection() string {
-	return "Burp 不适用：本次证据为本地命令或终端输出。"
+func ensureDeliveryNonHTTPBurpSection(content string) string {
+	parts := []string{"Burp 不适用：本次为非 HTTP 测试。"}
+	supplements, err := deliveryBurpSupplementSections(content)
+	if err != nil {
+		return strings.Join(append(parts, strings.TrimSpace(content)), "\n\n")
+	}
+	for _, heading := range []string{deliveryEncryptionHeading, deliveryPoCScriptHeading} {
+		if supplement := strings.TrimSpace(supplements[heading]); supplement != "" {
+			parts = append(parts, "### "+heading+"\n\n"+supplement)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func ensureDeliverySyntheticBoundary(content string) string {
@@ -1636,15 +1630,14 @@ func parseDeliveryReportDraft(
 	evidenceVersion int64,
 ) (deliveryReportDraft, error) {
 	text := strings.TrimSpace(message.Text())
-	text = strings.TrimPrefix(text, "```json")
-	text = strings.TrimPrefix(text, "```")
-	text = strings.TrimSuffix(strings.TrimSpace(text), "```")
 	contentBlockTypes := make([]string, 0, len(message.Content))
 	for _, block := range message.Content {
 		contentBlockTypes = append(contentBlockTypes, string(block.Type))
 	}
 	var draft deliveryReportDraft
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &draft); err != nil {
+	if jsonDraft, ok := parseDeliveryReportJSONDraft(text); ok {
+		draft = jsonDraft
+	} else {
 		if markdownDraft, ok := parseDeliveryReportMarkdownDraft(text); ok {
 			draft = markdownDraft
 		} else {
@@ -1652,6 +1645,11 @@ func parseDeliveryReportDraft(
 				cause: errDeliveryReportInvalidJSON, raw: text, stopReason: stopReason,
 				contentBlockType: contentBlockTypes, outputTokens: usage.OutputTokens,
 			}
+		}
+	}
+	if strings.TrimSpace(draft.CVSSVector) == "" {
+		if vector, ok := deliveryReportCVSSVectorFromText(text); ok {
+			draft.CVSSVector = vector
 		}
 	}
 	if hint := strings.TrimSpace(input["cvss_vector_hint"]); hint != "" {
@@ -1684,14 +1682,8 @@ func parseDeliveryReportDraft(
 	draft.TestProcess = ensureDeliveryDraftTestTime(draft.TestProcess, input["test_time_hint"])
 	draft.BurpReproduction = stripDeliveryDraftSectionHeading(draft.BurpReproduction, "Burp 复现")
 	draft.BurpReproduction = stripRedundantDeliveryDraftSubheading(draft.BurpReproduction, "Burp 复现")
-	burpEvidence := strings.Join([]string{
-		input["request_packet"],
-		input["evidence"],
-		input["existing_detailed_report"],
-	}, "\n")
 	draft.BurpReproduction = ensureDeliveryBurpSection(
 		draft.BurpReproduction,
-		burpEvidence,
 		input["evidence_transport"],
 		strings.EqualFold(strings.TrimSpace(input["synthetic"]), "true"),
 	)
@@ -1703,6 +1695,9 @@ func parseDeliveryReportDraft(
 	draft.TestProcess = normalizeDeliveryNarrative(normalizeStructuredDeliveryTestProcess(draft.TestProcess), true)
 	draft.AttackChain = stripDeliveryDraftSectionHeading(draft.AttackChain, "攻击链路")
 	draft.AttackChain = stripRedundantDeliveryDraftSubheading(draft.AttackChain, "攻击链路")
+	if strings.TrimSpace(draft.AttackChain) == "" {
+		draft.AttackChain = deliveryFallbackAttackChain(input["request_line_index"])
+	}
 	draft.AttackChain = ensureDeliveryAttackChainTextFenceWithEvidence(
 		draft.AttackChain,
 		input["request_packet"],
@@ -1724,6 +1719,118 @@ func parseDeliveryReportDraft(
 	}
 	draft.EvidenceVersion = evidenceVersion
 	return draft, nil
+}
+
+// parseDeliveryReportJSONDraft accepts the JSON object even when a provider
+// adds a short preface or wraps it in a fenced block. Providers occasionally do
+// that despite the system instruction; refusing an otherwise complete draft
+// leaves the operator with a generic 502 and no report to review.
+func parseDeliveryReportJSONDraft(text string) (deliveryReportDraft, bool) {
+	for _, candidate := range deliveryReportJSONCandidates(text) {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(candidate), &fields); err != nil {
+			continue
+		}
+		if fields == nil {
+			continue
+		}
+		var draft deliveryReportDraft
+		if err := json.Unmarshal([]byte(candidate), &draft); err == nil {
+			return draft, true
+		}
+	}
+	return deliveryReportDraft{}, false
+}
+
+func deliveryReportJSONCandidates(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	candidates := []string{text}
+	stack := make([]int, 0, 2)
+	inString, escaped := false, false
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if char == '\\' {
+				escaped = true
+			} else if char == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch char {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, index)
+		case '}':
+			if len(stack) == 0 {
+				continue
+			}
+			start := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			candidates = append(candidates, text[start:index+1])
+		}
+	}
+	return candidates
+}
+
+func deliveryReportCVSSVectorFromText(text string) (string, bool) {
+	const prefix = "CVSS:4.0/"
+	for offset := 0; offset < len(text); {
+		relative := strings.Index(text[offset:], prefix)
+		if relative < 0 {
+			break
+		}
+		start := offset + relative
+		remaining := text[start:]
+		candidate := remaining
+		if fields := strings.Fields(remaining); len(fields) > 0 {
+			candidate = fields[0]
+		}
+		candidate = strings.Trim(candidate, "`'\"，,。；;*_)\\]}")
+		if vector, ok := normalizeCVSS4BaseVector(candidate); ok {
+			return vector, true
+		}
+		offset = start + len(prefix)
+	}
+	return "", false
+}
+
+// deliveryFallbackAttackChain never invents discovery steps. It keeps the
+// report structurally complete while making the missing history explicit.
+func deliveryFallbackAttackChain(requestLineIndex string) string {
+	requests := make([]string, 0)
+	for _, line := range strings.Split(requestLineIndex, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		for index := 0; index+1 < len(fields); index++ {
+			if deliveryHTTPMethod(fields[index]+" "+fields[index+1]) == "" {
+				continue
+			}
+			requests = append(requests, fields[index]+" "+fields[index+1])
+			break
+		}
+	}
+	if len(requests) == 0 {
+		return "已记录的验证过程\n└─ 发现过程未完整记录；已确认结论和未验证范围见测试过程。"
+	}
+	var chain strings.Builder
+	chain.WriteString("已记录的验证请求")
+	for index, request := range requests {
+		last := index == len(requests)-1
+		branch, childIndent := "├─", "│  "
+		if last {
+			branch, childIndent = "└─", "   "
+		}
+		fmt.Fprintf(&chain, "\n%s %s\n%s└─ 结果：请求对应的验证结果见测试过程。", branch, request, childIndent)
+	}
+	return chain.String()
 }
 
 func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
@@ -1774,10 +1881,14 @@ func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
 		}
 		sections = append(sections, section{name: name, start: start, headingAt: offset})
 	})
-	if !valid || !closed || len(sections) != 5 {
+	if !valid || !closed || (len(sections) != 4 && len(sections) != 5) {
 		return deliveryReportDraft{}, false
 	}
-	expected := []string{"描述", "攻击链路", "测试过程", "Burp 复现", "修复建议"}
+	expected := []string{"描述", "攻击链路", "测试过程"}
+	if len(sections) == 5 {
+		expected = append(expected, "Burp 复现")
+	}
+	expected = append(expected, "修复建议")
 	for index, section := range sections {
 		if section.name != expected[index] || (index > 0 && section.headingAt <= sections[index-1].headingAt) {
 			return deliveryReportDraft{}, false
@@ -1791,11 +1902,13 @@ func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
 		return strings.TrimSpace(text[sections[index].start:end])
 	}
 	draft := deliveryReportDraft{
-		Description:      body(0),
-		AttackChain:      body(1),
-		TestProcess:      body(2),
-		BurpReproduction: body(3),
-		Remediation:      body(4),
+		Description: body(0),
+		AttackChain: body(1),
+		TestProcess: body(2),
+		Remediation: body(len(sections) - 1),
+	}
+	if len(sections) == 5 {
+		draft.BurpReproduction = body(3)
 	}
 	for _, line := range strings.Split(text, "\n") {
 		if index := strings.Index(line, "CVSS:4.0/"); index >= 0 {
@@ -1822,7 +1935,7 @@ func (s *Server) deliveryTrafficPackets(bindings []db.FindingTrafficBinding) (st
 	store := s.evidenceStore()
 	requests := make([]string, 0, len(bindings))
 	responses := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
+	for index, binding := range bindings {
 		requestPacket, err := deliveryHTTPPacket(store, binding.Snapshot, "request")
 		if err != nil {
 			return "", "", err
@@ -1831,7 +1944,11 @@ func (s *Server) deliveryTrafficPackets(bindings []db.FindingTrafficBinding) (st
 		if err != nil {
 			return "", "", err
 		}
-		label := fmt.Sprintf("证据绑定 %d（%s）", binding.ID, deliveryBindingRoleLabel(binding.Role))
+		description := strings.TrimSpace(binding.Note)
+		if description == "" {
+			description = "实际触发漏洞的请求"
+		}
+		label := fmt.Sprintf("复现步骤 %d：%s", index+1, description)
 		requests = append(requests, label+"\n"+requestPacket)
 		responses = append(responses, label+"\n"+responsePacket)
 	}
@@ -1854,7 +1971,7 @@ func deliveryBindingRoleLabel(role string) string {
 	case "baseline":
 		return "测试基线"
 	case "proof":
-		return "漏洞验证"
+		return "复现链路"
 	case "verification":
 		return "复核证据"
 	case "supporting":
@@ -1862,6 +1979,16 @@ func deliveryBindingRoleLabel(role string) string {
 	default:
 		return "流量证据"
 	}
+}
+
+func deliveryReproductionBindings(bindings []db.FindingTrafficBinding) []db.FindingTrafficBinding {
+	chain := make([]db.FindingTrafficBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		if binding.Role == "proof" {
+			chain = append(chain, binding)
+		}
+	}
+	return chain
 }
 
 func (s *Server) appendDeliveryTrafficEvidence(ctx context.Context, findingID, evidenceVersion int64, report string) (string, error) {
@@ -1873,11 +2000,22 @@ func (s *Server) appendDeliveryTrafficEvidence(ctx context.Context, findingID, e
 	if traffic == nil || traffic.Version != evidenceVersion {
 		return "", db.ErrEvidenceConflict
 	}
-	appendix, err := renderDeliveryTrafficEvidence(s.evidenceStore(), traffic.Bindings)
+	appendix, err := renderDeliveryReproductionEvidence(s.evidenceStore(), traffic.Bindings)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimRight(report, "\n") + "\n\n" + deliveryEvidenceAppendixMarker + "\n" + appendix, nil
+}
+
+func renderDeliveryReproductionEvidence(store *evidence.Store, bindings []db.FindingTrafficBinding) (string, error) {
+	if len(bindings) == 0 {
+		return renderDeliveryTrafficEvidence(store, nil)
+	}
+	chain := deliveryReproductionBindings(bindings)
+	if len(chain) == 0 {
+		return "### 复现链路的 HTTP 请求与响应\n\n该漏洞已绑定 HTTP 流量，但尚未标记实际触发漏洞的复现链路；请在关联流量中按利用顺序标记后重新生成报告。", nil
+	}
+	return renderDeliveryTrafficEvidence(store, chain)
 }
 
 func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingTrafficBinding) (string, error) {
@@ -1888,8 +2026,8 @@ func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingT
 		return "", err
 	}
 	var out strings.Builder
-	out.WriteString("### 平台留存的 HTTP 请求与响应\n\n以下内容取自本漏洞绑定的 ARTEX 流量证据。头部由平台采集时整理，协议首行、头部顺序和换行格式可能与网络原始字节不同；正文读取完整留存内容。这里不补造协议版本、缺失请求头或响应头。每个代码块仅含一条留存报文，复现时应核对目标协议、TLS 和认证状态。\n")
-	for _, binding := range bindings {
+	out.WriteString("### 复现链路的 HTTP 请求与响应\n\n以下内容是按利用顺序标记的复现链路。头部由平台采集时整理，协议首行、头部顺序和换行格式可能与网络原始字节不同；正文读取完整留存内容。每个步骤保留请求和当时响应：请求可导入 Burp Repeater 或用于 Python 自动复现，响应用于核对预期结果。\n")
+	for index, binding := range bindings {
 		request, requestBinary, err := readDeliveryHTTPPacket(store, binding.Snapshot, "request")
 		if err != nil {
 			return "", err
@@ -1902,9 +2040,13 @@ func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingT
 		if binding.Snapshot.CapturedAt > 0 {
 			capturedAt = time.Unix(binding.Snapshot.CapturedAt, 0).In(time.FixedZone("UTC+08:00", 8*60*60)).Format(time.RFC3339)
 		}
-		fmt.Fprintf(&out, "\n#### 证据绑定 %d\n\n- 角色：%s\n- 来源：ARTEX 平台流量\n- 源流量编号：%s\n- 采集时间：%s\n- 请求地址：%s\n- 用途：%s\n",
-			binding.ID, deliveryBindingRoleLabel(binding.Role), deliveryEvidenceMetadata(binding.Snapshot.SourceTrafficID),
-			capturedAt, deliveryEvidenceMetadata(binding.Snapshot.URL), deliveryEvidenceMetadata(binding.Note))
+		description := strings.TrimSpace(binding.Note)
+		if description == "" {
+			description = "实际触发漏洞的请求"
+		}
+		fmt.Fprintf(&out, "\n#### 复现步骤 %d：%s\n\n- 采集时间：%s\n- 请求地址：%s\n- 用途：%s\n",
+			index+1, deliveryEvidenceMetadata(description), capturedAt,
+			deliveryEvidenceMetadata(binding.Snapshot.URL), deliveryEvidenceMetadata(description))
 		out.WriteString("\n##### 请求包\n\n")
 		writeDeliveryPacketNotice(&out, binding.Snapshot.ReqHead, requestBinary)
 		out.WriteString(markdownPacketBlock(request))
@@ -1946,21 +2088,7 @@ func stripDeliveryTrafficEvidence(report string) string {
 }
 
 func markdownPacketBlock(packet string) string {
-	longest := 2
-	for i := 0; i < len(packet); {
-		if packet[i] != '`' {
-			i++
-			continue
-		}
-		start := i
-		for i < len(packet) && packet[i] == '`' {
-			i++
-		}
-		if run := i - start; run > longest {
-			longest = run
-		}
-	}
-	fence := strings.Repeat("`", longest+1)
+	fence := report.EvidenceFence(packet)
 	return fence + "http\n" + packet + "\n" + fence
 }
 

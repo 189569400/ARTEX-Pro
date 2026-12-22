@@ -2,7 +2,9 @@ package db
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +244,246 @@ func (s *ExplorationStore) OriginFactID() (int64, error) {
 	return id, err
 }
 
+const maxTargetHoneypotServiceAuditAssetBatch = 64
+
+type targetHoneypotServiceAuditInventory struct {
+	Type        string        `json:"type"`
+	IP          string        `json:"ip"`
+	Domain      string        `json:"domain"`
+	URL         string        `json:"url"`
+	Port        int           `json:"port"`
+	ServiceType string        `json:"service_type"`
+	ServiceName string        `json:"service_name"`
+	OpenPorts   []PortService `json:"open_ports"`
+}
+
+func targetHoneypotServiceAuditInventoryHash(inventory targetHoneypotServiceAuditInventory) (string, error) {
+	sort.Slice(inventory.OpenPorts, func(i, j int) bool {
+		if inventory.OpenPorts[i].Port != inventory.OpenPorts[j].Port {
+			return inventory.OpenPorts[i].Port < inventory.OpenPorts[j].Port
+		}
+		return inventory.OpenPorts[i].Service < inventory.OpenPorts[j].Service
+	})
+	payload, err := json.Marshal(inventory)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(payload)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+// EnsureTargetHoneypotServiceAuditIntent returns an active audit or schedules one
+// bounded read-only audit for task-authorized service inventory not yet audited.
+// The boolean is true while a worker must finish that audit before planning resumes.
+func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, assetIDs []int64) (int64, bool, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || taskID <= 0 {
+		return 0, false, fmt.Errorf("task and exploration store are required")
+	}
+	if len(assetIDs) == 0 {
+		return 0, false, nil
+	}
+
+	requested := make(map[int64]struct{}, len(assetIDs))
+	for _, id := range assetIDs {
+		if id <= 0 {
+			return 0, false, fmt.Errorf("asset ids must be positive")
+		}
+		requested[id] = struct{}{}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var explorationID int64
+	var enabled bool
+	err = tx.QueryRow(`
+		SELECT exploration_id, anti_honeypot_enabled
+		FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&explorationID, &enabled)
+	if err != nil {
+		return 0, false, err
+	}
+	if explorationID != s.expID {
+		return 0, false, fmt.Errorf("task does not belong to this exploration")
+	}
+	if !enabled {
+		return 0, false, nil
+	}
+
+	var pendingIntentID sql.NullInt64
+	err = tx.QueryRow(`
+		SELECT id
+		FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='intent'
+		  AND payload->>'target_honeypot_service_audit'='true'
+		  AND state IN ('open','running','paused')
+		ORDER BY id LIMIT 1`, s.expID).Scan(&pendingIntentID)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	if pendingIntentID.Valid {
+		return pendingIntentID.Int64, true, nil
+	}
+	portPolicy, err := loadTaskPortPolicy(tx, taskID)
+	if err != nil {
+		return 0, false, fmt.Errorf("load task port policy for service audit: %w", err)
+	}
+
+	requestedIDs := make([]int64, 0, len(requested))
+	for id := range requested {
+		requestedIDs = append(requestedIDs, id)
+	}
+	sort.Slice(requestedIDs, func(i, j int) bool { return requestedIDs[i] < requestedIDs[j] })
+
+	rows, err := tx.Query(`SELECT id, type, COALESCE(ip,''), COALESCE(domain,''), COALESCE(url,''),
+			COALESCE(port,0), COALESCE(service_type,''), COALESCE(service_name,''),
+			COALESCE(array_to_json(open_ports)::text,'[]')
+			FROM assets WHERE id=ANY($2) AND $1=ANY(task_ids)
+			  AND type IN ('ip','service','endpoint') ORDER BY id`, taskID, requestedIDs)
+	if err != nil {
+		return 0, false, err
+	}
+	validated := make([]int64, 0, len(requestedIDs))
+	inventoryHashes := make(map[int64]string, len(requestedIDs))
+	for rows.Next() {
+		var id int64
+		var inventory targetHoneypotServiceAuditInventory
+		var openPortsJSON []byte
+		if err := rows.Scan(&id, &inventory.Type, &inventory.IP, &inventory.Domain, &inventory.URL,
+			&inventory.Port, &inventory.ServiceType, &inventory.ServiceName, &openPortsJSON); err != nil {
+			rows.Close()
+			return 0, false, err
+		}
+		if len(openPortsJSON) > 0 {
+			if err := json.Unmarshal(openPortsJSON, &inventory.OpenPorts); err != nil {
+				rows.Close()
+				return 0, false, fmt.Errorf("decode target honeypot service inventory: %w", err)
+			}
+		}
+		fingerprint, err := targetHoneypotServiceAuditInventoryHash(inventory)
+		if err != nil {
+			rows.Close()
+			return 0, false, fmt.Errorf("hash target honeypot service inventory: %w", err)
+		}
+		validated = append(validated, id)
+		inventoryHashes[id] = fingerprint
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, false, err
+	}
+	if len(validated) == 0 {
+		return 0, false, nil
+	}
+
+	// A completed audit can still contain transient Runner failures; keep those
+	// assets eligible until the bounded probe budget is exhausted or they succeed.
+	probeRetryWhere := `probe.task_id=$2 AND probe.asset_id=anchor.asset_id
+		AND probe.status='suspected' AND probe.signal='service_observation'
+		AND probe.probe_attempts < $3
+		AND (probe.probe_status IN ('pending','failed')
+		     OR (probe.probe_status='running' AND probe.probe_started_at < NOW()-INTERVAL '5 minutes'))`
+	probeRetryWhere, probeRetryArgs := appendTaskPortPolicySQL(
+		portPolicy, "probe.target_port", probeRetryWhere,
+		[]any{s.expID, taskID, MaxTaskTargetHoneypotProbeAttempts},
+	)
+	coveredRows, err := tx.Query(fmt.Sprintf(`
+		SELECT DISTINCT anchor.asset_id,
+		       audit.payload->'target_honeypot_service_inventory_hashes'->>(anchor.asset_id::text)
+		FROM exploration_nodes audit
+		JOIN exploration_anchors anchor ON anchor.node_id=audit.id
+		WHERE audit.exploration_id=$1 AND audit.kind='intent'
+		  AND audit.payload->>'target_honeypot_service_audit'='true'
+		  AND audit.state='done'
+		  AND audit.payload ? 'target_honeypot_service_inventory_hashes'
+		  AND NOT EXISTS (
+			SELECT 1 FROM task_target_honeypots probe WHERE %s
+		  )`, probeRetryWhere), probeRetryArgs...)
+	if err != nil {
+		return 0, false, err
+	}
+	covered := make(map[int64]struct{})
+	for coveredRows.Next() {
+		var assetID int64
+		var fingerprint sql.NullString
+		if err := coveredRows.Scan(&assetID, &fingerprint); err != nil {
+			coveredRows.Close()
+			return 0, false, err
+		}
+		if fingerprint.Valid && fingerprint.String == inventoryHashes[assetID] {
+			covered[assetID] = struct{}{}
+		}
+	}
+	if err := coveredRows.Err(); err != nil {
+		coveredRows.Close()
+		return 0, false, err
+	}
+	if err := coveredRows.Close(); err != nil {
+		return 0, false, err
+	}
+
+	assetIDs = assetIDs[:0]
+	for _, id := range validated {
+		if _, exists := covered[id]; !exists {
+			assetIDs = append(assetIDs, id)
+		}
+	}
+	if len(assetIDs) == 0 {
+		return 0, false, nil
+	}
+	if len(assetIDs) > maxTargetHoneypotServiceAuditAssetBatch {
+		assetIDs = assetIDs[:maxTargetHoneypotServiceAuditAssetBatch]
+	}
+	hashesForBatch := make(map[string]string, len(assetIDs))
+	for _, id := range assetIDs {
+		hashesForBatch[strconv.FormatInt(id, 10)] = inventoryHashes[id]
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"summary":                                  "对任务已授权资产清单中的服务执行只读核验，并将响应交由蜜罐识别模型评估",
+		"target_honeypot_service_audit":            true,
+		"target_honeypot_service_asset_ids":        assetIDs,
+		"target_honeypot_service_inventory_hashes": hashesForBatch,
+		"asset_ids":                                assetIDs,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	var intentID int64
+	if err := tx.QueryRow(`
+		INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+		VALUES ($1,'intent',$2,9,'open','planner') RETURNING id`, s.expID, string(payload)).Scan(&intentID); err != nil {
+		return 0, false, err
+	}
+	for _, assetID := range assetIDs {
+		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, intentID, assetID); err != nil {
+			return 0, false, err
+		}
+	}
+	var originID sql.NullInt64
+	if err := tx.QueryRow(`
+		SELECT id FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID).Scan(&originID); err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	if originID.Valid {
+		if _, err := tx.Exec(`
+			INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+			VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.expID, originID.Int64, RelDerivedFrom, intentID); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return intentID, true, nil
+}
+
 // Anchor records a node→asset reference edge (many-to-many): it captures which
 // global assets an exploration node touched, as lineage/provenance. The asset
 // graph itself is global and shared — anchoring no longer gates visibility (any
@@ -253,6 +495,37 @@ func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	}
 	_, err := s.db.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID)
 	return err
+}
+
+// IntentAssetIDs preserves task-local endpoint context when an intent's fact omits explicit asset IDs.
+func (s *ExplorationStore) IntentAssetIDs(intentID int64) ([]int64, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || intentID <= 0 {
+		return nil, fmt.Errorf("exploration and intent are required")
+	}
+	rows, err := s.db.Query(`
+SELECT asset.id
+FROM exploration_nodes intent
+JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+JOIN assets asset ON asset.id=anchor.asset_id
+JOIN tasks task ON task.exploration_id=intent.exploration_id AND task.id=ANY(asset.task_ids)
+WHERE intent.id=$2 AND intent.exploration_id=$1 AND intent.kind='intent'
+  AND task.deleted_at IS NULL AND asset.type IN ('ip','service','endpoint')
+ORDER BY asset.id
+LIMIT $3`, s.expID, intentID, maxTargetHoneypotServiceAuditAssetBatch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var assetIDs []int64
+	for rows.Next() {
+		var assetID int64
+		if err := rows.Scan(&assetID); err != nil {
+			return nil, err
+		}
+		assetIDs = append(assetIDs, assetID)
+	}
+	return assetIDs, rows.Err()
 }
 
 // Link adds a typed exploration edge (idempotent).
@@ -1318,11 +1591,9 @@ type TaskListMetrics struct {
 	IncompleteFindingReports int
 }
 
-// TaskListMetricsAll returns list aggregates for every live task in one query.
-// The lateral lookups use the per-exploration indexes instead of grouping the
-// complete activity history on every poll.
-func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
-	rows, err := d.Query(`
+// The lateral lookups use per-task/per-exploration indexes for both the list
+// and a single task. Keep the filters and ledger totals identical in both views.
+var taskListMetricsSQL = `
 		SELECT task.exploration_id,
 		       COALESCE(token_metrics.input_tokens,0),
 		       COALESCE(token_metrics.output_tokens,0),
@@ -1341,10 +1612,10 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
 			       SUM(output_tokens) AS output_tokens,
-			       SUM(cache_read_tokens) AS cache_read_tokens,
-			       SUM(cache_write_tokens) AS cache_write_tokens
-			FROM activity
-			WHERE exploration_id=task.exploration_id AND kind='result'
+			       SUM(cache_read) AS cache_read_tokens,
+			       SUM(cache_write) AS cache_write_tokens
+			FROM llm_usage
+			WHERE task_id=task.id::text
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
 			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
@@ -1377,33 +1648,52 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			       ) AS incomplete_reports
 			FROM findings f
 			LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
-			WHERE f.task_id=task.id
+			WHERE f.task_id=task.id AND ` + findingTargetHoneypotNotSuppressedSQL + `
 		) finding_metrics ON true
-		WHERE task.deleted_at IS NULL`)
+		WHERE task.deleted_at IS NULL`
+
+func scanTaskListMetrics(row interface{ Scan(...any) error }) (int64, TaskListMetrics, error) {
+	var explorationID int64
+	var metrics TaskListMetrics
+	err := row.Scan(
+		&explorationID,
+		&metrics.Tokens.InputTokens,
+		&metrics.Tokens.OutputTokens,
+		&metrics.Tokens.CacheReadTokens,
+		&metrics.Tokens.CacheWriteTokens,
+		&metrics.LastActivity,
+		&metrics.Goals.Total,
+		&metrics.Goals.Met,
+		&metrics.RunningIntents,
+		&metrics.Findings.Critical,
+		&metrics.Findings.High,
+		&metrics.Findings.Medium,
+		&metrics.Findings.Low,
+		&metrics.IncompleteFindingReports,
+	)
+	if err != nil {
+		return 0, TaskListMetrics{}, err
+	}
+	return explorationID, metrics, nil
+}
+
+// TaskListMetricsForTask restricts the outer query before aggregating its history.
+func (d *DB) TaskListMetricsForTask(taskID int64) (TaskListMetrics, error) {
+	_, metrics, err := scanTaskListMetrics(d.QueryRow(taskListMetricsSQL+" AND task.id=$1", taskID))
+	return metrics, err
+}
+
+// TaskListMetricsAll returns list aggregates for every live task in one query.
+func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
+	rows, err := d.Query(taskListMetricsSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[int64]TaskListMetrics{}
 	for rows.Next() {
-		var explorationID int64
-		var metrics TaskListMetrics
-		if err := rows.Scan(
-			&explorationID,
-			&metrics.Tokens.InputTokens,
-			&metrics.Tokens.OutputTokens,
-			&metrics.Tokens.CacheReadTokens,
-			&metrics.Tokens.CacheWriteTokens,
-			&metrics.LastActivity,
-			&metrics.Goals.Total,
-			&metrics.Goals.Met,
-			&metrics.RunningIntents,
-			&metrics.Findings.Critical,
-			&metrics.Findings.High,
-			&metrics.Findings.Medium,
-			&metrics.Findings.Low,
-			&metrics.IncompleteFindingReports,
-		); err != nil {
+		explorationID, metrics, err := scanTaskListMetrics(rows)
+		if err != nil {
 			return nil, err
 		}
 		out[explorationID] = metrics
@@ -1906,6 +2196,256 @@ type AssetRef struct {
 	Summary      string `json:"summary"`
 	SourceTaskID int64  `json:"source_task_id,omitempty"`
 	Inherited    bool   `json:"inherited,omitempty"`
+}
+
+// AssetFactEvidence is a fact anchored to one asset and produced by a terminal
+// intent in this exploration.
+type AssetFactEvidence struct {
+	AssetID     int64
+	FactID      int64
+	IntentID    int64
+	IntentState string
+	Payload     json.RawMessage
+}
+
+// AssetActivityEvidence is an endpoint-scoped tool call and its result from a
+// terminal Worker intent that was anchored to the asset.
+type AssetActivityEvidence struct {
+	AssetID     int64
+	ActivityID  int64
+	IntentID    int64
+	IntentState string
+	ToolUseID   string
+	Kind        string
+	Tool        string
+	IsError     bool
+	Summary     string
+	Detail      string
+}
+
+// AssetFactsFromTerminalIntents returns the newest facts anchored to an asset
+// that were yielded by completed work. Keeping the joins in one bounded query
+// avoids per-intent round trips while checking the provenance boundary.
+func (s *ExplorationStore) AssetFactsFromTerminalIntents(assetID int64, limit int) ([]AssetFactEvidence, error) {
+	if assetID <= 0 {
+		return nil, nil
+	}
+	return s.AssetFactsFromAssets([]int64{assetID}, limit)
+}
+
+// AssetFactsFromAssets returns task-exploration facts for an ordered set of
+// task-scoped assets. The asset order preserves endpoint relevance while one
+// latest fact per asset is favored before additional facts from any asset.
+func (s *ExplorationStore) AssetFactsFromAssets(assetIDs []int64, limit int) ([]AssetFactEvidence, error) {
+	return s.AssetFactsFromAssetsForIntent(assetIDs, limit, 0)
+}
+
+// AssetFactsFromAssetsForIntent also admits facts from the named running intent.
+// Other in-progress intents remain excluded so endpoint assessments can compare
+// routes already observed by their own Worker without reading unrelated drafts.
+func (s *ExplorationStore) AssetFactsFromAssetsForIntent(assetIDs []int64, limit int, currentIntentID int64) ([]AssetFactEvidence, error) {
+	if currentIntentID < 0 {
+		return nil, fmt.Errorf("current intent id must not be negative")
+	}
+	var currentIntentIDs []int64
+	if currentIntentID > 0 {
+		currentIntentIDs = []int64{currentIntentID}
+	}
+	return s.AssetFactsFromAssetsForIntents(assetIDs, limit, currentIntentIDs)
+}
+
+// AssetFactsFromAssetsForIntents includes facts from any listed running intent;
+// callers use it while reporting facts before those intents reach a terminal state.
+func (s *ExplorationStore) AssetFactsFromAssetsForIntents(assetIDs []int64, limit int, currentIntentIDs []int64) ([]AssetFactEvidence, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || len(assetIDs) == 0 {
+		return nil, nil
+	}
+	currentIntents := make([]int64, 0, len(currentIntentIDs))
+	seenIntents := make(map[int64]struct{}, len(currentIntentIDs))
+	for _, intentID := range currentIntentIDs {
+		if intentID <= 0 {
+			return nil, fmt.Errorf("current intent ids must be positive")
+		}
+		if _, exists := seenIntents[intentID]; exists {
+			continue
+		}
+		seenIntents[intentID] = struct{}{}
+		currentIntents = append(currentIntents, intentID)
+	}
+	ordered := make([]int64, 0, len(assetIDs))
+	seen := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, fmt.Errorf("asset ids must be positive")
+		}
+		if _, exists := seen[assetID]; exists {
+			continue
+		}
+		seen[assetID] = struct{}{}
+		ordered = append(ordered, assetID)
+	}
+	if len(ordered) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 64 {
+		limit = 64
+	}
+	rows, err := s.db.Query(`
+WITH asset_priority AS (
+	SELECT requested.asset_id, requested.ordinality AS asset_rank
+	FROM unnest($1::bigint[]) WITH ORDINALITY AS requested(asset_id, ordinality)
+	), fact_sources AS (
+	SELECT ea.asset_id, fact.id AS fact_id, intent.id AS intent_id, intent.state AS intent_state,
+	       fact.payload, intent.completed_at, asset_priority.asset_rank,
+	       ROW_NUMBER() OVER (
+		   PARTITION BY fact.id
+		   ORDER BY asset_priority.asset_rank, CASE WHEN intent.id = ANY($7::bigint[]) THEN 0 ELSE 1 END,
+		            intent.completed_at DESC NULLS LAST, intent.id DESC
+	       ) AS source_rank
+	FROM exploration_anchors ea
+	JOIN asset_priority ON asset_priority.asset_id = ea.asset_id
+	JOIN exploration_nodes fact
+	  ON fact.id = ea.node_id AND fact.exploration_id = $2 AND fact.kind = $4
+	JOIN exploration_edges yielded
+	  ON yielded.exploration_id = fact.exploration_id
+	 AND yielded.dst_id = fact.id AND yielded.rel = $5
+	JOIN exploration_nodes intent
+	  ON intent.id = yielded.src_id AND intent.exploration_id = fact.exploration_id
+	 AND intent.kind = $6
+	 AND (intent.state IN ('done','blocked','exhausted','stopped') OR
+	      (intent.id = ANY($7::bigint[]) AND intent.state='running'))
+), eligible AS (
+	SELECT asset_id, fact_id, intent_id, intent_state, payload, completed_at, asset_rank,
+	       ROW_NUMBER() OVER (
+		   PARTITION BY asset_id
+	   ORDER BY CASE WHEN intent_id = ANY($7::bigint[]) THEN 0 ELSE 1 END,
+	            completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	       ) AS asset_fact_rank
+	FROM fact_sources
+	WHERE source_rank=1
+)
+SELECT asset_id, fact_id, intent_id, intent_state, payload
+FROM eligible
+	ORDER BY asset_fact_rank, asset_rank, CASE WHEN intent_id = ANY($7::bigint[]) THEN 0 ELSE 1 END,
+	         completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	LIMIT $3`, ordered, s.expID, limit, KindFact, RelYields, KindIntent, currentIntents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AssetFactEvidence
+	for rows.Next() {
+		var item AssetFactEvidence
+		var payload []byte
+		if err := rows.Scan(&item.AssetID, &item.FactID, &item.IntentID, &item.IntentState, &payload); err != nil {
+			return nil, err
+		}
+		item.Payload = json.RawMessage(payload)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// AssetActivitiesForEndpoint returns bounded tool calls that explicitly mention
+// one of the supplied endpoint tokens, plus each matched call's paired result.
+// Only terminal Worker intents anchored to the requested assets are eligible.
+func (s *ExplorationStore) AssetActivitiesForEndpoint(assetIDs []int64, endpointPatterns []string, limit int) ([]AssetActivityEvidence, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || len(assetIDs) == 0 || len(endpointPatterns) == 0 {
+		return nil, nil
+	}
+
+	ordered := make([]int64, 0, len(assetIDs))
+	seenAssets := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, fmt.Errorf("asset ids must be positive")
+		}
+		if _, exists := seenAssets[assetID]; exists {
+			continue
+		}
+		seenAssets[assetID] = struct{}{}
+		ordered = append(ordered, assetID)
+	}
+	patterns := make([]string, 0, len(endpointPatterns))
+	seenPatterns := make(map[string]struct{}, len(endpointPatterns))
+	for _, pattern := range endpointPatterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if len(pattern) > 512 {
+			return nil, fmt.Errorf("endpoint pattern exceeds 512 bytes")
+		}
+		if _, exists := seenPatterns[pattern]; exists {
+			continue
+		}
+		seenPatterns[pattern] = struct{}{}
+		patterns = append(patterns, pattern)
+	}
+	if len(ordered) == 0 || len(patterns) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 64 {
+		limit = 64
+	}
+
+	rows, err := s.db.Query(`
+WITH asset_priority AS (
+	SELECT requested.asset_id, requested.ordinality AS asset_rank
+	FROM unnest($1::bigint[]) WITH ORDINALITY AS requested(asset_id, ordinality)
+), intent_sources AS (
+	SELECT anchor.asset_id, intent.id AS intent_id, intent.state AS intent_state,
+	       intent.completed_at, asset_priority.asset_rank,
+	       ROW_NUMBER() OVER (PARTITION BY intent.id ORDER BY asset_priority.asset_rank) AS source_rank
+	FROM exploration_anchors anchor
+	JOIN asset_priority ON asset_priority.asset_id=anchor.asset_id
+	JOIN exploration_nodes intent
+	  ON intent.id=anchor.node_id AND intent.exploration_id=$2 AND intent.kind='intent'
+	 AND intent.state IN ('done','blocked','exhausted','stopped')
+), eligible_intents AS (
+	SELECT asset_id, intent_id, intent_state, completed_at, asset_rank
+	FROM intent_sources WHERE source_rank=1
+), matched_calls AS (
+	SELECT eligible.asset_id, eligible.intent_id, eligible.intent_state, eligible.asset_rank,
+	       tool_use.tool_use_id,
+	       ROW_NUMBER() OVER (ORDER BY eligible.asset_rank, eligible.completed_at DESC NULLS LAST, tool_use.id DESC) AS call_rank
+	FROM eligible_intents eligible
+	JOIN activity tool_use
+	  ON tool_use.exploration_id=$2 AND tool_use.node_id=eligible.intent_id
+	 AND tool_use.kind='tool_use' AND COALESCE(tool_use.tool_use_id,'')<>''
+	WHERE tool_use.summary ILIKE ANY($3::text[]) OR tool_use.detail ILIKE ANY($3::text[])
+), selected_calls AS (
+	SELECT * FROM matched_calls WHERE call_rank <= $4
+)
+SELECT DISTINCT ON (activity.id)
+	selected.asset_id, activity.id, selected.intent_id, selected.intent_state,
+	COALESCE(activity.tool_use_id,''), COALESCE(activity.kind,''), COALESCE(activity.tool,''),
+	activity.is_error, COALESCE(activity.summary,''), COALESCE(activity.detail,'')
+FROM selected_calls selected
+JOIN activity
+	ON activity.exploration_id=$2 AND activity.node_id=selected.intent_id
+	AND activity.tool_use_id=selected.tool_use_id
+	AND activity.kind IN ('tool_use','tool_result')
+ORDER BY activity.id, selected.asset_rank`, ordered, s.expID, patterns, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AssetActivityEvidence
+	for rows.Next() {
+		var item AssetActivityEvidence
+		if err := rows.Scan(&item.AssetID, &item.ActivityID, &item.IntentID, &item.IntentState,
+			&item.ToolUseID, &item.Kind, &item.Tool, &item.IsError, &item.Summary, &item.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // AssetRefs returns the intents / facts / findings in THIS exploration anchored to

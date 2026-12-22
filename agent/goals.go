@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 // goalsDefaultTmpl is the built-in EDITABLE body (段 [A]) of the goals-decomposer
@@ -137,6 +137,9 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if as != nil && taskID > 0 {
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
+		if policy, err := as.TaskPortPolicy(taskID); err == nil && policy.Explicit() {
+			sys += "\n目标端口已由系统统一处理，请勿用 set_constraints 重复登记这些端口。其他操作限制仍须完整提取。目标端口强制边界为 " + policy.Summary()
+		}
 	}
 	userMsg := "任务目标：\n" + goalText
 	if d := strings.TrimSpace(desc); d != "" {

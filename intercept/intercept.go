@@ -130,12 +130,20 @@ type Interceptor struct {
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
+
+	judgeCacheMu sync.Mutex
+	judgeCache   map[string]judgeCacheEntry
+	reviewerRev  uint64
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
 func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Lock()
 	i.reviewer = r
+	i.reviewerRev++
+	i.judgeCacheMu.Lock()
+	i.judgeCache = nil
+	i.judgeCacheMu.Unlock()
 	i.mu.Unlock()
 }
 
@@ -431,6 +439,7 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	cfg := i.judgeConfig()
 	i.mu.RLock()
 	rv := i.reviewer
+	revision := i.reviewerRev
 	i.mu.RUnlock()
 	if !cfg.Enabled || rv == nil {
 		return Decision{}, false
@@ -444,20 +453,48 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	}
 
 	input, contextErr := BuildReviewInput(cctx, tool, arguments)
+	defaultPolicy := strings.TrimSpace(cfg.Prompt) == strings.TrimSpace(DefaultJudgePrompt)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
+	// The deterministic rule only mirrors the built-in read-only policy. Custom
+	// prompts always reach the model so operator policy stays authoritative.
+	if contextErr == nil && defaultPolicy {
+		if decision, ok := deterministicReadOnlyDecision(tool, arguments); ok {
+			decision.ProfileID = cfg.ProfileID
+			return decision, true
+		}
+	}
 	var out Decision
 	var err error
 	var modelInput []byte
+	cacheKey := ""
+	cached := false
 	if contextErr != nil {
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "审查上下文不完整，需要人工确认：" + contextErr.Error()}
 	} else {
 		modelInput, _ = json.Marshal(input)
-		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
+		taskID, agentName := taskInfoFromCtx(ctx)
+		if defaultPolicy && strings.TrimSpace(taskID) != "" && len(modelInput) > 0 && len(modelInput) <= judgeCacheMaxInputBytes {
+			cacheKey = judgeCacheKey(taskID, agentName, tool, modelInput, cfg, revision)
+		}
+		if hit, ok := i.judgeCacheGet(cacheKey, time.Now()); ok {
+			out, cached = hit, true
+		} else {
+			out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
+		}
 	}
 	if err != nil {
-		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
+		// Provider errors may contain request details. Decision messages are
+		// persisted in both approval history and pending human reviews.
+		reason := "模型审批失败"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = "模型审批超时"
+		case errors.Is(err, context.Canceled):
+			reason = "模型审批已取消"
+		}
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: reason + "，按失败策略处理"}
 	}
 	switch out.Action {
 	case "allow", "ask", "deny":
@@ -486,6 +523,16 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		out.TimeoutEnabled = true
 		out.TimeoutSeconds = cfg.AskTimeoutSeconds
 		out.TimeoutAction = cfg.AskTimeoutAction
+	}
+	if cached {
+		out.Message = "[模型·缓存] " + strings.TrimPrefix(out.Message, "[模型] ")
+	} else if cacheKey != "" && err == nil && out.Action == "deny" {
+		// Do not resurrect stale decisions when a reviewer is replaced mid-call.
+		i.mu.RLock()
+		if i.reviewerRev == revision {
+			i.judgeCachePut(cacheKey, out, time.Now())
+		}
+		i.mu.RUnlock()
 	}
 	return out, true
 }

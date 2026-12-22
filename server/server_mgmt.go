@@ -166,16 +166,24 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	result, err := s.m.DeleteTask(id, opts)
+	result, err := s.m.deleteTask(id, opts, func(row *db.Task) error {
+		return s.prepareRunnerForDelete(r.Context(), id, row)
+	})
 	if err != nil {
+		if errors.Is(err, errTaskDeleteRestore) {
+			log.Printf("[task-delete] task %s: %v", id, err)
+			writeErr(w, http.StatusInternalServerError, errTaskDeleteRestore.Error())
+			return
+		}
+		if errors.Is(err, errTaskRunnerRemoval) {
+			writeErr(w, http.StatusConflict, errTaskRunnerRemoval.Error())
+			return
+		}
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {
 			// PostgreSQL is already gone. Complete runtime teardown and return the
 			// auditable counts together with the post-commit cleanup warning.
-			s.engine.StopTask(id)
-			s.taskAgentMu.Lock()
-			delete(s.taskAgents, id)
-			s.taskAgentMu.Unlock()
+			s.finishTaskRemoval(id)
 			deleted = true
 			writeCommittedTaskDelete(w, result, err)
 			return
@@ -183,15 +191,18 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Manager has removed the task from the registry, so no new API operation can
-	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
-	// lifecycle maps before releasing the delete barrier.
-	s.engine.StopTask(id)
+	s.finishTaskRemoval(id)
+	deleted = true
+	writeJSON(w, 200, result)
+}
+
+// 远端回收已在提交前完成，等待本地任务退出后才能撤销删除屏障。
+func (s *Server) finishTaskRemoval(id string) {
+	s.engine.stopTaskRuntime(id, agent.AbortTaskDeleted)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
-	deleted = true
-	writeJSON(w, 200, result)
+	s.engine.AbortDelete(id, false)
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {
@@ -1094,6 +1105,10 @@ func cleanStrs(in []string) []string {
 }
 
 func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")
+		return
+	}
 	var body struct {
 		Name          string   `json:"name"`
 		Description   string   `json:"description"`   // required per agentskills.io spec
@@ -1153,6 +1168,14 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
 		_ = os.RemoveAll(skillPath)
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.m.pg.SeedDefaultSkillVisibility(body.Name); err != nil {
+		log.Printf("[skills] 默认授权 %s 失败: %v", body.Name, err)
+		if removeErr := os.RemoveAll(skillPath); removeErr != nil {
+			log.Printf("[skills] 授权失败后清理 %s 失败: %v", body.Name, removeErr)
+		}
+		writeErr(w, 500, "Skill 创建失败：默认授权未完成")
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": body.Name})

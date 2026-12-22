@@ -16,10 +16,11 @@ import (
 const maxBatchControlIDs = 100
 
 type taskControlResult struct {
-	ID     string `json:"id"`
-	Paused bool   `json:"paused"`
-	Queued bool   `json:"queued"`
-	Status string `json:"status"`
+	ID             string `json:"id"`
+	Paused         bool   `json:"paused"`
+	Queued         bool   `json:"queued"`
+	Status         string `json:"status"`
+	RunnerReleased bool   `json:"runner_released,omitempty"`
 }
 
 type intentControlResult struct {
@@ -63,11 +64,12 @@ func normalizeBatchTaskIDs(raw []string) []parsedTaskID {
 }
 
 type batchControlItem struct {
-	ID     string `json:"id"`
-	OK     bool   `json:"ok"`
-	Status string `json:"status,omitempty"`
-	Queued bool   `json:"queued,omitempty"`
-	Error  string `json:"error,omitempty"`
+	ID             string `json:"id"`
+	OK             bool   `json:"ok"`
+	Status         string `json:"status,omitempty"`
+	Queued         bool   `json:"queued,omitempty"`
+	RunnerReleased bool   `json:"runner_released,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 func (s *Server) resumeAdmissionMode(t *Task) string {
@@ -100,6 +102,8 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
+	case "stop":
+		return s.stopTask(t)
 	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
@@ -112,17 +116,27 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
-		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("终态任务不能执行暂停")
+		if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
+			return out, fmt.Errorf("任务已结束或正在停止，无法暂停")
 		}
-		if lifecycle.Paused {
-			return out, fmt.Errorf("任务已经暂停")
-		}
-		wasQueued := lifecycle.Queued
-		wasEnginePaused := s.engine.IsPaused(t.ID)
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
+		if lifecycle.Paused {
+			if !s.engine.IsPaused(t.ID) {
+				s.engine.Pause(t.ID, pauseCause)
+			}
+			s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+			if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+				out.Status = "sandbox_lifecycle_error"
+				return out, fmt.Errorf("暂停未完成，沙箱冻结失败，可重试暂停或停止任务: %w", err)
+			}
+			s.goBackground(s.reconcileConcurrency)
+			out.Paused, out.Status = true, "paused"
+			return out, nil
+		}
+		wasQueued := lifecycle.Queued
+		wasEnginePaused := s.engine.IsPaused(t.ID)
 		s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			if !wasEnginePaused && !wasQueued {
@@ -130,12 +144,16 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			}
 			return out, err
 		}
-		// Main Agent is independently cancellable. Only cancel its current turn
-		// after the persistent pause commits, so a failed control request is fully
-		// compensated and does not lose an otherwise valid conversation turn.
+		// Main Agent is independently cancellable, so stop its turn only after the
+		// paused state is committed and visible to the operator.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
-		out.Paused, out.Status = true, "paused"
+		if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+			s.goBackground(s.reconcileConcurrency)
+			out.Status = "sandbox_lifecycle_error"
+			return out, fmt.Errorf("暂停未完成，沙箱冻结失败，可重试暂停或停止任务: %w", err)
+		}
 		s.goBackground(s.reconcileConcurrency)
+		out.Paused, out.Status = true, "paused"
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -149,7 +167,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			out.Status = "created"
 		}
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, fmt.Errorf("action must be pause|resume|stop")
 	}
 	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续"}[action])
 	return out, nil
@@ -259,8 +277,8 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
+		writeErr(w, 400, "action must be pause|resume|stop")
 		return
 	}
 	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
@@ -287,6 +305,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 			item.Error = err.Error()
 		} else {
 			item.OK, item.Status, item.Queued = true, result.Status, result.Queued
+			item.RunnerReleased = result.RunnerReleased
 		}
 		items = append(items, item)
 	}

@@ -14,14 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wpsec/ARTEX-local/agent"
-	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/sidequestion"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/llmrec"
+	"github.com/wpsec/ARTEX-local/sidequestion"
 )
 
 type sideHTTPProvider struct {
+	observe func(context.Context)
 	started chan llm.CompletionRequest
 	release chan struct{}
 	summary func(context.Context, llm.CompletionRequest) (llm.Message, llm.Usage, error)
@@ -29,6 +31,9 @@ type sideHTTPProvider struct {
 
 func (p *sideHTTPProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(y func(llm.StreamEvent, error) bool) {
+		if p.observe != nil {
+			p.observe(ctx)
+		}
 		p.started <- req
 		if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 19}}, nil) {
 			return
@@ -444,6 +449,64 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 	}
 }
 
+func TestSideTriggeredChatPersistsConversationCheckpoint(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("checkpoint ownership", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	c, err := f.m.pg.CreateConversation("reporter", "checkpoint", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.m.pg.DeleteConversation(c.ID) })
+
+	key := f.s.convBusyKey(c.ID)
+	f.provider.observe = func(ctx context.Context) {
+		info := agent.RunInfoFrom(ctx)
+		if info.TaskID != id || info.SessionID != key || llmrec.TaskIDFrom(ctx) != task.ID {
+			t.Error("triggered conversation lost task attribution")
+		}
+	}
+	close(f.provider.release)
+	ctx := triggeredRunContext(f.s.ctx, triggeredRun{taskID: id, agentKey: "reporter"})
+	chat := agent.NewChatAgent(f.s.llmDirect, "fixture", t.TempDir(), nil, 100000)
+	// 同一对话的后续请求会更新已有记录，首次写入和冲突更新都必须符合归属约束。
+	var previousRun int64
+	for _, streaming := range []bool{false, true} {
+		chat.SetNonStreaming(func() bool { return !streaming })
+		if _, err := chat.Chat(ctx, "reporter", key, "fixture", 2, time.Minute, false, nil); err != nil {
+			t.Fatalf("streaming=%t: %v", streaming, err)
+		}
+		if err := f.s.drainTaskSideQuestions(t.Context(), task.ID); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := f.m.pg.SideSnapshot(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap == nil || snap.Parent != (sidequestion.Parent{ConversationID: c.ID}) {
+			t.Fatal("checkpoint was not persisted under the conversation alone")
+		}
+		if snap.RunID <= previousRun {
+			t.Fatalf("streaming=%t: stale checkpoint after a new turn", streaming)
+		}
+		previousRun = snap.RunID
+		f.s.side.mu.Lock()
+		_, pending := f.s.side.pending[key]
+		_, cached := f.s.side.latest[key]
+		f.s.side.mu.Unlock()
+		if pending || cached {
+			t.Fatal("persisted checkpoint still awaiting retry")
+		}
+	}
+}
+
 func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 	f := newSideHTTPFixture(t)
 	task, err := f.m.CreateTask("side archive drain", "context", nil, 0, 0)
@@ -491,7 +554,9 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 
 func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	f := newSideHTTPFixture(t)
-	task, err := f.m.CreateTask("restore side publisher", "context", nil, 3600, 0)
+	task, err := f.m.CreateTaskWithOptions("restore side publisher", "context", db.TaskCreateOptions{
+		TimeoutSeconds: 3600, AntiHoneypotEnabledOverride: new(bool),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

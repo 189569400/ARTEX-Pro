@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	runnerpkg "github.com/wpsec/ARTEX-local/runner"
 )
 
 type scriptedLLMProvider struct {
@@ -151,6 +154,15 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 	}
 }
 
+func TestTaskTokenBudgetErrorsAreNotRetried(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenUsageUnavailable} {
+		if isRetryableStreamError(err) {
+			t.Errorf("task token budget error %q must not be retried", err)
+		}
+	}
+}
+
 func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 	t.Parallel()
 	dto := taskDTO(&Task{ID: "7"}, "created")
@@ -167,6 +179,17 @@ func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 		if !ok || len(value) != 0 {
 			t.Fatalf("%s must serialize as [], payload=%s", field, raw)
 		}
+	}
+	if _, ok := payload["token_usage_reserved"]; ok {
+		t.Fatalf("legacy token reservation must not be exposed in task DTO: %s", raw)
+	}
+}
+
+func TestTaskDTOExposesHoneypotAvoidanceCompatibilityAlias(t *testing.T) {
+	t.Parallel()
+	dto := taskDTO(&Task{ID: "7", AntiHoneypotEnabled: true}, "created")
+	if !dto.HoneypotAvoidance || !dto.AntiHoneypotEnabled {
+		t.Fatalf("蜜罐识别与规避字段不一致: new=%t legacy=%t", dto.HoneypotAvoidance, dto.AntiHoneypotEnabled)
 	}
 }
 
@@ -488,13 +511,25 @@ func TestTaskLLMTimeoutRetriesOnlyTheRequest(t *testing.T) {
 }
 
 func TestTaskLLMQuotaWithoutTaskChainStillPauses(t *testing.T) {
-	err := &taskLLMError{taskID: "7", pauseKind: "quota_exhausted", cause: errors.New("billing credits exhausted")}
-	if retryableWorkerModelError(harness.ReasonModelError, err) {
-		t.Fatal("额度耗尽不应继续重放整条意图")
-	}
-	kind, ok := taskLLMPauseKind(err)
-	if !ok || kind != "quota_exhausted" {
-		t.Fatalf("全局或绑定 LLM 的额度耗尽应暂停，得到 %q,%v", kind, ok)
+	t.Parallel()
+	providerErr := errors.New("status 429: Too many requests: Token-Plan quota has been exhausted")
+	for _, streaming := range []bool{false, true} {
+		provider := &scriptedLLMProvider{err: providerErr}
+		hooks := taskLLMStreamHooks{current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{provider: provider}, nil
+		}}
+		var err error
+		if streaming {
+			_, err = collectTaskLLMStream(streamTaskLLM(t.Context(), "7", llm.CompletionRequest{}, hooks))
+		} else {
+			_, _, _, err = completeTaskLLM(t.Context(), "7", llm.CompletionRequest{}, hooks)
+		}
+		if kind, ok := taskLLMPauseKind(err); !ok || kind != "quota_exhausted" {
+			t.Fatalf("streaming=%v：额度耗尽暂停分类=%q,%v，err=%v", streaming, kind, ok, err)
+		}
+		if provider.calls != 1 || retryableWorkerModelError(harness.ReasonModelError, err) {
+			t.Fatalf("streaming=%v：额度耗尽应终止重试，provider calls=%d", streaming, provider.calls)
+		}
 	}
 }
 
@@ -641,6 +676,76 @@ func TestTaskRuntimeAvailableUnboundRoleFollowsChainThenGlobal(t *testing.T) {
 	}
 }
 
+func TestTaskRuntimeAvailableAntiHoneypotRequiresDedicatedRunner(t *testing.T) {
+	t.Parallel()
+	task := &Task{ID: "7", AntiHoneypotEnabled: true}
+	s := &Server{m: &Manager{}, workerCommandRunner: agent.HardenedHostWorkerCommandRunner{}, llmOn: true, llmProv: &scriptedLLMProvider{}}
+	if s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("蜜罐识别与规避任务不得在控制面宿主执行")
+	}
+	s.workerCommandRunner = &agent.RemoteWorkerCommandRunner{}
+	if !s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("具备专用 Runner 和 Provider 的蜜罐识别与规避任务应可运行")
+	}
+}
+
+func TestValidRunnerIntegritySignalRootFilesystemFailure(t *testing.T) {
+	signal := agent.RunnerIntegritySignal{TaskID: 12, IntentID: 34, EventType: "runner_rootfs_invalid"}
+	for _, detail := range []string{"classification=rootfs_state_unavailable", "classification=rootfs_writable"} {
+		signal.Detail = detail
+		if !validRunnerIntegritySignal(signal) {
+			t.Errorf("Runner filesystem integrity event discarded: %s", detail)
+		}
+	}
+	signal.Detail = "classification=unrecognized"
+	if validRunnerIntegritySignal(signal) {
+		t.Fatal("unrecognized Runner classification was accepted")
+	}
+}
+
+func TestCheckAntiHoneypotRunnerRequiresReadyRemoteEndpoint(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := runnerpkg.HealthResponse{ProtocolVersion: runnerpkg.ProtocolVersion, Ready: true, NonRootRequired: true, ReadOnlyRootRequired: true, RootFilesystemReadOnly: true, WorkspaceReady: true, SandboxSupervisor: true}
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(health)
+	}))
+	defer httpServer.Close()
+	client, err := runnerpkg.NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := agent.NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{workerCommandRunner: remote}
+	if err := s.checkAntiHoneypotRunner(context.Background()); err != nil {
+		t.Fatalf("ready Runner rejected: %v", err)
+	}
+	health.NonRootRequired = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("Runner without enforced non-root constraint passed preflight")
+	}
+	health.NonRootRequired = true
+	health.RootFilesystemReadOnly = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("Runner with writable root filesystem passed preflight")
+	}
+	health.RootFilesystemReadOnly = true
+	health.SandboxSupervisor = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("独立 Runner 通过了蜜罐识别与规避预检")
+	}
+}
+
 func TestAuthoritativeTaskResolverDoesNotFallBackWhenChainUnavailable(t *testing.T) {
 	t.Parallel()
 	e := &Engine{}
@@ -697,8 +802,10 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	antiHoneypotEnabled := false
 	task, err := m.CreateTaskWithOptions("quota fallback", "resume intent", db.TaskCreateOptions{
-		LLMProfileIDs: []int64{profileID},
+		LLMProfileIDs:               []int64{profileID},
+		AntiHoneypotEnabledOverride: &antiHoneypotEnabled,
 	})
 	if err != nil {
 		_ = m.pg.DeleteProfile(profileID)

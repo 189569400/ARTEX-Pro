@@ -294,6 +294,9 @@ CREATE TABLE IF NOT EXISTS task_constraints (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_constraints_exp ON task_constraints(exploration_id);
+-- Old archives restore missing fields as NULL. They must retain prompt-only semantics.
+ALTER TABLE task_constraints ADD COLUMN IF NOT EXISTS enforcement TEXT
+    CHECK (enforcement IN ('ai', 'target_port'));
 
 CREATE TABLE IF NOT EXISTS activity (
     id                 BIGSERIAL PRIMARY KEY,
@@ -512,6 +515,7 @@ CREATE TRIGGER trg_task_categories_upd BEFORE UPDATE ON task_categories
 
 CREATE TABLE IF NOT EXISTS tasks (
     id             BIGSERIAL PRIMARY KEY,
+    workspace_key  TEXT NOT NULL DEFAULT '',
     name           TEXT NOT NULL DEFAULT '',
     category_id    BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
     description    TEXT NOT NULL,
@@ -519,7 +523,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
-                     CHECK (status IN ('created','running','paused','done','failed','timeout')),
+                     CHECK (status IN ('created','running','paused','stopping','stopped','done','failed','timeout')),
     paused         BOOLEAN NOT NULL DEFAULT false,
     queued         BOOLEAN NOT NULL DEFAULT false,
     queued_at      TIMESTAMPTZ,
@@ -530,8 +534,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
+    token_limit    BIGINT NOT NULL DEFAULT 0 CHECK (token_limit >= 0),
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    anti_honeypot_enabled BOOLEAN NOT NULL DEFAULT false,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -543,20 +549,43 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'tasks'::regclass
+               AND conname = 'tasks_status_check' AND pg_get_constraintdef(oid) NOT LIKE '%stopping%') THEN
+        ALTER TABLE tasks DROP CONSTRAINT tasks_status_check;
+        ALTER TABLE tasks ADD CONSTRAINT tasks_status_check
+            CHECK (status IN ('created','running','paused','stopping','stopped','done','failed','timeout'));
+    END IF;
+END $$;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 -- planner 心跳触发间隔(秒);补旧库。默认 300s(5min)。见 docs/planner-trigger-impl-plan.md
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
+-- NULL identifies tasks that predate structured port scopes.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS port_scope JSONB;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_limit BIGINT NOT NULL DEFAULT 0 CHECK (token_limit >= 0);
+-- 普通暂停仍允许只读问答，计量异常需要单独保留到用户确认继续。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_pause_kind TEXT NOT NULL DEFAULT '';
+-- 用量记录和暂停通知分两次提交，重启时仍要识别前一次未完成的核量。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_usage_review_pending BOOLEAN NOT NULL DEFAULT false;
+-- 仅在通知和补发表同时不可写时暂存快照。调额后再次触顶不能覆盖旧记录。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_pause_notices JSONB;
+CREATE INDEX IF NOT EXISTS idx_tasks_token_pause_notices ON tasks(id) WHERE token_pause_notices IS NOT NULL;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 蜜罐识别与规避策略在任务创建时固化，避免运行中的任务因全局配置切换而改变执行边界。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS anti_honeypot_enabled BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cyberspace_provider_ids TEXT[];
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window_revision BIGINT NOT NULL DEFAULT 0;
+-- 新任务工作目录使用稳定 UUID，避免数据库重建后自增任务 ID 复用旧目录。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS workspace_key TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_workspace_key ON tasks(workspace_key) WHERE workspace_key <> '';
 
 CREATE TABLE IF NOT EXISTS task_run_window_audit (
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -566,6 +595,52 @@ CREATE TABLE IF NOT EXISTS task_run_window_audit (
     next_window JSONB,
     effective_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(task_id, revision)
+);
+
+-- 蜜罐识别与规避熔断只记录分类后的诊断，不保存命令、响应或环境原文，避免把控制面
+-- 凭据或目标回显二次扩散到审计库。
+CREATE TABLE IF NOT EXISTS task_security_events (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id  BIGINT,
+    source     TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    severity   TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_security_events_task_created
+    ON task_security_events(task_id, created_at DESC, id DESC);
+
+-- 隔离 Runner 生命周期指标由控制面轮询 Supervisor 后写入。表中只保存固定的
+-- 资源与处置分类，不保存容器 ID、命令、目标、流量或控制面凭据。
+CREATE TABLE IF NOT EXISTS task_sandbox_metrics (
+    task_id             BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    sandbox_created_at  TIMESTAMPTZ NOT NULL,
+    creation_millis     BIGINT NOT NULL CHECK (creation_millis >= 0),
+    runtime_seconds     BIGINT NOT NULL DEFAULT 0 CHECK (runtime_seconds >= 0),
+    cpu_percent_peak    DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (cpu_percent_peak >= 0),
+    memory_bytes_peak   BIGINT NOT NULL DEFAULT 0 CHECK (memory_bytes_peak >= 0),
+    destroyed_at        TIMESTAMPTZ,
+    destruction_cause   TEXT NOT NULL DEFAULT '' CHECK (destruction_cause IN (
+                            '', 'task_closed', 'task_deleted', 'honeypot_detected',
+                            'task_timeout', 'task_completed', 'supervisor_shutdown'
+                        )),
+    last_collected_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE task_sandbox_metrics DROP CONSTRAINT IF EXISTS task_sandbox_metrics_destruction_cause_check;
+ALTER TABLE task_sandbox_metrics ADD CONSTRAINT task_sandbox_metrics_destruction_cause_check CHECK (
+    destruction_cause IN (
+        '', 'task_closed', 'task_deleted', 'honeypot_detected', 'task_timeout',
+        'task_completed', 'task_stopped_by_user', 'task_scheduled_pause', 'supervisor_shutdown'
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_task_sandbox_metrics_collected
+    ON task_sandbox_metrics(last_collected_at DESC);
+CREATE TABLE IF NOT EXISTS task_sandbox_runner_state (
+    task_id          BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    runner_released  BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
@@ -601,7 +676,8 @@ CREATE TABLE IF NOT EXISTS task_archives (
     progress                   INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
-    format_version             INTEGER NOT NULL DEFAULT 2,
+    allow_missing_traffic_bodies BOOLEAN NOT NULL DEFAULT false,
+    format_version             INTEGER NOT NULL DEFAULT 6,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -616,12 +692,15 @@ CREATE TABLE IF NOT EXISTS task_archives (
     remaining_timeout_seconds  BIGINT NOT NULL DEFAULT 0,
     data_counts                JSONB NOT NULL DEFAULT '{}',
     aggregate_stats            JSONB NOT NULL DEFAULT '{}',
+    archive_started_at         TIMESTAMPTZ,
     archived_at                TIMESTAMPTZ,
     requested_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 6;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS archive_started_at TIMESTAMPTZ;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS allow_missing_traffic_bodies BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);
@@ -705,9 +784,10 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     waf_evidence       JSONB NOT NULL DEFAULT '{}'::jsonb,
     priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
     assessment         TEXT NOT NULL DEFAULT '',
-    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','auto_accepted','approved','rejected')),
+    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','approving','auto_accepted','approved','rejected')),
     handling_reason    TEXT NOT NULL DEFAULT '',
     execution_mode     TEXT NOT NULL DEFAULT '' CHECK (execution_mode IN ('','full_asset','approved_services')),
+	approval_started_at TIMESTAMPTZ,
     result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
     result_review_reason TEXT NOT NULL DEFAULT '',
     result_reviewed_at TIMESTAMPTZ,
@@ -729,6 +809,7 @@ ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS waf_evidence JSO
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS approval_started_at TIMESTAMPTZ;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
@@ -741,7 +822,7 @@ ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates
     CHECK (jsonb_typeof(result_review_history)='array');
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
-    CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));
+	CHECK (handling_status IN ('pending','approving','auto_accepted','approved','rejected'));
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_execution_mode_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_execution_mode_check
     CHECK (execution_mode IN ('','full_asset','approved_services'));
@@ -1172,6 +1253,35 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     value TEXT NOT NULL DEFAULT ''
 );
 
+-- Trigger 先落库再异步交给会话队列。进程重启前尚未建会话的记录会在租约到期后
+-- 被重新领取；一条触发在同一时间槽或同一事件上只能生成一次记录。
+CREATE TABLE IF NOT EXISTS agent_trigger_dispatches (
+    id              BIGSERIAL PRIMARY KEY,
+    trigger_id      BIGINT NOT NULL REFERENCES agent_triggers(id) ON DELETE CASCADE,
+    dedupe_key      TEXT NOT NULL,
+    agent_key       TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    message         TEXT NOT NULL,
+    task_id         BIGINT NOT NULL DEFAULT 0,
+    mergeable       BOOLEAN NOT NULL DEFAULT false,
+    task_desc       TEXT NOT NULL DEFAULT '',
+    task_goal       TEXT NOT NULL DEFAULT '',
+    -- pending 待领取 / sending 已被某 dispatcher 领取（next_attempt_at 是租约） /
+    -- delivered 已原子写入会话和首条消息。状态不加 CHECK，便于安全补偿和旧库升级。
+    state           TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT NOT NULL DEFAULT '',
+    conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivered_at    TIMESTAMPTZ,
+    UNIQUE(trigger_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_trigger_dispatches_due
+    ON agent_trigger_dispatches(next_attempt_at, id) WHERE state IN ('pending','sending');
+CREATE INDEX IF NOT EXISTS idx_agent_trigger_dispatches_conversation
+    ON agent_trigger_dispatches(conversation_id) WHERE conversation_id IS NOT NULL;
+
 -- =====================================================================
 -- K. 拦截规则
 -- =====================================================================
@@ -1309,6 +1419,26 @@ CREATE TABLE IF NOT EXISTS finding_delivery_reports (
     PRIMARY KEY(task_id, finding_id)
 );
 
+-- 报告恢复不能只依赖进程内会话队列：进程异常退出或模型未写回时，恢复任务必须
+-- 有稳定身份、租约与退避，避免每次启动为同一漏洞重复创建报告会话。
+CREATE TABLE IF NOT EXISTS finding_report_recoveries (
+    finding_id      BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    node_id         BIGINT NOT NULL,
+    evidence_version BIGINT NOT NULL DEFAULT 0,
+    state           TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'complete', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_report_recoveries_due
+    ON finding_report_recoveries(next_attempt_at, finding_id) WHERE state IN ('pending', 'running');
+DROP TRIGGER IF EXISTS trg_finding_report_recoveries_upd ON finding_report_recoveries;
+CREATE TRIGGER trg_finding_report_recoveries_upd BEFORE UPDATE ON finding_report_recoveries
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
     source_traffic_id TEXT NOT NULL,
@@ -1338,6 +1468,52 @@ CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
 );
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_order ON finding_traffic_bindings(finding_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_snapshot ON finding_traffic_bindings(snapshot_id);
+
+-- 一份提交对应一份不可覆盖的原文。正式发现删除后仍可追溯当时的审核决定。
+CREATE TABLE IF NOT EXISTS finding_candidates (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    intent_id BIGINT NOT NULL DEFAULT 0,
+    worker TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    root_cause_key TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    traffic_refs JSONB NOT NULL,
+    checked_quotes JSONB NOT NULL,
+    check_status TEXT NOT NULL,
+    check_note TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    finding_node_id BIGINT,
+    finding_id BIGINT,
+    review_action TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reject_reason TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id,submission_id),
+    CHECK (
+      (status='pending' AND review_action='' AND reviewed_by='' AND reject_reason=''
+          AND finding_node_id IS NULL AND finding_id IS NULL)
+      OR (status='rejected' AND review_action='reject' AND reviewed_by='planner'
+          AND reject_reason IN ('insufficient_evidence','false_positive','out_of_scope','needs_rework')
+          AND finding_node_id IS NULL AND finding_id IS NULL)
+      OR (reviewed_by='planner' AND reject_reason='' AND finding_node_id IS NOT NULL AND finding_id IS NOT NULL
+          AND ((status='accepted' AND review_action='accept') OR (status='merged' AND review_action IN ('accept','merge'))))
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_finding_identity_lookup ON exploration_nodes(exploration_id,(payload->'finding_identity'->>'key'),id) WHERE kind='finding';
+CREATE INDEX IF NOT EXISTS idx_finding_candidates_queue ON finding_candidates(exploration_id,status,id);
+CREATE INDEX IF NOT EXISTS idx_finding_candidates_identity ON finding_candidates(task_id,dedupe_key,id) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS finding_candidate_traffic (
+    candidate_id BIGINT NOT NULL REFERENCES finding_candidates(id) ON DELETE CASCADE,
+    snapshot_id TEXT NOT NULL REFERENCES traffic_evidence_snapshots(id),
+    position INTEGER NOT NULL CHECK (position>=0),
+    PRIMARY KEY(candidate_id,position),
+    UNIQUE(candidate_id,snapshot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_traffic_snapshot ON finding_candidate_traffic(snapshot_id);
 
 -- =====================================================================
 -- M. 后端日志持久化
@@ -1451,6 +1627,233 @@ DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- 目标侧疑似蜜罐是任务私有评估，绝不写入共享 assets 或全局拦截规则。该表仅
+-- 保存固定分类和可确认的服务端点（端口、协议），不保存目标响应、命令输出或自由文本。
+CREATE TABLE IF NOT EXISTS task_target_honeypots (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id      BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    intent_id     BIGINT,
+    target_port   INTEGER NOT NULL DEFAULT 0 CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535),
+    target_scheme TEXT NOT NULL DEFAULT 'unknown' CHECK (target_scheme IN ('http','https','tcp','unknown')),
+	application_protocol TEXT NOT NULL DEFAULT '',
+	probe_application_protocol TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL CHECK (source IN ('operator','detector','worker','planner','aggregator')),
+    signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior','service_observation')),
+    confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
+    status        TEXT NOT NULL DEFAULT 'suspected' CONSTRAINT task_target_honeypots_status_check CHECK (status IN ('suspected','avoided','isolated','resolved')),
+    block_rule_id BIGINT REFERENCES task_intercept_rules(id) ON DELETE SET NULL,
+	verified_at   TIMESTAMPTZ,
+	verification_basis TEXT NOT NULL DEFAULT '',
+    avoided_at    TIMESTAMPTZ,
+    isolated_at   TIMESTAMPTZ,
+    resolved_at   TIMESTAMPTZ,
+    probe_status  TEXT NOT NULL DEFAULT 'not_applicable',
+    probe_attempts INTEGER NOT NULL DEFAULT 0,
+    probe_started_at TIMESTAMPTZ,
+    probe_completed_at TIMESTAMPTZ,
+    probe_error_class TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_port INTEGER;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_scheme TEXT;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS application_protocol TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_application_protocol TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_basis TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_status TEXT NOT NULL DEFAULT 'not_applicable';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_started_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_completed_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_error_class TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_port_check;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_scheme_check;
+UPDATE task_target_honeypots SET target_port=0 WHERE target_port IS NULL;
+UPDATE task_target_honeypots SET target_scheme='unknown' WHERE target_scheme IS NULL OR btrim(target_scheme)='';
+UPDATE task_target_honeypots SET application_protocol='' WHERE application_protocol IS NULL;
+UPDATE task_target_honeypots SET verification_basis='' WHERE verification_basis IS NULL;
+UPDATE task_target_honeypots
+SET probe_status='pending'
+WHERE signal='service_observation' AND status='suspected' AND probe_status='not_applicable';
+ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET DEFAULT 0;
+ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET NOT NULL;
+ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET DEFAULT 'unknown';
+ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET NOT NULL;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_source_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_source_check
+    CHECK (source IN ('operator','detector','worker','planner','aggregator'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_signal_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_signal_check
+    CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','malicious_file_delivery','inconsistent_service','corroborated_behavior','service_observation'));
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_port_check
+    CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535);
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_scheme_check
+    CHECK (target_scheme IN ('http','https','tcp','unknown'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_status_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_status_check
+    CHECK (status IN ('suspected','avoided','isolated','resolved'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_application_protocol_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_application_protocol_check
+	CHECK (application_protocol IN ('','redis','mysql','postgresql','mongodb','mssql','ssh','smtp','ftp','telnet','dns','ldap','amqp','memcached','kafka','mqtt'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_verification_basis_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_verification_basis_check
+	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','llm_confirmed','llm_high_confidence','legacy_containment'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_status_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_status_check
+    CHECK (probe_status IN ('not_applicable','pending','running','observed','no_response','failed'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_attempts_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_attempts_check
+    CHECK (probe_attempts BETWEEN 0 AND 3);
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_error_class_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_error_class_check
+    CHECK (probe_error_class IN (
+        '', 'runner_error', 'runner_unavailable', 'runner_transport', 'runner_rejected',
+        'probe_timeout', 'probe_cancelled', 'probe_response_error', 'coverage_persist_failed',
+        'probe_interrupted'
+    ));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_task_id_asset_id_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypots_endpoint
+    ON task_target_honeypots(task_id, asset_id, target_port, target_scheme);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_task_status
+    ON task_target_honeypots(task_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_asset
+    ON task_target_honeypots(asset_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_probe_queue
+    ON task_target_honeypots(task_id, intent_id, id)
+    WHERE signal='service_observation' AND probe_status IN ('pending','failed','running');
+DROP TRIGGER IF EXISTS trg_task_target_honeypots_upd ON task_target_honeypots;
+CREATE TRIGGER trg_task_target_honeypots_upd BEFORE UPDATE ON task_target_honeypots
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- LLM 对可疑 HTTP 线索分析未经脱敏的原始请求与响应；完整输入仅写入
+-- 任务私有审计字段，不由蜜罐风险列表 API 返回。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
+    id                       BIGSERIAL PRIMARY KEY,
+    risk_id                  BIGINT NOT NULL REFERENCES task_target_honeypots(id) ON DELETE CASCADE,
+    task_id                  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    assessment               TEXT NOT NULL DEFAULT '' CHECK (assessment IN ('','normal','suspected','needs_verification','confirmed_honeypot','inconclusive')),
+    confidence               TEXT NOT NULL DEFAULT '' CHECK (confidence IN ('','low','medium','high')),
+    supporting_signal_ids    JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(supporting_signal_ids)='array'),
+    counter_signal_ids       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(counter_signal_ids)='array'),
+    recommended_verification TEXT NOT NULL DEFAULT '' CHECK (recommended_verification IN ('','none','independent_request','cross_service_comparison')),
+    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','suspicious_behavior','normal_behavior_explained','evidence_inconclusive')),
+    adversarial_analysis     TEXT NOT NULL DEFAULT '' CHECK (char_length(adversarial_analysis) <= 1000),
+    summary_hash             TEXT NOT NULL CHECK (summary_hash ~ '^[0-9a-f]{64}$'),
+    rule_version             TEXT NOT NULL,
+    prompt_version           TEXT NOT NULL,
+    assessment_input         TEXT NOT NULL CHECK (jsonb_typeof(assessment_input::jsonb)='object'),
+    model_id                 TEXT NOT NULL DEFAULT '',
+    state                    TEXT NOT NULL DEFAULT 'shadow' CHECK (state IN ('shadow','displayed','accepted','rejected','expired','failed')),
+    attempt                  INTEGER NOT NULL DEFAULT 1,
+    latency_ms               INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms BETWEEN 0 AND 300000),
+    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed','interrupted')),
+    failure_reason_code      TEXT NOT NULL DEFAULT '' CHECK (failure_reason_code IN ('','empty_or_oversized','invalid_json','ambiguous_json','invalid_fields','invalid_enums','invalid_signal_references','inconsistent_decision','insufficient_direct_evidence','unclassified_output')),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at             TIMESTAMPTZ
+);
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+UPDATE task_target_honeypot_llm_assessments
+SET completed_at=updated_at
+WHERE completed_at IS NULL AND state IN ('displayed','accepted','rejected');
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_attempt_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_attempt_check CHECK (attempt >= 1);
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_latency_ms_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_latency_ms_check CHECK (latency_ms BETWEEN 0 AND 300000);
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_risk_id_summary_hash_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypot_llm_assessments_identity
+    ON task_target_honeypot_llm_assessments(risk_id, summary_hash, attempt);
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_assessment_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_assessment_check
+    CHECK (assessment IN ('','normal','suspected','needs_verification','confirmed_honeypot','inconclusive'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_confidence_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_confidence_check
+    CHECK (confidence IN ('','low','medium','high'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_reason_code_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_reason_code_check
+    CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','suspicious_behavior','normal_behavior_explained','evidence_inconclusive'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_failure_class_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_failure_class_check
+    CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed','interrupted'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS failure_reason_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_failure_reason_code_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_failure_reason_code_check
+    CHECK (failure_reason_code IN ('','empty_or_oversized','invalid_json','ambiguous_json','invalid_fields','invalid_enums','invalid_signal_references','inconsistent_decision','insufficient_direct_evidence','unclassified_output'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_assessment_input_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS assessment_input TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE task_target_honeypot_llm_assessments
+    ALTER COLUMN assessment_input TYPE TEXT USING assessment_input::text;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS adversarial_analysis TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_adversarial_analysis_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_adversarial_analysis_check
+    CHECK (char_length(adversarial_analysis) <= 1000);
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_assessment_input_check
+    CHECK (jsonb_typeof(assessment_input::jsonb)='object');
+ALTER TABLE task_target_honeypot_llm_assessments ALTER COLUMN assessment_input DROP DEFAULT;
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_llm_assessments_task_risk
+    ON task_target_honeypot_llm_assessments(task_id, risk_id, created_at DESC);
+DROP TRIGGER IF EXISTS trg_task_target_honeypot_llm_assessments_upd ON task_target_honeypot_llm_assessments;
+CREATE TRIGGER trg_task_target_honeypot_llm_assessments_upd BEFORE UPDATE ON task_target_honeypot_llm_assessments
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 蜜罐复用特征仅保存归一化结构与指纹，供已人工复核案例的相似度检索及离线评估使用；
+-- 不重复保存目标 URL/IP、原始请求/响应正文或凭据，也不直接参与分类与拦截。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_feature_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    risk_id         BIGINT NOT NULL REFERENCES task_target_honeypots(id) ON DELETE CASCADE,
+    intent_id       BIGINT NOT NULL CHECK (intent_id > 0),
+    feature_version TEXT NOT NULL CHECK (feature_version ~ '^[a-z0-9._-]{1,32}$'),
+    snapshot_hash   TEXT NOT NULL CHECK (snapshot_hash ~ '^[0-9a-f]{64}$'),
+    features        JSONB NOT NULL CHECK (jsonb_typeof(features)='object' AND octet_length(features::text) <= 49152),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(risk_id, intent_id, feature_version, snapshot_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_task
+    ON task_target_honeypot_feature_snapshots(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_risk
+    ON task_target_honeypot_feature_snapshots(risk_id, created_at DESC);
+
+-- 人工蜜罐判定单独作为跨任务学习标签保存，不修改当前线索状态或任务拦截规则。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_operator_reviews (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    target_port     INTEGER NOT NULL CHECK (target_port BETWEEN 1 AND 65535),
+    target_scheme   TEXT NOT NULL CHECK (target_scheme IN ('http','https','tcp')),
+    verdict         TEXT NOT NULL CHECK (verdict IN ('confirmed_honeypot','false_positive','inconclusive')),
+    reviewed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_operator_reviews_endpoint
+    ON task_target_honeypot_operator_reviews(task_id, asset_id, target_port, target_scheme, reviewed_at DESC, id DESC);
+
 -- =====================================================================
 -- M. 漏洞 IM 推送
 --
@@ -1506,7 +1909,7 @@ CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_chann
 -- finding 删除后事件不级联删除：与 findings 表「任务删除仍独立留存」的语义一致。
 CREATE TABLE IF NOT EXISTS notification_events (
     id         BIGSERIAL PRIMARY KEY,
-    -- finding_created | finding_status_changed | task_llm_error
+    -- finding_created | finding_status_changed | task_llm_error | task_honeypot_detected
     kind       TEXT NOT NULL,
     finding_id BIGINT,
     snapshot   JSONB NOT NULL,
@@ -1519,6 +1922,13 @@ CREATE TABLE IF NOT EXISTS notification_events (
 ALTER TABLE notification_events ALTER COLUMN finding_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_events_pending
     ON notification_events(id) WHERE NOT fanned_out;
+
+-- 事件表暂时拒绝写入时，仍按每次暂停分别保存快照，避免调额后覆盖前一次通知。
+CREATE TABLE IF NOT EXISTS pending_token_pause_notifications (
+    id         BIGSERIAL PRIMARY KEY,
+    snapshot   JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- 投递任务：一条事件 × 一个启用渠道 = 一行。fan-out 在事务外做，所以渠道
 -- 后开不会补历史(与 agent_triggers 的「迟开 trigger 不补历史」语义一致，

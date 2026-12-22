@@ -1,6 +1,6 @@
 services:
   artex:
-    image: artex-pro-dev:${ARTEX_VERSION:-local}
+    image: artex-pro-dev:${ARTEX_LOCAL_IMAGE_TAG:-local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -10,3 +10,7 @@ services:
       ARTEX_ZAP_ENABLED: ${ARTEX_ZAP_ENABLED:-true}
       ARTEX_BUNDLED_MCP_DEFAULTS: ${ARTEX_BUNDLED_MCP_DEFAULTS:-true}
       ARTEX_REPORT_EVAL_ENABLED: ${ARTEX_REPORT_EVAL_ENABLED:-false}
+  sandbox-egress:
+    image: artex-pro-dev:${ARTEX_LOCAL_IMAGE_TAG:-local}
+  sandbox-supervisor:
+    image: artex-pro-dev:${ARTEX_LOCAL_IMAGE_TAG:-local}

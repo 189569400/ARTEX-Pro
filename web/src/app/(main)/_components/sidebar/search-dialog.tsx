@@ -17,6 +17,7 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
+import { settingsHref, settingsSections } from "@/navigation/settings";
 import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -68,6 +69,16 @@ function getAvailableItems(items: SearchItem[]) {
 }
 
 const recommendations = getAvailableItems(searchItems);
+const searchableItems = [
+  ...searchItems,
+  ...settingsSections.map(({ id, title, icon }) => ({
+    group: "系统配置",
+    id,
+    label: title,
+    url: settingsHref(id),
+    icon,
+  })),
+];
 
 function groupBy(items: SearchItem[]) {
   const groups = [...new Set(items.map((item) => item.group))];
@@ -148,7 +159,7 @@ export function SearchDialog() {
           <CommandInput placeholder="Search dashboards, users, and more…" value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>No results found.</CommandEmpty>
-            {query ? renderGroups(searchItems) : renderGroups(recommendations)}
+            {query ? renderGroups(searchableItems) : renderGroups(recommendations)}
           </CommandList>
         </Command>
       </CommandDialog>

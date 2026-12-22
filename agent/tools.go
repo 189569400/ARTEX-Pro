@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,12 +53,32 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	findingRecorder                          FindingRecorder
+	targetHoneypotReporter                   TargetHoneypotReporter
+	targetHoneypotReviewReporter             TargetHoneypotReviewReporter
+	targetHoneypotFactReporter               TargetHoneypotFactReporter
+	targetHoneypotServiceProbe               func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
+	targetHoneypotServicePathProbe           func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)
+	targetTCPPortRangeScan                   func(context.Context, string, int, int, []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error)
+	targetHoneypotServiceTargets             func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error)
+	targetHoneypotVerificationRiskID         int64
+	targetHoneypotVerificationAssetID        int64
+	targetHoneypotVerificationFactMu         sync.Mutex
+	targetHoneypotVerificationFactInProgress bool
+	targetHoneypotVerificationFactRecorded   bool
+	targetHoneypotProbeMu                    sync.Mutex
+	targetHoneypotProbed                     map[int64]struct{}
+	targetHoneypotProbeAttempts              map[int64]int
+	targetHoneypotProbedPaths                map[string]struct{}
+	targetHoneypotAttemptedPaths             map[string]struct{}
+	targetHoneypotPathAttempts               map[string]int
+	targetHoneypotProbeResults               map[int64]map[string]any
+	requireFindingEndpoint                   bool
+	as                                       *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                                       *db.CompanyStore // company store (optional)
+	ts                                       *db.ExplorationStore
+	worker                                   string
+	taskID                                   int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -76,10 +97,11 @@ type ToolSet struct {
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
-	ownerNode int64
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	ownerNode      int64
+	workerIntentID int64
+	GoalMet        bool
+	Reason         string
+	writes         WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -128,6 +150,76 @@ func (t *ToolSet) SetNotifyGoal(fn func([]string)) { t.notifyGoal = fn }
 // planner round announced by name instead of a bare wake.
 func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 
+// SetTargetHoneypotReporter enables fixed-category target risk signals for this
+// run. The control plane owns the resulting task-local avoidance; a Worker cannot
+// choose a broader scope, confirm isolation, or resume work.
+func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
+	t.targetHoneypotReporter = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotReviewReporter(fn TargetHoneypotReviewReporter) {
+	t.targetHoneypotReviewReporter = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
+	t.targetHoneypotFactReporter = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotServiceProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)) {
+	t.targetHoneypotServiceProbe = fn
+	t.targetHoneypotProbed = make(map[int64]struct{})
+	t.targetHoneypotProbeAttempts = make(map[int64]int)
+	t.targetHoneypotProbeResults = make(map[int64]map[string]any)
+}
+
+func (t *ToolSet) SetTargetTCPPortRangeScan(fn func(context.Context, string, int, int, []targetTCPPortScanEntry) (targetTCPPortRangeScanResult, error)) {
+	t.targetTCPPortRangeScan = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotVerificationRiskID(riskID int64) {
+	t.targetHoneypotVerificationRiskID = riskID
+}
+
+func (t *ToolSet) SetTargetHoneypotVerificationAssetID(assetID int64) {
+	t.targetHoneypotVerificationAssetID = assetID
+}
+
+func (t *ToolSet) beginTargetHoneypotVerificationFact() bool {
+	if t.targetHoneypotVerificationRiskID <= 0 {
+		return true
+	}
+	t.targetHoneypotVerificationFactMu.Lock()
+	defer t.targetHoneypotVerificationFactMu.Unlock()
+	if t.targetHoneypotVerificationFactInProgress || t.targetHoneypotVerificationFactRecorded {
+		return false
+	}
+	t.targetHoneypotVerificationFactInProgress = true
+	return true
+}
+
+func (t *ToolSet) finishTargetHoneypotVerificationFact(recorded bool) {
+	if t.targetHoneypotVerificationRiskID <= 0 {
+		return
+	}
+	t.targetHoneypotVerificationFactMu.Lock()
+	t.targetHoneypotVerificationFactInProgress = false
+	t.targetHoneypotVerificationFactRecorded = t.targetHoneypotVerificationFactRecorded || recorded
+	t.targetHoneypotVerificationFactMu.Unlock()
+}
+
+func (t *ToolSet) setTargetHoneypotServicePathProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)) {
+	t.targetHoneypotServicePathProbe = fn
+	t.targetHoneypotProbedPaths = make(map[string]struct{})
+	t.targetHoneypotAttemptedPaths = make(map[string]struct{})
+	t.targetHoneypotPathAttempts = make(map[string]int)
+}
+
+// SetRequireFindingEndpoint enables service-level provenance for a task whose
+// honeypot policy must distinguish services sharing the same asset.
+func (t *ToolSet) SetRequireFindingEndpoint(required bool) {
+	t.requireFindingEndpoint = required
+}
+
 // SetResumeTask wires the task-revive callback (see ToolSet.resumeTask). Set only by
 // the main-agent chat, so runtime-added goals can pull a finished task back to running.
 func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
@@ -149,20 +241,25 @@ type EnrichTrigger interface {
 // WriteCounts breaks down what a worker persisted this run, by node kind, so the
 // engine can log an accurate "wrote back" summary instead of lumping assets and
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
-// report_finding → Findings; each element of a batch counts once).
+// report_finding → Candidates; each element of a batch counts once).
 type WriteCounts struct {
-	Facts    int
-	Assets   int
-	Findings int
+	Facts      int
+	Assets     int
+	Findings   int
+	Candidates int
 }
 
 // Total is every node persisted this run, regardless of kind — the
 // "explored but persisted nothing" signal (Total == 0).
-func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings }
+func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings + w.Candidates }
 
 // String renders the per-kind breakdown for logs, e.g. "事实1 资产25 漏洞0".
 func (w WriteCounts) String() string {
-	return fmt.Sprintf("事实%d 资产%d 漏洞%d", w.Facts, w.Assets, w.Findings)
+	s := fmt.Sprintf("事实%d 资产%d 漏洞%d", w.Facts, w.Assets, w.Findings)
+	if w.Candidates > 0 {
+		s += fmt.Sprintf(" 待审候选%d", w.Candidates)
+	}
+	return s
 }
 
 // Writes reports what this run wrote back, split by node kind (so the engine can
@@ -266,6 +363,30 @@ func pid(raw json.RawMessage) int64 {
 }
 
 // pidList parses a list of ids (number|string), dropping zeros/invalids.
+// parseOptionalID treats omitted, JSON null and zero optional ids as absent
+// while rejecting other invalid values.
+func parseOptionalID(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return 0, true
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if n < 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
 func pidList(raw []json.RawMessage) []int64 {
 	var out []int64
 	for _, r := range raw {
@@ -563,6 +684,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if len(m) > 0 {
 				out["coverage"] = m
 			}
+		}
+	}
+	if t.ts != nil && t.taskID > 0 {
+		candidates, err := t.ts.ListSuspectedTargetHoneypots(30)
+		if err != nil {
+			log.Printf("[honeypot] task %d: list suspected endpoints for planner: %v", t.taskID, err)
+		} else if len(candidates) > 0 {
+			out["suspected_target_honeypots"] = candidates
+		}
+		avoided, err := t.ts.ListAvoidedTargetHoneypots(30)
+		if err != nil {
+			log.Printf("[honeypot] task %d: list automatically avoided endpoints for planner: %v", t.taskID, err)
+		} else if len(avoided) > 0 {
+			out["avoided_target_honeypots"] = avoided
 		}
 	}
 	return out
@@ -1135,10 +1270,11 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary              string            `json:"summary"`
+	AssetIDs             []json.RawMessage `json:"asset_ids"`
+	ParentIDs            []json.RawMessage `json:"parent_ids"`
+	Priority             int               `json:"priority"`
+	TargetHoneypotRiskID int64             `json:"target_honeypot_risk_id"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1165,6 +1301,49 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	if t.taskID > 0 && len(anchors) > 0 {
+		avoided, err := t.ts.AvoidedTargetHoneypotsForAssets(anchors)
+		if err != nil {
+			return 0, fmt.Errorf("自动规避端点校验失败：%w", err)
+		}
+		if len(avoided) > 0 {
+			if avoided[0].HostWide {
+				return 0, fmt.Errorf("资产锚点命中同主机多服务行为证据确认的蜜罐主机（risk_id=%d, host=%s）；该主机所有服务已自动排除，请改为其他目标", avoided[0].RiskID, avoided[0].Host)
+			}
+			return 0, fmt.Errorf("资产锚点命中已自动规避的服务端点（risk_id=%d, asset_id=%d）；请改为其他未规避目标", avoided[0].RiskID, avoided[0].AssetID)
+		}
+	}
+	if it.TargetHoneypotRiskID < 0 {
+		return 0, fmt.Errorf("target_honeypot_risk_id 必须是正整数")
+	}
+	if it.TargetHoneypotRiskID > 0 {
+		if t.worker != "planner" || len(anchors) != 1 {
+			return 0, fmt.Errorf("蜜罐验证意图仅允许 planner 创建，且必须只绑定一个对应资产")
+		}
+		allowed, err := t.ts.TargetHoneypotVerificationAllowed(it.TargetHoneypotRiskID, anchors[0])
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐验证范围校验失败：%w", err)
+		}
+		if !allowed {
+			return 0, fmt.Errorf("蜜罐风险记录不属于当前任务、已不再可疑或不匹配绑定资产")
+		}
+		exists, err := t.ts.TargetHoneypotVerificationIntentExists(it.TargetHoneypotRiskID)
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐验证重复检查失败：%w", err)
+		}
+		if exists {
+			return 0, fmt.Errorf("该蜜罐风险记录已有验证意图，不重复派发")
+		}
+		candidates, err := t.ts.ListSuspectedTargetHoneypots(1000)
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐候选项分级读取失败：%w", err)
+		}
+		for _, candidate := range candidates {
+			if candidate.RiskID == it.TargetHoneypotRiskID && !candidate.AutoVerify {
+				return 0, fmt.Errorf("该蜜罐线索当前为低置信待观察候选（auto_verify=false），不自动派发核验；请保持待观察或等待新的独立证据")
+			}
+		}
+	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
@@ -1181,6 +1360,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if it.TargetHoneypotRiskID > 0 {
+		payload["target_honeypot_risk_id"] = it.TargetHoneypotRiskID
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
@@ -1205,14 +1387,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
+	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。planner 可为 graph_overview 中列出的疑似蜜罐端点创建一次受限只读验证，并传对应 target_honeypot_risk_id；avoided_target_honeypots 中的端点已排除，host_wide=true 表示同一主机所有服务都已按跨端口行为证据自动规避，不得规划或重试。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-			"priority":   intp("优先级 0-10，默认5"),
+			"intents":                 map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/target_honeypot_risk_id）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":                 str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
+			"parent_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+			"priority":                intp("优先级 0-10，默认5"),
+			"target_honeypot_risk_id": intp("仅用于 graph_overview 中 auto_verify=true 的疑似蜜罐端点（高置信 suspected、needs_verification 或非 service_observation 线索）；创建一次低影响只读验证，并且 asset_ids 必须只有对应记录的 asset_id。auto_verify=false 的低置信原始观测保持待观察，不得用于已规避端点。"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1277,7 +1460,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if err := t.checkCandidateCompletion(ctx); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1321,7 +1507,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if err := t.checkCandidateCompletion(ctx); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			t.GoalMet = true
@@ -1333,9 +1522,20 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	description := "提交发现候选供 Planner 审核，用 evidence 提供可复核证据，传当前 intent_id。只返回候选状态，candidate_id 不能用于撰写报告。"
+	if t.requireFindingEndpoint {
+		description += "此任务启用了蜜罐规避：target_endpoint 必须填写实际受影响服务的资产、端口和协议；已规避或隔离的端点不能登记为漏洞，也不能生成报告。"
+	}
+	return writeTool("report_finding", description, obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
-		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"vuln_family":    str("可选：规范化漏洞家族；建议使用 unauthorized_access/default_credentials/rce/file_read/info_disclosure/idor 等稳定值，便于同端点同根因合并"),
+		"root_cause_key": str("可选：同一端点区分不同根因的稳定短键；相同端点、家族和根因的重复上报会合并到主发现"),
+		"intent_id":      idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"target_endpoint": obj(map[string]any{
+			"asset_id": idp("受影响服务的资产 id，必须包含在 asset_ids 中"),
+			"port":     intp("受影响服务端口"),
+			"scheme":   map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "受影响服务协议"},
+		}, "asset_id", "port", "scheme"),
 		"evidence":         str("证据/PoC 文本"),
 		"counterevidence":  map[string]any{"type": "string", "description": "可选：尝试过但未成立的路径、反例或与结论冲突的观察；缺少时不影响登记"},
 		"evidence_quotes":  EvidenceQuotesSchema(),
@@ -1345,12 +1545,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			VulnFamily                                   string                    `json:"vuln_family"`
+			RootCauseKey                                 string                    `json:"root_cause_key"`
 			Counterevidence                              string                    `json:"counterevidence"`
 			IntentID                                     json.RawMessage           `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage         `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef           `json:"traffic_refs"`
 			EvidenceQuotes                               []db.FindingEvidenceQuote `json:"evidence_quotes"`
 			EvidenceHintID                               json.RawMessage           `json:"evidence_hint_id"`
+			TargetEndpoint                               *db.FindingTargetEndpoint `json:"target_endpoint"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1358,62 +1561,65 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
 		}
-		// Auto-binding off: ignore the evidence params instead of rejecting the call.
-		// stripTrafficParameters already removes them from the advertised schema, but
-		// models routinely emit fields anyway — failing here would discard a confirmed
-		// finding over a stray parameter. The success path below reports evidence_status
-		// "not_bound" with the "已关闭，可在页面人工关联" note, which is what the caller needs.
-		if !findingTrafficBindingEnabled() {
-			a.TrafficRefs, a.EvidenceQuotes, a.EvidenceHintID = nil, nil, nil
+		if t.requireFindingEndpoint && a.TargetEndpoint == nil {
+			return actool.Errorf("此任务启用了蜜罐规避：report_finding 必须提供实际受影响服务的 target_endpoint（asset_id、port、scheme）"), nil
 		}
-		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
+		bindingEnabled := findingTrafficBindingEnabled()
+		hintID, hintOK := parseOptionalID(a.EvidenceHintID)
+		var unbound []db.TrafficRef
+		if !bindingEnabled {
+			// Stale tool schemas may still submit references. Keep the handoff
+			// for audit without reading hints or capturing bodies while disabled.
+			unbound = a.TrafficRefs
+			a.TrafficRefs, a.EvidenceQuotes, a.EvidenceHintID = nil, nil, nil
+			hintOK = true
+		}
+		intentID := pid(a.IntentID)
+		if t.workerIntentID > 0 {
+			if intentID != 0 && intentID != t.workerIntentID {
+				return actool.Errorf("候选只能引用当前 Worker 意图"), nil
+			}
+			intentID = t.workerIntentID
+		}
+		if !hintOK {
 			return actool.Errorf("evidence_hint_id 必须为有效的提示节点 ID；无交接提示时省略"), nil
 		}
 		refs, err := t.findingRefsFromHint(pid(a.EvidenceHintID), a.TrafficRefs)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
-		var recorded *db.RecordedFinding
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, VulnFamily: a.VulnFamily, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
+		input.EvidenceHintID, input.UnboundRefs = hintID, unbound
+		var candidate *db.FindingCandidate
 		if t.findingRecorder != nil {
-			recorded, err = t.findingRecorder.Record(ctx, input, refs)
-		} else if len(refs) > 0 {
-			return actool.Errorf("流量证据存储不可用；未登记漏洞"), nil
+			candidate, err = t.findingRecorder.SubmitCandidate(ctx, input, refs)
 		} else {
-			recorded, err = t.ts.RecordFinding(ctx, input)
+			candidate, err = t.ts.SubmitFindingCandidate(ctx, input, refs)
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		if t.notifyFinding != nil {
-			iid := input.IntentID
-			if iid <= 0 {
-				iid = t.ownerNode
-			}
-			t.notifyFinding(iid, a.Summary)
-		} else if t.notify != nil {
-			t.notify()
-		}
-		t.writes.Findings++
-		// Keep the first line's node-ID contract for existing reporter triggers.
-		for i := range recorded.Traffic.Bindings {
-			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
-			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
-		}
-		result := struct {
-			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
-		if len(recorded.Traffic.Bindings) == 0 {
-			result.EvidenceStatus = "not_bound"
-			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
-			if !findingTrafficBindingEnabled() {
-				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
+		if candidate.Changed {
+			t.writes.Candidates++
+			if t.notifyFinding != nil {
+				t.notifyFinding(intentID, fmt.Sprintf("%s #%d", CandidateNoticePrefix, candidate.ID))
+			} else if t.notify != nil {
+				t.notify()
 			}
 		}
-		raw, _ := json.Marshal(result)
-		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
+		note := "候选已提交，等待主 Agent 审核。无需等待，请勿重复上报或自行生成报告。"
+		switch {
+		case !candidate.Changed:
+			note = "已提交过，沿用原审核状态，请勿重复上报。"
+		case candidate.ExistingNodeID > 0:
+			note = fmt.Sprintf("已有兼容主发现节点 #%d，补充证据作为独立候选留待审核，请勿重复上报。", candidate.ExistingNodeID)
+		case candidate.SimilarID > 0:
+			note = fmt.Sprintf("已有同键候选 #%d，本次证据单独留档等待审核，请勿重复上报。", candidate.SimilarID)
+		}
+		if !bindingEnabled && (hintID > 0 || len(unbound) > 0) {
+			note += " 自动绑定已关闭，引用仅留档，未新增绑定。"
+		}
+		return candidateToolResult(candidate, note)
 	})
 }
 
@@ -1430,6 +1636,28 @@ type factItem struct {
 	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
+}
+
+func (t *ToolSet) bindTargetHoneypotVerificationFact(item factItem) (factItem, error) {
+	if t.ownerNode <= 0 || t.targetHoneypotVerificationAssetID <= 0 {
+		return factItem{}, fmt.Errorf("核验子意图缺少绑定事实和资产")
+	}
+	if suppliedIntentID := pid(item.IntentID); suppliedIntentID > 0 && suppliedIntentID != t.ownerNode {
+		return factItem{}, fmt.Errorf("核验事实必须关联当前子意图")
+	}
+	assetIDs := pidList(item.AssetIDs)
+	if len(assetIDs) > 0 && (len(assetIDs) != 1 || assetIDs[0] != t.targetHoneypotVerificationAssetID) {
+		return factItem{}, fmt.Errorf("核验事实只能关联线索对应资产")
+	}
+	item.IntentID = json.RawMessage(strconv.FormatInt(t.ownerNode, 10))
+	if len(assetIDs) == 0 {
+		assetIDs = []int64{t.targetHoneypotVerificationAssetID}
+	}
+	item.AssetIDs = make([]json.RawMessage, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
+		item.AssetIDs = append(item.AssetIDs, json.RawMessage(strconv.FormatInt(assetID, 10)))
+	}
+	return item, nil
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
@@ -1464,7 +1692,9 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		return 0, err
 	}
 	if intent > 0 {
-		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
+		if err := t.ts.Link(intent, db.RelYields, id); err != nil {
+			return 0, fmt.Errorf("link fact to intent: %w", err)
+		}
 	}
 	t.writes.Facts++
 	return id, nil
@@ -1498,17 +1728,63 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			if !batch {
 				items = []factItem{a.factItem}
 			}
+			verificationFact := t.targetHoneypotVerificationRiskID > 0
+			if verificationFact && len(items) != 1 {
+				return actool.Errorf("核验子意图只能提交一条汇总事实"), nil
+			}
+			if verificationFact {
+				item, err := t.bindTargetHoneypotVerificationFact(items[0])
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				items[0] = item
+			}
+			if !t.beginTargetHoneypotVerificationFact() {
+				return actool.Errorf("核验子意图已提交事实，不能重复记录"), nil
+			}
+			factRecorded := false
+			defer func() { t.finishTargetHoneypotVerificationFact(factRecorded) }()
 			defaultIntent := pid(a.factItem.IntentID) // 顶层 intent_id = 批量默认
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			var reportedFacts []TargetHoneypotFact
 			for i, it := range items {
+				intentID := pid(it.IntentID)
+				if intentID <= 0 {
+					intentID = defaultIntent
+				}
+				if intentID > 0 && len(pidList(it.AssetIDs)) == 0 {
+					assetIDs, err := t.ts.IntentAssetIDs(intentID)
+					if err != nil {
+						errs[strconv.Itoa(i)] = fmt.Errorf("load intent assets: %w", err).Error()
+						continue
+					}
+					it.AssetIDs = make([]json.RawMessage, 0, len(assetIDs))
+					for _, assetID := range assetIDs {
+						it.AssetIDs = append(it.AssetIDs, json.RawMessage(strconv.FormatInt(assetID, 10)))
+					}
+				}
 				id, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
+				if verificationFact && id > 0 {
+					factRecorded = true
+				}
+				assetIDs := pidList(it.AssetIDs)
+				if intentID > 0 {
+					reportedFacts = append(reportedFacts, TargetHoneypotFact{
+						FactID: id, IntentID: intentID, AssetIDs: assetIDs,
+					})
+				}
+			}
+			if len(reportedFacts) > 0 && t.targetHoneypotFactReporter != nil {
+				if err := t.targetHoneypotFactReporter(reportedFacts); err != nil {
+					log.Printf("[target-honeypot] task %d fact re-assessment notification failed: %v", t.taskID, err)
+				}
 			}
 
 			if !batch { // 单条：保持原返回
@@ -2151,13 +2427,13 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
-		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
+		// Planner 自己提交的证据也经过相同审核事务。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
@@ -2171,4 +2447,14 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 	}
+	if t.worker == "planner" {
+		tools = append(tools, t.listFindingCandidates(), t.reviewFindingCandidate())
+	}
+	if t.targetHoneypotReporter != nil {
+		tools = append(tools, t.reportTargetHoneypotSignal())
+	}
+	if t.targetHoneypotReviewReporter != nil {
+		tools = append(tools, t.reviewTargetHoneypot())
+	}
+	return tools
 }

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -229,7 +230,7 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 		}
 	}
 	assertObservationVisibility(auto.ID, true)
-	assertObservationVisibility(ag.ID, false)
+	assertObservationVisibility(ag.ID, true)
 	if err := d.ToggleSkillVisibility(auto.ID, observationSkill, false); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +295,222 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 	}
 	if hasSkillName(visible, skillNames[0]) {
 		t.Fatalf("builtin seed restored manually toggled-off skill %s: %v", skillNames[0], visible)
+	}
+}
+
+func TestDefaultMCPAccessPreservesExistingChoicesAndSeedsNewAgents(t *testing.T) {
+	dsn := isolatedTestDSN(t)
+	d, fresh, err := OpenWithInitStatus(dsn)
+	if err != nil {
+		t.Fatalf("open isolated PostgreSQL database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	})
+
+	reopen := func() {
+		t.Helper()
+		next, initialized, err := OpenWithInitStatus(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := d
+		d = next
+		if initialized {
+			t.Error("existing deployment classified as new")
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !fresh {
+		t.Fatal("empty test database classified as existing")
+	}
+	agents, err := d.ListAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := d.GetAgentByKey("worker")
+	if err != nil || worker == nil {
+		t.Fatalf("worker agent: %v", err)
+	}
+	var browserID int64
+	var enabled bool
+	if err := d.QueryRow(`SELECT id, enabled FROM mcp_servers WHERE name='browser'`).Scan(&browserID, &enabled); err != nil || !enabled {
+		t.Fatalf("new database browser default: enabled=%v err=%v", enabled, err)
+	}
+	if ids, err := d.ResourceAgents("mcp", browserID); err != nil || len(ids) != len(agents) {
+		t.Fatalf("new database browser visibility: agents=%v err=%v", ids, err)
+	}
+	if err := d.ToggleVisibility(worker.ID, "mcp", browserID, false); err != nil {
+		t.Fatal(err)
+	}
+	newMCP := &MCPServer{
+		Name: "test-configured-mcp", Transport: "http", URL: "http://127.0.0.1:12345",
+	}
+	mcpID, err := d.SaveMCP(newMCP)
+	if err != nil {
+		t.Fatalf("save MCP: %v", err)
+	}
+	if !newMCP.Enabled {
+		t.Fatal("SaveMCP should expose the effective default-enabled state to callers")
+	}
+	createdMCPs, err := d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range createdMCPs {
+		if server.ID == mcpID && !server.Enabled {
+			t.Fatal("configured MCP should default to enabled when created")
+		}
+	}
+	visibleAgents, err := d.ResourceAgents("mcp", mcpID)
+	if err != nil || len(visibleAgents) != len(agents) {
+		t.Fatalf("new MCP visibility=%v err=%v, want all %d agents", visibleAgents, err, len(agents))
+	}
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+VALUES ($1, 'mcp', $2, '', false)`, worker.ID, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE name='browser'`); err != nil {
+		t.Fatal(err)
+	}
+	placeholder := &MCPServer{
+		Name: "ScopeSentry", Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`),
+	}
+	for _, server := range createdMCPs {
+		if server.Name == placeholder.Name {
+			placeholder.ID = server.ID
+			break
+		}
+	}
+	if placeholder.ID == 0 {
+		t.Fatal("seeded ScopeSentry placeholder is missing")
+	}
+	placeholderID, err := d.SaveMCP(placeholder)
+	if err != nil {
+		t.Fatalf("save ScopeSentry placeholder: %v", err)
+	}
+	if placeholder.Enabled {
+		t.Fatal("SaveMCP should keep an unconfigured ScopeSentry placeholder disabled")
+	}
+	createdMCPs, err = d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range createdMCPs {
+		if server.ID == placeholderID && server.Enabled {
+			t.Fatal("unconfigured ScopeSentry placeholder should remain disabled")
+		}
+	}
+	if err := d.SeedDefaultSkillVisibility("test-installed-skill"); err != nil {
+		t.Fatal(err)
+	}
+	reopen()
+	servers, err := d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := 0
+	for _, server := range servers {
+		if server.ID == browserID || server.ID == mcpID || server.ID == placeholderID {
+			if server.Enabled {
+				t.Fatalf("reopening enabled disabled MCP %d", server.ID)
+			}
+			disabled++
+		}
+	}
+	if disabled != 3 {
+		t.Fatalf("expected three preserved disabled records, got %d", disabled)
+	}
+	if ids, err := d.ResourceAgents("mcp", browserID); err != nil || len(ids) != len(agents)-1 {
+		t.Fatalf("reopening changed browser grants: agents=%v err=%v", ids, err)
+	}
+	repaired, err := d.CreateAgentWithoutMCPAccess("upgrade_agent", "Upgrade Agent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := d.AgentVisible(repaired.ID, "mcp"); err != nil || len(ids) != 0 {
+		t.Fatalf("automatic repair granted MCP access: %v, err=%v", ids, err)
+	}
+	var rows, optedOut int
+	if err := d.QueryRow(`SELECT count(*), count(*) FILTER (WHERE agent_id=$2 AND NOT enabled)
+FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, mcpID, worker.ID).Scan(&rows, &optedOut); err != nil || rows != 1 || optedOut != 1 {
+		t.Fatalf("reopening changed MCP visibility: rows=%d optedOut=%d err=%v", rows, optedOut, err)
+	}
+	for _, agent := range agents {
+		names, err := d.AgentSkillNames(agent.ID)
+		if err != nil || !hasSkillName(names, "test-installed-skill") {
+			t.Fatalf("skill not visible to agent %s: names=%v err=%v", agent.Key, names, err)
+		}
+	}
+
+	if err := d.ToggleSkillVisibility(worker.ID, "test-installed-skill", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SeedDefaultSkillVisibility("test-installed-skill"); err != nil {
+		t.Fatal(err)
+	}
+	workerSkills, err := d.AgentSkillNames(worker.ID)
+	if err != nil || hasSkillName(workerSkills, "test-installed-skill") {
+		t.Fatalf("skill default seeding restored explicit opt-out: skills=%v err=%v", workerSkills, err)
+	}
+
+	newAgent, err := d.CreateAgent("resource_test_agent", "Resource Test Agent", "")
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	newAgentResources, err := d.AgentVisible(newAgent.ID, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMCP := false
+	for _, id := range newAgentResources {
+		if id == mcpID {
+			foundMCP = true
+		}
+	}
+	if !foundMCP {
+		t.Fatalf("new Agent did not inherit MCP %d visibility: %v", mcpID, newAgentResources)
+	}
+	newAgentSkills, err := d.AgentSkillNames(newAgent.ID)
+	if err != nil || !hasSkillName(newAgentSkills, "test-installed-skill") {
+		t.Fatalf("new Agent did not inherit Skill: skills=%v err=%v", newAgentSkills, err)
+	}
+
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, worker.ID, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	reopen()
+	servers, err = d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range servers {
+		if server.ID == mcpID && server.Enabled {
+			t.Fatal("repeated migration re-enabled an explicitly disabled MCP")
+		}
+	}
+	visibleAgents, err = d.ResourceAgents("mcp", mcpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range visibleAgents {
+		if id == worker.ID {
+			t.Fatal("repeated migration restored an explicitly revoked MCP grant")
+		}
 	}
 }
 
@@ -429,11 +646,15 @@ func TestConfigStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// agent-side write. MCP is id-keyed (generic visibility join); skills are now
-	// filesystem-based, so their visibility is keyed by skill (directory) name in a
-	// dedicated table. Clear any pre-existing MCP visibility rows so the assertions
-	// below isolate on exactly what this test sets.
-	d.Exec(`DELETE FROM agent_visibility WHERE agent_id = $1 AND resource_kind = 'mcp'`, ag.ID)
+	// Toggling this resource must leave the agent's built-in grants intact.
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE resource_kind = 'mcp' AND resource_id = $1`, mid); err != nil {
+		t.Fatal(err)
+	}
+	before, err := d.AgentVisible(ag.ID, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(before)
 	if err := d.ToggleVisibility(ag.ID, "mcp", mid, true); err != nil {
 		t.Fatal(err)
 	}
@@ -444,9 +665,12 @@ func TestConfigStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	// agent-side read
-	vm, _ := d.AgentVisible(ag.ID, "mcp")
-	if len(vm) != 1 || vm[0] != mid {
-		t.Fatalf("agent visible mcp: %+v", vm)
+	vm, err := d.AgentVisible(ag.ID, "mcp")
+	want := append(slices.Clone(before), mid)
+	slices.Sort(want)
+	slices.Sort(vm)
+	if err != nil || !slices.Equal(vm, want) {
+		t.Fatalf("agent visible mcp: %v, want %v, err=%v", vm, want, err)
 	}
 	// resource-side read (same join row) → bidirectional
 	ra, _ := d.ResourceAgents("mcp", mid)
@@ -454,10 +678,13 @@ func TestConfigStores(t *testing.T) {
 		t.Fatalf("resource agents: %+v", ra)
 	}
 	// toggle off
-	d.ToggleVisibility(ag.ID, "mcp", mid, false)
-	vm2, _ := d.AgentVisible(ag.ID, "mcp")
-	if len(vm2) != 0 {
-		t.Fatalf("after toggle off: %+v", vm2)
+	if err := d.ToggleVisibility(ag.ID, "mcp", mid, false); err != nil {
+		t.Fatal(err)
+	}
+	vm2, err := d.AgentVisible(ag.ID, "mcp")
+	slices.Sort(vm2)
+	if err != nil || !slices.Equal(vm2, before) {
+		t.Fatalf("after toggle off: %v, want %v, err=%v", vm2, before, err)
 	}
 	// skill visibility is name-keyed: verify the read, then deleting the skill's
 	// visibility rows (called when a skill is removed) clears it.

@@ -32,6 +32,18 @@ func findingTitle(f *db.DBFinding) string {
 	return nz(f.Name, nz(f.VulnClass, "未分类"))
 }
 
+// FindingReportTitle marks findings that should be reviewed as possible honeypot impact.
+func FindingReportTitle(f *db.DBFinding) string {
+	title := findingTitle(f)
+	if f.HoneypotSuspected {
+		for strings.HasPrefix(title, "【疑似蜜罐】") {
+			title = strings.TrimSpace(strings.TrimPrefix(title, "【疑似蜜罐】"))
+		}
+		return "【疑似蜜罐】" + title
+	}
+	return title
+}
+
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
@@ -64,7 +76,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 
 	b.WriteString("## 漏洞明细\n\n")
 	for i, f := range items {
-		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), FindingReportTitle(f))
 		if f.VulnClass != "" {
 			fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 		}
@@ -76,8 +88,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if s := strings.TrimSpace(f.Summary); s != "" {
 			fmt.Fprintf(&b, "%s\n\n", s)
 		}
-		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
+		if strings.TrimSpace(f.Evidence) != "" {
+			b.WriteString("**证据：**\n\n")
+			writeEvidenceBlock(&b, f.Evidence)
 		}
 		b.WriteString(findingEvidenceCheckMarkdown(f))
 		if rep := strings.TrimSpace(f.Report); rep != "" {
@@ -94,7 +107,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 // SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), FindingReportTitle(f))
 	if f.VulnClass != "" {
 		fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 	}
@@ -108,8 +121,9 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	if s := strings.TrimSpace(f.Summary); s != "" {
 		fmt.Fprintf(&b, "## 概述\n\n%s\n\n", s)
 	}
-	if e := strings.TrimSpace(f.Evidence); e != "" {
-		fmt.Fprintf(&b, "## 证据\n\n```\n%s\n```\n\n", e)
+	if strings.TrimSpace(f.Evidence) != "" {
+		b.WriteString("## 证据\n\n")
+		writeEvidenceBlock(&b, f.Evidence)
 	}
 	b.WriteString(findingEvidenceCheckMarkdown(f))
 	if rep := strings.TrimSpace(f.Report); rep != "" {
@@ -121,8 +135,13 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	return b.String()
 }
 
+// 尚未匹配的引用可能来自未校验的输入，换行和反引号不能改变引用标签的边界。
+var evidenceRefEscaper = strings.NewReplacer("`", "%60", "\r", "%0D", "\n", "%0A")
+
 func findingEvidenceCheckMarkdown(f *db.DBFinding) string {
-	if len(f.EvidenceQuotes) == 0 && f.Counterevidence == "" &&
+	hasNote := strings.TrimSpace(f.EvidenceCheckNote) != ""
+	hasCounter := strings.TrimSpace(f.Counterevidence) != ""
+	if len(f.EvidenceQuotes) == 0 && !hasCounter && !hasNote &&
 		(f.EvidenceCheckStatus == "" || f.EvidenceCheckStatus == db.EvidenceCheckNotAssessed) {
 		return ""
 	}
@@ -137,22 +156,23 @@ func findingEvidenceCheckMarkdown(f *db.DBFinding) string {
 	}
 	out.WriteString("## 证据原文引用\n\n")
 	fmt.Fprintf(&out, "匹配状态：%s。原文匹配仅用于定位证据，不代表漏洞已确认。\n\n", label)
-	if note := strings.TrimSpace(f.EvidenceCheckNote); note != "" {
-		fmt.Fprintf(&out, "%s\n\n", note)
+	if hasNote {
+		writeEvidenceBlock(&out, f.EvidenceCheckNote)
 	}
 	for i, quote := range f.EvidenceQuotes {
-		ref := quote.TrafficID
-		if ref == "" {
-			ref = quote.SnapshotID
+		source := "未提供流量或快照编号"
+		if strings.TrimSpace(quote.TrafficID) != "" {
+			source = "流量 `" + evidenceRefEscaper.Replace(quote.TrafficID) + "`"
+		} else if strings.TrimSpace(quote.SnapshotID) != "" {
+			source = "快照 `" + evidenceRefEscaper.Replace(quote.SnapshotID) + "`"
 		}
-		fmt.Fprintf(&out, "%d. 流量 `%s` 的%s原文：\n\n", i+1, strings.ReplaceAll(ref, "`", "%60"), map[string]string{"request": "请求", "response": "响应"}[quote.Side])
-		for _, line := range strings.Split(quote.Quote, "\n") {
-			fmt.Fprintf(&out, "> %s\n", line)
-		}
-		out.WriteString("\n")
+		side := map[string]string{"request": "请求", "response": "响应"}[quote.Side]
+		fmt.Fprintf(&out, "%d. %s · %s原文\n\n", i+1, source, side)
+		writeEvidenceBlock(&out, quote.Quote)
 	}
-	if counter := strings.TrimSpace(f.Counterevidence); counter != "" {
-		fmt.Fprintf(&out, "### 反证与未成立路径\n\n%s\n\n", counter)
+	if hasCounter {
+		out.WriteString("### 反证与未成立路径\n\n")
+		writeEvidenceBlock(&out, f.Counterevidence)
 	}
 	return out.String()
 }
@@ -163,7 +183,7 @@ var unsafeFilenameChars = regexp.MustCompile(`[^\p{Han}\p{L}\p{N}._-]+`)
 // `critical_SQL注入_#123.md`。去掉路径分隔符与控制字符,避免 zip 内非法路径。
 func FindingFilename(f *db.DBFinding) string {
 	sev := nz(f.Severity, "info")
-	title := findingTitle(f)
+	title := FindingReportTitle(f)
 	name := fmt.Sprintf("%s_%s_#%d", sev, title, f.ID)
 	name = unsafeFilenameChars.ReplaceAllString(name, "_")
 	name = strings.Trim(name, "._")
@@ -191,7 +211,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
-			findingTitle(f),
+			FindingReportTitle(f),
 			f.VulnClass,
 			nz(f.Severity, "info"),
 			nz(f.Status, "pending"),

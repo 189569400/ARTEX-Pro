@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -30,9 +31,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seed(t, seedText)
+	seedAssetID := s.seed(t, seedText)
 	if seedFirstIntent {
-		s.seedFirstIntent(t)
+		s.seedFirstIntent(t, seedAssetID)
 	}
 	s.engine.decInflight(t.ID)
 	if t.windowSnapshot().waitingToStart(time.Now()) {
@@ -46,6 +47,15 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 func (s *Server) startTaskEngine(t *Task) {
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return
+	}
+	if err := s.preparePortScope(ctx, t); err != nil {
+		if ctx.Err() == nil && !s.engine.IsDeleting(t.ID) {
+			s.pauseForPortScope(t, err)
+		}
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
@@ -104,29 +114,47 @@ func (s *Server) runningTaskCount(excludeID string) int {
 	return count
 }
 
+type taskAdmissionSource uint8
+
+var errIntegrityResumeRequired = errors.New("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+
+const (
+	admissionDefault taskAdmissionSource = iota
+	admissionExplicitResume
+	admissionWindowChange
+)
+
 // admitTask is the single admission path for new, resumed, rerun and follow-up
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false)
+	return s.admitTaskWhen(t, mode, admissionDefault)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true)
+	return s.admitTaskWhen(t, "resume", admissionExplicitResume)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
+func (s *Server) admitTaskWhen(t *Task, mode string, source taskAdmissionSource) (queued bool, err error) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	return s.admitTaskLocked(t, mode, source)
+}
+
+// 保存定时安排和重新准入需共用同一次调度锁，避免覆盖期间已经完成处置的安全暂停。
+func (s *Server) admitTaskLocked(t *Task, mode string, source taskAdmissionSource) (queued bool, err error) {
+	requirePaused := source != admissionDefault
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
+	t.runnerReleaseMu.Lock()
+	defer t.runnerReleaseMu.Unlock()
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
@@ -141,6 +169,50 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	lifecycle := t.lifecycleSnapshot()
 	window := t.windowSnapshot()
 	now := time.Now()
+	if lifecycle.SandboxError != "" || s.resolvedTaskStatus(t) == "sandbox_lifecycle_error" {
+		return false, errors.New("沙箱状态异常，请先重试暂停或停止任务")
+	}
+	if db.IsTaskStopState(lifecycle.Status) {
+		return false, fmt.Errorf("任务正在停止或已停止")
+	}
+	if t.integrityInProgress.Load() > 0 {
+		if source == admissionWindowChange {
+			return false, errIntegrityResumeRequired
+		}
+		return false, fmt.Errorf("安全事件导致的暂停尚未保存，请重试暂停后再继续")
+	}
+	pendingIntegrityRelease := s.engine.integrityPausePending(t.ID)
+	if pendingIntegrityRelease && source != admissionExplicitResume {
+		return false, errIntegrityResumeRequired
+	}
+	if t.AntiHoneypotEnabled && lifecycle.Paused {
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil {
+			return false, fmt.Errorf("无效任务 ID: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
+		persistedPending, queryErr := s.m.PG().TaskRunnerIntegrityReleasePending(ctx, taskID)
+		cancel()
+		if queryErr != nil {
+			return false, fmt.Errorf("读取 Runner 完整性回收状态失败: %w", queryErr)
+		}
+		pendingIntegrityRelease = pendingIntegrityRelease || persistedPending
+		if persistedPending && source != admissionExplicitResume {
+			return false, errIntegrityResumeRequired
+		}
+	}
+	if t.AntiHoneypotEnabled && lifecycle.Paused && !requirePaused {
+		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
+	}
+	if lifecycle.Paused {
+		// 只有用户明确继续才能解除计量异常导致的暂停。
+		if source != admissionExplicitResume && lifecycle.needsTokenUsageReview() {
+			return false, errTaskTokenUsageUnavailable
+		}
+		if err := s.checkTaskResumeBudget(t); err != nil {
+			return false, err
+		}
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("终态任务不能执行继续")
@@ -148,6 +220,29 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if !lifecycle.Paused {
 			return false, fmt.Errorf("仅已暂停的任务可以继续")
 		}
+		if pendingIntegrityRelease {
+			taskID, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil {
+				return false, fmt.Errorf("无效任务 ID: %w", err)
+			}
+			if err := s.confirmIntegrityRunnerRelease(taskID); err != nil {
+				return false, fmt.Errorf("完整性事件后的 Runner 回收未确认，任务保持暂停: %w", err)
+			}
+			s.engine.pendingIntegrityPause.Delete(t.ID)
+		}
+		defer func() {
+			if err != nil || !t.AntiHoneypotEnabled {
+				return
+			}
+			taskID, parseErr := strconv.ParseInt(t.ID, 10, 64)
+			if parseErr != nil {
+				log.Printf("[task] parse resumed Runner state task=%s: %v", t.ID, parseErr)
+				return
+			}
+			if persistErr := s.m.PG().SetTaskSandboxRunnerReleased(taskID, false); persistErr != nil {
+				log.Printf("[task] clear released Runner state task=%s: %v", t.ID, persistErr)
+			}
+		}()
 		if window.waitingToStart(now) && lifecycle.Status == "created" {
 			if err := s.m.SetTaskPaused(t.ID, false); err != nil {
 				return false, err
@@ -198,10 +293,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, false); err != nil {
 			return false, err
 		}
-		s.startAdmittedTask(t, "resume")
+		if err := s.startAdmittedTask(t, "resume"); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 
@@ -232,7 +329,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if wasTerminal {
 		status = "running"
 	}
-	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, requirePaused); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
@@ -255,16 +352,24 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 			}
 			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 		}
+		if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+			log.Printf("[concurrency] task %s queued but sandbox pause failed: %v", t.ID, err)
+			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: "任务已进入等待队列，但沙箱冻结未确认；请重试暂停或停止任务。"})
+		}
 		return true, nil
 	}
-	s.startAdmittedTask(t, mode)
+	if err := s.startAdmittedTask(t, mode); err != nil {
+		return false, err
+	}
 	return false, nil
 }
 
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) &&
+		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && task.integrityInProgress.Load() == 0 &&
+			!s.engine.integrityPausePending(task.ID) && !isTerminalStatus(lifecycle.Status) &&
 			task.windowSnapshot().allowed(time.Now()) && s.engine.ReadyFor(task) {
 			return true
 		}
@@ -272,13 +377,27 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	return false
 }
 
-func (s *Server) startAdmittedTask(t *Task, mode string) {
+func (s *Server) startAdmittedTask(t *Task, mode string) error {
 	if !t.windowSnapshot().allowed(time.Now()) {
-		return
+		return nil
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.preserveAdmittedTaskPause(t, "shutdown")
+		return fmt.Errorf("task engine is shutting down")
+	}
+	if mode != "bootstrap" && t.Store != nil {
+		pending, err := t.Store.PortScopePending()
+		if err != nil || pending {
+			mode = "bootstrap"
+		}
 	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
-			return
+			return fmt.Errorf("task is being deleted")
+		}
+		if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+			s.engine.decInflight(t.ID)
+			return err
 		}
 		// A first-run task may have kept the Engine pause barrier while waiting
 		// in the concurrency queue. Clear it only after operation admission, or
@@ -291,9 +410,14 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
 		}) {
+			s.preserveAdmittedTaskPause(t, "bootstrap rollback")
 			s.engine.decInflight(t.ID)
+			return fmt.Errorf("task engine is shutting down")
 		}
-		return
+		return nil
+	}
+	if err := s.resumeAdmittedTaskSandbox(t); err != nil {
+		return err
 	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
@@ -301,6 +425,39 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.
 	s.engine.startDeadlineCoordinator(s.ctx, t)
+	return nil
+}
+
+func (s *Server) resumeAdmittedTaskSandbox(t *Task) error {
+	if err := s.resumeTaskSandbox(context.Background(), t); err != nil {
+		s.preserveAdmittedTaskPause(t, "resume rollback")
+		return fmt.Errorf("任务沙箱恢复失败，任务保持暂停: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) preserveAdmittedTaskPause(t *Task, reason string) {
+	s.engine.Pause(t.ID, agent.Causef("sandbox_resume_failed", "任务未能恢复", "任务保持暂停，检查执行环境后再继续"))
+	if err := s.pauseTaskSandbox(context.Background(), t); err != nil {
+		log.Printf("[concurrency] task %s %s could not freeze sandbox: %v", t.ID, reason, err)
+	}
+	if s.m == nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+		})
+		log.Printf("[concurrency] task %s %s could not persist paused state: manager is unavailable", t.ID, reason)
+		return
+	}
+	if err := s.m.ApplyTaskPause(t.ID); err != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+		})
+		log.Printf("[concurrency] task %s %s could not persist paused state: %v", t.ID, reason, err)
+	}
 }
 
 func (s *Server) reconcileConcurrency() {
@@ -314,7 +471,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		for _, task := range s.m.List() {
 			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			if lifecycle.Queued || lifecycle.Paused || lifecycle.SandboxError != "" || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
@@ -325,6 +482,11 @@ func (s *Server) reconcileConcurrency() {
 				s.engine.Resume(task)
 				log.Printf("[concurrency] task %s 因 LLM 不可用入队失败: %v", task.ID, err)
 				continue
+			}
+			if err := s.pauseTaskSandbox(context.Background(), task); err != nil {
+				log.Printf("[concurrency] task %s queued but sandbox pause failed: %v", task.ID, err)
+				s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text", IsError: true,
+					Summary: "任务已进入等待队列，但沙箱冻结未确认；后续任务工作已停止派发，请重试暂停或停止任务。"})
 			}
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
 				Summary: "已排队：当前没有可运行的 LLM 配置，配置恢复后自动开始"})
@@ -376,7 +538,9 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || !task.windowSnapshot().allowed(time.Now()) || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || lifecycle.SandboxError != "" || s.resolvedTaskStatus(task) == "sandbox_lifecycle_error" ||
+			task.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(task.ID) ||
+			!task.windowSnapshot().allowed(time.Now()) || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}
 		mode := lifecycle.QueueMode
@@ -389,11 +553,15 @@ func (s *Server) reconcileConcurrency() {
 		if !s.engine.beginTaskOperation(task.ID) {
 			continue
 		}
-		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
+		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false, false); err != nil {
 			s.engine.decInflight(task.ID)
 			continue
 		}
-		s.startAdmittedTask(task, mode)
+		if err := s.startAdmittedTask(task, mode); err != nil {
+			log.Printf("[concurrency] task %s admitted but Runner resume failed: %v", task.ID, err)
+			s.engine.decInflight(task.ID)
+			continue
+		}
 		s.engine.decInflight(task.ID)
 		slots--
 	}

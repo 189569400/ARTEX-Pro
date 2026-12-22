@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
@@ -67,19 +66,12 @@ func TestBuiltinSkillVisibilityDefaults(t *testing.T) {
 		"scopesentry",
 		"web-app-penetration-testing",
 	}
-	if len(builtinSkillVisibility) != len(wantSkills) {
-		t.Errorf("default Skill count=%d, want %d", len(builtinSkillVisibility), len(wantSkills))
+	if len(builtinSkillNames) != len(wantSkills) {
+		t.Errorf("default Skill count=%d, want %d", len(builtinSkillNames), len(wantSkills))
 	}
 	for _, name := range wantSkills {
-		got := builtinSkillVisibility[name]
-		want := []string{"auto", "pentest", "worker"}
-		if name == "redteam-cyberspace-attack-surface" {
-			want = []string{"worker"}
-		} else if name == "interpret-cyberspace-observations" {
-			want = []string{"auto"}
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s visibility=%v, want agents %v", name, got, want)
+		if _, ok := builtinSkillNames[name]; !ok {
+			t.Errorf("built-in Skill %s missing from default visibility list", name)
 		}
 	}
 }
@@ -120,6 +112,8 @@ func TestSeedNewDeploymentRuntimeDefaults(t *testing.T) {
 		"traffic_capture",
 		"agent_traffic_binding",
 		"web_search_enabled",
+		"noa_compaction",
+		"anti_honeypot_enabled",
 		"constraints_inject_planner",
 		"constraints_inject_worker",
 	} {
@@ -137,6 +131,19 @@ func TestSeedNewDeploymentRuntimeDefaults(t *testing.T) {
 	}
 	if enabledAgents != 5 {
 		t.Fatalf("web search enabled for %d agents, want 5 runtime agents", enabledAgents)
+	}
+	if _, err := tx.Exec(`UPDATE settings SET value='false' WHERE key IN ('anti_honeypot_enabled','noa_compaction')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedNewDeploymentRuntimeDefaults(tx); err != nil {
+		t.Fatal(err)
+	}
+	var disabled int
+	if err := tx.QueryRow(`SELECT count(*) FROM settings WHERE key IN ('anti_honeypot_enabled','noa_compaction') AND value='false'`).Scan(&disabled); err != nil {
+		t.Fatal(err)
+	}
+	if disabled != 2 {
+		t.Fatal("replaying defaults overwrote an explicit opt-out")
 	}
 }
 

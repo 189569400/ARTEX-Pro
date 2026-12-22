@@ -30,6 +30,10 @@ web/next-env.d.ts
 !/docs/2026-11-26-任务运行窗口.md
 !/docs/2026-11-27-网络空间搜索引擎.md
 !/docs/2026-12-02-LLM异常暂停与通知.md
+!/docs/2026-12-05-任务蜜罐端点复核.md
+!/docs/2026-12-10-任务运行与归档.md
+!/docs/2026-12-14-操作约束与安全审计.md
+!/docs/2026-12-20-任务Runner可选运行时.md
 
 # os
 .DS_Store
@@ -58,6 +62,8 @@ cyberspace-search.key
 
 # Docker 部署生成的本地环境（含密码/密钥，不提交）
 .env
+.env.sandbox
+/.sandbox/
 
 # 调度器运行/模拟产生的事件日志（测试产物，不提交）
 *-events.csv

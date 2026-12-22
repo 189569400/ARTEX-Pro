@@ -1,5 +1,7 @@
+import { burpRequestForCopy, burpSourceProtocol } from "./burp-request";
 import { scoreCVSS4Base } from "./cvss-v4";
 import { statusMeta } from "./status";
+import { TARGET_HONEYPOT_SIGNAL_LABELS } from "./target-honeypot-labels";
 import type { Finding } from "./types";
 
 type ReportSection =
@@ -32,14 +34,13 @@ const sectionNames = new Map<string, ReportSection>([
   ["复现记录", "reproduction"],
   ["复现脚本（Python）", "python"],
   ["POC 脚本（Python）", "python"],
+  ["PoC 脚本（Python）", "python"],
+  ["Python 自动复现", "python"],
 ]);
 
 const pythonSourceLocation = /^(?:[a-z0-9_][a-z0-9_.-]*\/)*[a-z0-9_][a-z0-9_.-]*\.py(?::[1-9]\d*)?$/i;
-const burpStatus =
-  /^(?:本次\s*)?(未|已)(?:在|通过)\s*Burp(?:\s+Suite)?(?:\s+Repeater)?\s*(?:中\s*)?(?:完成)?(?:验证|复测)(?=\s*(?:[。！？.，,；;]|$))/i;
 const locationLine = /^(?:[-*+]\s+)?(?:触发位置[：:]|\*\*触发位置(?:[：:]\*\*|\*\*[：:]))\s*(.*)$/;
 const reportFieldLine = /^(?:[-*+]\s+)?(?:\*\*)?([^：:*]+)(?:\*\*)?[：:](?:\*\*)?\s*(.*)$/;
-const requiredTestFacts = ["测试角色", "预期行为", "实际结果"];
 const testFactsMarker = "<!-- artex:developer-test-facts-v1 -->";
 const reportFieldsMarker = "<!-- artex:developer-report-fields-v1 -->";
 const chainStage = /^(入口|校验缺口|实际影响)[：:]\s*/;
@@ -48,8 +49,16 @@ const implementationOnly =
 const appendixMarker = /^(?:\\)?<!--\s*artex:bound-traffic-evidence\s*-->(?:\\)?$/;
 const packetFence = /^(?:http|https|curl)(?:\s|$)/i;
 const requestLine = /(?:^|[\s`])(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)\s+(?:\/|https?:|\*)/i;
+const rawHTTPPacketLine = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP\/\d(?:\.\d)?$/i;
+const rawCredentialHeader = /^(?:authorization|proxy-authorization|cookie|set-cookie|token|api[-_ ]?key|password)\s*:/i;
 const credentials =
   /\b(?:authorization|proxy-authorization|cookie|set-cookie|token|api[-_ ]?key|password)\s*[:=]|\bbearer\s+\S|(?:密码|令牌|密钥|凭据)\s*[:：=]/i;
+const deliveryPlaceholderTemplate = /(?:\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\})/;
+const deliveryPlaceholderAngle = /<([^>\r\n]{1,160})>/g;
+const deliveryPlaceholderTerm =
+  /(?:普通用户|管理员|该账号|当前账号|自建|上述|下述|真实|有效|待替换|替换|填写|填入|捕获|会话(?:获取)?|jwt|token|uid|base64|aes|sql|密钥|密码|角色\s*id|资源\s*id|用户\s*id)/i;
+const deliveryPlaceholderLiteral =
+  /(?:\breplace(?:[_ -]?with)(?:[_ -][a-z0-9]+)*|\bplaceholder(?:[_ -][a-z0-9]+)*|\bchange[_ -]?me\b|\btodo\b|\bredacted\b|\byour[_ -]?(?:jwt|token|cookie|id|key)\b)/i;
 const tooling =
   /(?:^|\s)(?:curl|wget|python[23]?|bash|sh|powershell|ncat|sqlmap)\s+|\bHTTP\/\d|[├└│]|<[^>]+>|\]\(|https?:\/\/|\[[^\]]+\]|\{[^}]+\}/i;
 const hostOrPath =
@@ -77,13 +86,27 @@ type ParsedHTTPRequest = {
 };
 
 type BoundHTTPRequest = ParsedHTTPRequest & {
-  bindingId: string;
-  role: string;
+  sourceProtocol?: string;
+  step: number;
+  description: string;
+  responsePacket?: string;
+  expectedStatus?: number;
+};
+
+type BurpReportRequest = {
+  sourceProtocol?: string;
+  step: number;
+  description: string;
+  packet: string;
+  targetURL?: string;
 };
 
 type BoundHTTPRequestSelection = {
   requests: BoundHTTPRequest[];
+  packets: BurpReportRequest[];
   incompleteCount: number;
+  pythonUnavailableCount: number;
+  placeholderCount: number;
 };
 
 function unescapeEvidenceMetadata(value: string) {
@@ -109,7 +132,7 @@ function unescapeEvidenceMetadata(value: string) {
 }
 
 function parseBoundHTTPRequest(urlValue: string, packet: string): ParsedHTTPRequest | undefined {
-  const urlText = unescapeEvidenceMetadata(urlValue.trim());
+  const urlText = unescapeEvidenceMetadata(urlValue.trim()).replace(/\\([:/])/g, "$1");
   let url: URL;
   try {
     url = new URL(urlText);
@@ -118,13 +141,11 @@ function parseBoundHTTPRequest(urlValue: string, packet: string): ParsedHTTPRequ
   }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return undefined;
 
-  const separator = packet.includes("\r\n\r\n") ? "\r\n\r\n" : "\n\n";
-  const separatorIndex = packet.indexOf(separator);
-  if (separatorIndex < 0) return undefined;
-  const headerText = packet.slice(0, separatorIndex);
-  const body = packet.slice(separatorIndex + separator.length);
+  const separator = /\r?\n\r?\n/.exec(packet);
+  const headerText = separator ? packet.slice(0, separator.index) : packet;
+  const body = separator ? packet.slice(separator.index + separator[0].length) : "";
   const [requestLine, ...headerLines] = headerText.split(/\r?\n/);
-  const request = /^([A-Z]+)\s+\S+\s+HTTP\/\d(?:\.\d)?$/i.exec(requestLine ?? "");
+  const request = /^([A-Z]+)\s+(\S+)\s+HTTP\/\d(?:\.\d)?$/i.exec(requestLine ?? "");
   if (!request) return undefined;
 
   const headers: [string, string][] = [];
@@ -134,11 +155,29 @@ function parseBoundHTTPRequest(urlValue: string, packet: string): ParsedHTTPRequ
     headers.push([match[1], match[2]]);
   }
 
+  const host = headers
+    .find(([name]) => name.toLowerCase() === "host")?.[1]
+    .trim()
+    .toLowerCase();
+  const defaultPort = url.protocol === "https:" ? "443" : "80";
+  const hostMatchesURL =
+    host === url.host.toLowerCase() || (!url.port && host === `${url.hostname.toLowerCase()}:${defaultPort}`);
+  if (!host || !hostMatchesURL) return undefined;
+
+  const requestTarget = request[2];
+  let replayURL: URL;
+  try {
+    replayURL = new URL(requestTarget, url.origin);
+  } catch {
+    return undefined;
+  }
+  if (replayURL.protocol !== url.protocol || replayURL.host.toLowerCase() !== url.host.toLowerCase()) return undefined;
+
   const binaryBody =
     /^\[二进制正文，原始长度 \d+ 字节；以下为原始字节的 Base64 编码\]\r?\n([A-Za-z0-9+/=\r\n]*)\s*$/.exec(body);
   if (binaryBody) {
     return {
-      url: urlText,
+      url: replayURL.toString(),
       method: request[1].toUpperCase(),
       headers,
       body: "",
@@ -147,47 +186,199 @@ function parseBoundHTTPRequest(urlValue: string, packet: string): ParsedHTTPRequ
     };
   }
   if (body === "[该方向的 HTTP 报文未留存]") return undefined;
-  return { url: urlText, method: request[1].toUpperCase(), headers, body, packet };
+  return { url: replayURL.toString(), method: request[1].toUpperCase(), headers, body, packet };
+}
+
+function boundHTTPRequestFromReport(packet: string, targetURL: string): ParsedHTTPRequest | undefined {
+  const [requestLine, ...headerLines] = packet.split(/\r?\n/);
+  const request = /^([A-Z]+)\s+(\S+)\s+HTTP\/\d(?:\.\d)?$/i.exec(requestLine ?? "");
+  if (!request) return undefined;
+  const candidates = [targetURL];
+  if (/^https?:\/\//i.test(request[2])) candidates.push(request[2]);
+  for (const line of headerLines) {
+    const header = /^(origin|referer):\s*(https?\\?:\\?\/\/\S+)\s*$/i.exec(line);
+    if (header) candidates.push(header[2]);
+  }
+  for (const candidate of candidates) {
+    if (!candidate.trim()) continue;
+    const parsed = parseBoundHTTPRequest(candidate, packet);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+function hasReplayPlaceholder(packet: string) {
+  const separator = /\r?\n\r?\n/.exec(packet);
+  const headerText = separator ? packet.slice(0, separator.index) : packet;
+  const body = separator ? packet.slice(separator.index + separator[0].length) : "";
+  for (const line of headerText.split(/\r?\n/).slice(1)) {
+    const header = /^[^:\s]+:[ \t]*(.*)$/.exec(line);
+    if (
+      header &&
+      (deliveryPlaceholderTemplate.test(header[1]) ||
+        deliveryPlaceholderLiteral.test(header[1]) ||
+        /<[^>\r\n]{1,160}>/.test(header[1]))
+    ) {
+      return true;
+    }
+  }
+  if (deliveryPlaceholderTemplate.test(body) || deliveryPlaceholderLiteral.test(body)) return true;
+  for (const match of body.matchAll(deliveryPlaceholderAngle)) {
+    if (deliveryPlaceholderTerm.test(match[1])) return true;
+  }
+  return false;
+}
+
+function splitConcatenatedHTTPPackets(packet: string) {
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of packet.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    if (rawHTTPPacketLine.test(line.trim())) starts.push(offset);
+    offset += line.length;
+  }
+  if (starts.length <= 1 || starts[0] !== 0) return [packet];
+  return starts.map((start, index) => {
+    const request = packet.slice(start, starts[index + 1]);
+    return index + 1 < starts.length ? request.replace(/\r?\n$/, "") : request;
+  });
 }
 
 function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection {
-  const marker = "<!-- artex:bound-traffic-evidence -->";
-  const markerIndex = content.indexOf(marker);
-  if (markerIndex < 0) return { requests: [], incompleteCount: 0 };
-  const appendix = content.slice(markerIndex + marker.length);
-  const bindingPattern = /(?:^|\n)#### 证据绑定 (\d+)(?:（([^）]+)）)?[ \t]*\r?\n/g;
-  const blocks: { bindingId: string; role: string; text: string }[] = [];
-  const starts = [...appendix.matchAll(bindingPattern)];
-  for (const [index, match] of starts.entries()) {
-    const blockStart = (match.index ?? 0) + match[0].length;
-    const blockEnd = starts[index + 1]?.index ?? appendix.length;
-    const text = appendix.slice(blockStart, blockEnd);
-    const role = match[2] ?? unescapeEvidenceMetadata(/^- 角色：[ \t]*(.+)$/m.exec(text)?.[1] ?? "").trim();
-    blocks.push({ bindingId: match[1], role, text });
-  }
-
   const requests: BoundHTTPRequest[] = [];
+  const packets: BurpReportRequest[] = [];
   let incompleteCount = 0;
-  for (const block of blocks) {
-    if (/测试基线/.test(block.role)) continue;
-    const urlMatch = /^- 请求地址：[ \t]*(.+)$/m.exec(block.text);
-    const requestHeading = block.text.indexOf("##### 请求包");
-    const responseHeading = block.text.indexOf("##### 响应包", requestHeading + 1);
-    const requestSection =
-      requestHeading >= 0 && responseHeading > requestHeading
-        ? block.text.slice(requestHeading + "##### 请求包".length, responseHeading)
-        : "";
-    const packetMatch = urlMatch && requestSection
-      ? /(?:^|\n)(`{3,})http[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*(?:\r?$|\n)/i.exec(requestSection)
-      : null;
-    const parsed = urlMatch && packetMatch ? parseBoundHTTPRequest(urlMatch[1], packetMatch[2]) : undefined;
-    if (!parsed) {
-      incompleteCount++;
+  let pythonUnavailableCount = 0;
+  let placeholderCount = 0;
+  let inBurpSection = false;
+  let fence = "";
+  let packet: string[] = [];
+  let targetURL = "";
+  let description = "";
+  let sourceProtocol: string | undefined;
+
+  const finishPacket = () => {
+    const rawPackets = splitConcatenatedHTTPPackets(packet.join("").replace(/\r?\n$/, ""));
+    for (const [index, rawPacket] of rawPackets.entries()) {
+      const requestLine = /^([A-Z]+)\s+\S+\s+HTTP\/\d(?:\.\d)?$/im.test(rawPacket);
+      const host = /^Host:\s*[^<>\s][^<>]*$/im.test(rawPacket);
+      const step = packets.length + 1;
+      if (!requestLine || !host) {
+        incompleteCount++;
+        continue;
+      }
+      const normalizedPacket = burpRequestForCopy(rawPacket, "\n");
+      const originalProtocol = burpSourceProtocol(rawPacket) ?? sourceProtocol;
+      const hasPlaceholder = hasReplayPlaceholder(normalizedPacket);
+      const parsed = boundHTTPRequestFromReport(normalizedPacket, targetURL);
+      let displayTargetURL: string | undefined;
+      if (parsed) {
+        displayTargetURL = parsed.url;
+      } else if (targetURL) {
+        displayTargetURL = unescapeEvidenceMetadata(targetURL);
+      }
+      const record = {
+        step,
+        description: index === 0 ? description : `链路请求 ${index + 1}`,
+        packet: normalizedPacket,
+        sourceProtocol: originalProtocol,
+        targetURL: displayTargetURL,
+      };
+      packets.push(record);
+      if (hasPlaceholder) {
+        placeholderCount++;
+        continue;
+      }
+      if (!parsed) {
+        pythonUnavailableCount++;
+        continue;
+      }
+      requests.push({ ...parsed, step, description: record.description, sourceProtocol: originalProtocol });
+    }
+  };
+
+  for (const sourceLine of content.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const line = sourceLine.replace(/\r?\n$/, "");
+    const trimmed = line.trim();
+    if (fence) {
+      const marker = /^(`+|~+)/.exec(trimmed)?.[0] ?? "";
+      const closing = marker[0] === fence[0] && marker.length >= fence.length && !trimmed.slice(marker.length).trim();
+      if (closing) {
+        finishPacket();
+        fence = "";
+        packet = [];
+        targetURL = "";
+        description = "";
+        sourceProtocol = undefined;
+      } else {
+        packet.push(sourceLine);
+      }
       continue;
     }
-    requests.push({ ...parsed, bindingId: block.bindingId, role: block.role || "流量证据" });
+    const heading = /^##\s+(.+?)\s*$/.exec(trimmed);
+    if (heading) {
+      inBurpSection = heading[1].trim() === "Burp 复现";
+      continue;
+    }
+    if (appendixMarker.test(trimmed)) break;
+    if (!inBurpSection) continue;
+    const protocol = /^原始协议[：:]\s*(HTTP\/2(?:\.0)?)(?:[；;。\s]|$)/i.exec(trimmed);
+    if (protocol) {
+      sourceProtocol = protocol[1];
+      continue;
+    }
+    const address = /^(?:[-*+]\s*)?(?:目标地址|请求地址)[：:]\s*(\S+)\s*$/.exec(trimmed);
+    if (address) {
+      targetURL = address[1];
+      continue;
+    }
+    const stepDescription = /^(?:[-*+]\s*)?(?:复现)?步骤\s*\d+[：:]\s*(.+)$/.exec(trimmed);
+    if (stepDescription) {
+      description = stepDescription[1].trim();
+      continue;
+    }
+    const opening = /^(`{3,}|~{3,})http\s*$/i.exec(trimmed);
+    if (opening) {
+      fence = opening[1];
+      packet = [];
+    }
   }
-  return { requests, incompleteCount };
+  if (fence) incompleteCount++;
+  return { requests, packets, incompleteCount, pythonUnavailableCount, placeholderCount };
+}
+
+function embeddedDeliveryPoCScript(content: string) {
+  let inBurpSection = false;
+  let inPoCSection = false;
+  let fence = "";
+  const lines: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!fence) {
+      const topHeading = /^##\s+(.+?)\s*$/.exec(trimmed);
+      if (topHeading) {
+        inBurpSection = topHeading[1].trim() === "Burp 复现";
+        inPoCSection = false;
+        continue;
+      }
+      const heading = /^###\s+(.+?)\s*$/.exec(trimmed);
+      if (heading) {
+        inPoCSection = inBurpSection && heading[1].trim() === "PoC 脚本（Python）";
+        continue;
+      }
+      if (!inPoCSection) continue;
+      const opening = /^(`{3,}|~{3,})python\s*$/i.exec(trimmed);
+      if (opening) {
+        fence = opening[1];
+        continue;
+      }
+      continue;
+    }
+    const marker = /^(`+|~+)/.exec(trimmed)?.[0] ?? "";
+    const closing = marker[0] === fence[0] && marker.length >= fence.length && !trimmed.slice(marker.length).trim();
+    if (closing) return lines.join("\n").trim();
+    lines.push(line);
+  }
+  return "";
 }
 
 function pythonString(value: string) {
@@ -208,7 +399,8 @@ function pythonProxySetup() {
     "        return None",
     '    proxy = urlsplit(proxy_text if "://" in proxy_text else "http://" + proxy_text)',
     '    if proxy.scheme != "http" or not proxy.hostname:',
-    '        raise SystemExit("BURP_PROXY 须为 http:// 主机:端口")',
+    '        print("BURP_PROXY 无效，改为直连目标。", file=sys.stderr)',
+    "        return None",
     "    try:",
     "        with socket.create_connection((proxy.hostname, proxy.port or 8080), timeout=2):",
     "            pass",
@@ -223,6 +415,7 @@ function renderSinglePythonReplayScript(request: BoundHTTPRequest) {
   const headers = JSON.stringify(request.headers, null, 4);
   const body = pythonBody(request);
   return [
+    `# 请求 ${request.step}${request.description ? `：${request.description}` : ""}`,
     "# 默认先经 Burp 发送；Burp 代理不可用时自动改为直连。",
     "# 示例：BURP_PROXY=http://127.0.0.1:8080 python3 replay.py",
     "# HTTPS 拦截时，可通过 BURP_CA_CERT 指向 Burp CA PEM 证书。",
@@ -239,6 +432,7 @@ function renderSinglePythonReplayScript(request: BoundHTTPRequest) {
     `METHOD = ${pythonString(request.method)}`,
     `HEADERS = ${headers}`,
     `BODY = ${body}`,
+    `EXPECTED_STATUS = ${request.expectedStatus ?? "None"}`,
     "",
     ...pythonProxySetup(),
     "",
@@ -285,6 +479,8 @@ function renderSinglePythonReplayScript(request: BoundHTTPRequest) {
     "    connection.endheaders(BODY)",
     "    response = connection.getresponse()",
     '    print(f"HTTP {response.status} {response.reason}")',
+    "    if EXPECTED_STATUS is not None and response.status != EXPECTED_STATUS:",
+    '        print(f"预期 HTTP {EXPECTED_STATUS}，实际 HTTP {response.status}", file=sys.stderr)',
     "    for name, value in response.getheaders():",
     '        print(f"{name}: {value}")',
     '    sys.stdout.buffer.write(b"\\n" + response.read())',
@@ -301,17 +497,18 @@ function renderMultiplePythonReplayScript(requests: BoundHTTPRequest[]) {
       const body = pythonBody(request);
       return [
         "    {",
-        `        "label": ${pythonString(`请求 ${index + 1}（证据绑定 ${request.bindingId}：${request.role}）`)},`,
+        `        "label": ${pythonString(`请求 ${index + 1}${request.description ? `：${request.description}` : ""}`)},`,
         `        "url": ${pythonString(request.url)},`,
         `        "method": ${pythonString(request.method)},`,
         `        "headers": ${JSON.stringify(request.headers)},`,
         `        "body": ${body},`,
+        `        "expected_status": ${request.expectedStatus ?? "None"},`,
         "    },",
       ].join("\n");
     })
     .join("\n");
   return [
-    "# 按证据绑定顺序重放报告列出的请求。",
+    "# 按漏洞利用链路顺序重放报告列出的请求。",
     "# 默认先经 Burp 发送；Burp 代理不可用时自动改为直连。",
     "# 示例：BURP_PROXY=http://127.0.0.1:8080 python3 replay.py",
     "# HTTPS 拦截时，可通过 BURP_CA_CERT 指向 Burp CA PEM 证书。",
@@ -374,6 +571,9 @@ function renderMultiplePythonReplayScript(requests: BoundHTTPRequest[]) {
     "        connection.endheaders(body)",
     "        response = connection.getresponse()",
     "        print(f\"[{request['label']}] HTTP {response.status} {response.reason}\", flush=True)",
+    '        expected_status = request["expected_status"]',
+    "        if expected_status is not None and response.status != expected_status:",
+    "            print(f\"[{request['label']}] 预期 HTTP {expected_status}，实际 HTTP {response.status}\", file=sys.stderr)",
     "        for name, value in response.getheaders():",
     '            print(f"{name}: {value}")',
     '        sys.stdout.buffer.write(b"\\n" + response.read() + b"\\n")',
@@ -405,31 +605,8 @@ function markdownHTTPPacket(packet: string) {
   return `${fence}http\n${packet}\n${fence}`;
 }
 
-const inlineValue = /`[^\s`]*[:=/][^`]*`|\b[a-f0-9]{24,}\b/i;
-const quotedEndpoint = /[ \t]*`(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+\/[^\s`]+`[ \t]*/gi;
-const quotedPath = /[ \t]*`\/(?!\/)[^\s`]+`[ \t]*/g;
 const quotedSourceLocation =
   /`((?:[a-z0-9_][a-z0-9_.-]*\/)*[a-z0-9_][a-z0-9_.-]*\.(?:go|tsx?|jsx?|py|java|kt|rs|cs|rb|php|vue|svelte|cpp|cc|c|h|hpp):[1-9]\d{0,6}(?::[1-9]\d{0,6})?)`/gi;
-
-function simplifyRepairExpectation(prose: string) {
-  return prose
-    .replace(/^修复后[^，,。]*重放[^，,。]*[，,]\s*/, "修复后")
-    .replace(/[（(]\s*`[^`]+`\s*[）)]/g, "")
-    .replace(
-      /(?:文件(?:的)?(?:具体)?|具体)?属主(?:\s*(?:为|是|等于|[：:=])\s*(?:`[^`]+`|[^\s，。！？；、和及与]+))?/g,
-      "文件所有者信息",
-    )
-    .replace(
-      /((?:不再|不得|不应)返回)[^，,。！？；]*`(?!0`)[^`]+`[^，,。！？；]*字节(?:的)?(?:正文|内容|数据|响应|文件)?/g,
-      "$1先前记录中的内容",
-    )
-    .replace(/(响应|返回|读取|显示)\s*`(?!\d+`)[^`]+`(?=\s*(?:\d+\s*)?字节)/g, "$1")
-    .replace(/\s*(?:`0`|\b0|零)\s*字节/g, "空内容")
-    .replace(/\s*(?:`\d+`|\d+)\s*字节(?:的)?(?=正文|内容|数据|响应|文件|业务文件)/g, "先前记录中的")
-    .replace(/\s*(?:`\d+`|\d+)\s*字节/g, "先前记录中的内容")
-    .replace(/文件字节/g, "文件内容")
-    .replace(/(返回|读取)\s*字节/g, "$1对应内容");
-}
 
 function takeProse(lines: string[], mode: ReportSection, structured = false): string[] {
   const sentences = new Set<string>();
@@ -457,18 +634,14 @@ function takeProse(lines: string[], mode: ReportSection, structured = false): st
           .replace(/^(?:HTTP\s*)?[1-5]\d{2}(?:[：:]\s*|\s+(?=返回|拒绝))/i, "")
           .replace(/\s*\b[1-9]\d*\s*(?:B|KB|MB)\b\s*的\s*/gi, "");
       }
-      if (mode === "description" || mode === "process" || mode === "remediation" || mode === "acceptance") {
-        prose = prose.replace(quotedEndpoint, "相关接口").replace(quotedPath, "相关路径");
-      }
-      if (mode === "acceptance") prose = simplifyRepairExpectation(prose);
       if (mode === "remediation" && implementationOnly.test(prose)) continue;
-      // A source file and line help locate the fix without publishing test inputs.
+      // 源码位置能帮助研发定位；交付报告保留原始业务和认证条件。
       const proseForChecks = mode === "remediation" ? prose.replace(quotedSourceLocation, "") : prose;
       if (
         !prose ||
-        [internalNotes, requestLine, credentials, tooling, hostOrPath, inlineValue].some((rule) =>
-          rule.test(proseForChecks),
-        )
+        (mode !== "acceptance" && internalNotes.test(proseForChecks)) ||
+        rawHTTPPacketLine.test(proseForChecks) ||
+        rawCredentialHeader.test(proseForChecks)
       ) {
         continue;
       }
@@ -490,6 +663,28 @@ function takeProse(lines: string[], mode: ReportSection, structured = false): st
     }
   }
   return [...sentences];
+}
+
+function reproductionStepObservations(lines: string[]) {
+  const observations = new Map<number, string[]>();
+  let step: number | undefined;
+  for (const line of lines) {
+    const value = line.trim();
+    const stepMatch = /^(?:[-*+]\s*)?(?:复现)?步骤\s*(\d+)[：:]\s*/.exec(value);
+    if (stepMatch) {
+      step = Number(stepMatch[1]);
+      continue;
+    }
+    if (step === undefined) continue;
+    const observation = /^(?:[-*+]\s*)?(?:观察结果|实际结果|响应要点|结果)[：:]\s*(.+)$/.exec(value);
+    if (!observation) continue;
+    const text = observation[1].trim();
+    if (!text) continue;
+    const existing = observations.get(step) ?? [];
+    if (!existing.includes(text)) existing.push(text);
+    observations.set(step, existing);
+  }
+  return observations;
 }
 
 function readReportFields(lines: string[]) {
@@ -517,23 +712,6 @@ function readReportFields(lines: string[]) {
   return fields;
 }
 
-function readBurpVerification(lines: string[]) {
-  const states = new Set<string>();
-  for (const line of lines) {
-    const status = line
-      .trim()
-      .replace(/^[-*+]\s+/, "")
-      .replaceAll("**", "")
-      .replace(/^Burp\s*验证状态[：:]\s*/i, "");
-    const match = burpStatus.exec(status);
-    if (match) states.add(match[1]);
-  }
-  if (states.size > 1) return "Burp 验证状态：原报告记录不一致，待核对。";
-  if (states.has("已")) return "Burp 验证状态：已在 Burp 中验证。";
-  if (states.has("未")) return "Burp 验证状态：未在 Burp 中验证。";
-  return "";
-}
-
 function splitDeliveryReport(content: string) {
   const sections: Record<ReportSection, string[]> = {
     description: [],
@@ -551,13 +729,12 @@ function splitDeliveryReport(content: string) {
   let parent: ReportSection | undefined;
   let fence = "";
   let inChainFence = false;
-  let httpRecorded = false;
   let httpExample = false;
   let nonHTTP = false;
   const markedSections = new Set<ReportSection>();
 
   const lines = content.split(/\r?\n/);
-  for (const [index, line] of lines.entries()) {
+  for (const line of lines) {
     const fenceLine = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
     if (fenceLine) {
       const [, marker, suffix] = fenceLine;
@@ -574,14 +751,12 @@ function splitDeliveryReport(content: string) {
     }
     if (fence) {
       if (inChainFence) {
-        const node = /^[\s│]*[├└]─+\s*(.+)$/.exec(line)?.[1] ?? line.trim();
-        if (node) sections.chain.push(node);
+        const node = line.trimEnd();
+        if (node.trim()) sections.chain.push(node);
       }
       continue;
     }
     if (appendixMarker.test(line.trim())) {
-      // The server also appends the marker when no traffic is bound.
-      httpRecorded = lines[index + 1]?.trim() === "### 平台留存的 HTTP 请求与响应";
       break;
     }
 
@@ -594,6 +769,10 @@ function splitDeliveryReport(content: string) {
       const level = heading[1].length;
       const name = heading[2].trim().replace(/[：:]$/, "");
       if (level === 1 && !title) title = name;
+      if (parent === "remediation" && name === repairVerificationTitle) {
+        section = "acceptance";
+        continue;
+      }
       const next = sectionNames.get(name);
       if (level <= 2) parent = next;
       section = next;
@@ -614,7 +793,7 @@ function splitDeliveryReport(content: string) {
     const location = section === "description" && !markedSections.has(section) ? locationLine.exec(line.trim()) : null;
     sections[location ? "location" : section].push(location?.[1] ?? line);
   }
-  return { title, sections, httpRecorded, httpExample, nonHTTP, markedSections };
+  return { title, sections, httpExample, nonHTTP, markedSections };
 }
 
 function escapeMarkdownText(value: string) {
@@ -631,8 +810,16 @@ function deliveryReportTitle(...names: string[]) {
   );
 }
 
+const HONEYPOT_TITLE_WARNING = "【疑似蜜罐】";
+
+function currentFindingReportTitle(honeypotSuspected: boolean, ...names: string[]) {
+  const prefix = honeypotSuspected ? HONEYPOT_TITLE_WARNING : "";
+  const title = deliveryReportTitle(...names.map((name) => name.trim().replace(/^(?:【疑似蜜罐】\s*)+/, "")));
+  return prefix + title;
+}
+
 export function formatRecordedFindingReport(findingId: string, finding: Finding) {
-  const title = escapeMarkdownText(deliveryReportTitle(finding.name ?? "", finding.vulnclass));
+  const title = escapeMarkdownText(currentFindingReportTitle(Boolean(finding.honeypot_suspected), finding.name ?? "", finding.vulnclass));
   const severity = escapeMarkdownText(statusMeta("severity", finding.severity).label);
   const status = escapeMarkdownText(statusMeta("finding", finding.status).label);
   const summary = takeProse(finding.summary.split(/\r?\n/), "description").map(escapeMarkdownText).join("\n\n");
@@ -641,11 +828,23 @@ export function formatRecordedFindingReport(findingId: string, finding: Finding)
     unmatched: "证据引用未能与平台留存记录匹配，相关结论仍需核对。",
     not_assessed: "证据引用尚未核对。",
   }[finding.evidence_check_status ?? "not_assessed"];
+  const endpoint = finding.target_endpoint;
+  const attribution = endpoint && Number.isSafeInteger(endpoint.asset_id) && endpoint.asset_id > 0 &&
+    Number.isInteger(endpoint.port) && endpoint.port > 0 && endpoint.port <= 65535 &&
+    ["http", "https", "tcp"].includes(endpoint.scheme)
+    ? `端点归属：资产 #${endpoint.asset_id} · ${endpoint.scheme}/${endpoint.port}。`
+    : "端点归属：缺少可靠的结构化端点记录。";
+  const warningReason = finding.honeypot_suspected && finding.honeypot_signal
+    ? finding.honeypot_signal === "service_observation"
+      ? "已记录端点处置"
+      : TARGET_HONEYPOT_SIGNAL_LABELS[finding.honeypot_signal]
+    : undefined;
 
   return {
     findingId,
     title,
     severity,
+    attribution: warningReason ? `${attribution} 当前蜜罐标记依据：${warningReason}。` : attribution,
     markdown: [
       `## #${findingId} · ${title}`,
       `登记等级：${severity} · 处置状态：${status}`,
@@ -683,10 +882,10 @@ type DeliveryReportOptions = {
   summary?: string;
   cvssVector?: string;
   findingId?: string;
-  burpPackageAvailable?: boolean;
   reportEvidenceVersion?: number;
   currentEvidenceVersion?: number;
   hasDetailedReport?: boolean;
+  honeypotSuspected?: boolean;
   stale?: boolean;
 };
 
@@ -697,18 +896,19 @@ export function prepareDeveloperDeliveryReport(
     category = "",
     summary = "",
     cvssVector = "",
-    findingId = "",
-    burpPackageAvailable = false,
     reportEvidenceVersion,
     currentEvidenceVersion,
     hasDetailedReport,
+    honeypotSuspected,
     stale,
   }: DeliveryReportOptions = {},
 ) {
   if (!content.trim()) return { markdown: "", severity: "待评估", issues: ["交付报告未保存"] };
 
-  const { title, sections, httpRecorded, httpExample, nonHTTP, markedSections } = splitDeliveryReport(content);
-  const displayName = deliveryReportTitle(name, title, category);
+  const { title, sections, httpExample, nonHTTP, markedSections } = splitDeliveryReport(content);
+  const displayName = honeypotSuspected === undefined
+    ? deliveryReportTitle(name, title, category)
+    : currentFindingReportTitle(honeypotSuspected, name, title, category);
   const score = scoreCVSS4Base(cvssVector);
   const rating = score
     ? `CVSS 4.0：${score.score.toFixed(1)}（${score.severity}）\n\n向量：\`${score.vector}\``
@@ -722,14 +922,13 @@ export function prepareDeveloperDeliveryReport(
     if (!description.length && summary) description.push(...takeProse(summary.split(/\r?\n/), "description"));
     description.push(...takeProse(sections.scope, "scope").filter((sentence) => !description.includes(sentence)));
   }
+  const affectedFunction = takeProse(descriptionFields?.get("受影响功能") ?? [], "description");
   const location = takeProse(descriptionFields?.get("触发位置") ?? sections.location, "location");
   const testFacts = markedSections.has("process") ? readReportFields(sections.process) : undefined;
   const process = testFacts
     ? []
     : takeProse(sections.process, "process").filter((sentence) => !description.includes(sentence));
-  const chain = takeProse(sections.chain, "chain").filter(
-    (sentence) => !description.includes(sentence) && !process.includes(sentence),
-  );
+  const chain = sections.chain.map((line) => line.trimEnd()).filter((line) => line.trim());
   if (!chain.length && process.length > 1 && !process.some((sentence) => testExpectation.test(sentence))) {
     const outcome = process.findIndex((sentence) => !/未验证|未覆盖|尚未/.test(sentence));
     if (outcome >= 0) chain.push(...process.splice(outcome, 1));
@@ -744,58 +943,69 @@ export function prepareDeveloperDeliveryReport(
     "acceptance",
     Boolean(remediationFields),
   ).filter((sentence) => !remediation.includes(sentence));
-  const ref = /^\d+$/.test(findingId) ? `（漏洞 #${findingId}）` : "";
-  const { requests: replayRequests, incompleteCount: incompleteReplayRequestCount } =
-    boundHTTPRequestsForReplay(content);
+  const {
+    requests: replayRequests,
+    packets: burpPackets,
+    incompleteCount: incompleteReplayRequestCount,
+    pythonUnavailableCount,
+    placeholderCount,
+  } = boundHTTPRequestsForReplay(content);
+  const replayObservations = reproductionStepObservations(sections.reproduction);
+  const embeddedPoC = embeddedDeliveryPoCScript(content);
   let reproduction = "原报告未注明复现记录。";
-  if (replayRequests.length) {
+  if (burpPackets.length) {
     reproduction = [
-      "以下请求按证据绑定记录生成，可分别复制到 Burp Suite Repeater 复现或复测。请求包本身不代表已发送或已验证。",
+      "以下内容按漏洞利用顺序保留，可分别导入 Burp Suite Repeater 手工复现或复测。",
       ...(incompleteReplayRequestCount
-        ? [`另有 ${incompleteReplayRequestCount} 条绑定的复现相关请求不完整，未生成可重放请求。`]
+        ? [`另有 ${incompleteReplayRequestCount} 个复现步骤的请求不完整，未生成可重放请求。`]
         : []),
-      ...replayRequests.map((request, index) =>
+      ...burpPackets.map((request) =>
         [
-          `#### 请求 ${index + 1}（证据绑定 ${request.bindingId}：${escapeMarkdownText(request.role)}）`,
-          ...(request.bodyBase64
-            ? ["请求正文为二进制内容，以下以 Base64 留存。导入 Repeater 前须还原原始字节。"]
+          `步骤 ${request.step}：${request.description || "按此请求复现漏洞"}`,
+          ...(request.targetURL ? [`目标地址：${request.targetURL}`] : []),
+          ...(request.sourceProtocol
+            ? [
+                `原始协议：${request.sourceProtocol}；以下为 HTTP/1.1 文本表示。按原协议复测时，在 Burp Inspector 中选择 HTTP/2。`,
+              ]
             : []),
           markdownHTTPPacket(request.packet),
+          ...(replayObservations.get(request.step) ?? []).map((observation) => `观察结果：${observation}`),
         ].join("\n\n"),
       ),
     ].join("\n\n");
-  } else if (burpPackageAvailable) {
-    reproduction = incompleteReplayRequestCount
-      ? `已绑定的 HTTP 证据中有 ${incompleteReplayRequestCount} 条请求不完整，未生成可重放请求。`
-      : "未附完整原始 HTTP 请求报文。";
-  } else if (httpRecorded) {
-    reproduction = incompleteReplayRequestCount
-      ? `已绑定的 HTTP 证据中有 ${incompleteReplayRequestCount} 条请求不完整，请在漏洞详情中核对${ref}。`
-      : `未附完整原始 HTTP 请求报文，请在漏洞详情中核对${ref}。`;
   } else if (nonHTTP) {
-    reproduction = `本次为非 HTTP 测试，请在有访问权限的漏洞详情中查阅记录${ref}。`;
+    reproduction = "Burp 不适用：本次为非 HTTP 测试。";
+  } else if (incompleteReplayRequestCount) {
+    reproduction = incompleteReplayRequestCount
+      ? `Burp 复现章节中有 ${incompleteReplayRequestCount} 个请求不完整，未生成可重放请求。`
+      : "Burp 复现章节未提供完整请求。";
   } else if (httpExample) {
-    reproduction = `原报告含 HTTP 复测说明，请在漏洞详情中核对实际执行情况${ref}。`;
+    reproduction = "原报告包含 HTTP 复测说明，但 Burp 复现章节未留存完整请求。";
+  } else {
+    reproduction = "Burp 复现章节未提供完整请求。";
   }
-  const recordedVerification = readBurpVerification(sections.reproduction);
-  const verification = recordedVerification || (burpPackageAvailable ? "Burp 验证状态：原报告未记录。" : "");
-  const evidenceVersions =
-    burpPackageAvailable && reportEvidenceVersion !== undefined && currentEvidenceVersion !== undefined
-      ? `报告证据版本：${reportEvidenceVersion}。页面加载时的附件证据版本：${currentEvidenceVersion}。${
-          reportEvidenceVersion === currentEvidenceVersion ? "" : "版本不一致，交付前请核对。"
-        }`
-      : "";
   const formatSentence = (sentence: string) =>
     escapeMarkdownText(/[。！？；.!?]$/.test(sentence) ? sentence : `${sentence}。`);
   const paragraph = (sentences: string[], fallback: string) =>
     sentences.length ? sentences.map(formatSentence).join("") : fallback;
-  const testProcess = testFacts
-    ? [...requiredTestFacts, ...(testFacts.has("未验证范围") ? ["未验证范围"] : [])]
-        .map(
-          (label) => `- ${label}：${paragraph(takeProse(testFacts.get(label) ?? [], "description", true), "待核实。")}`,
-        )
-        .join("\n")
-    : paragraph(process, "原报告未提供可直接用于交付的测试摘要。");
+  const testProcess = (() => {
+    if (!testFacts) return paragraph(process, "原报告未提供可直接用于交付的测试摘要。");
+    const fields: string[] = [];
+    if (testFacts.has("验证步骤")) {
+      fields.push(
+        `- 验证步骤：${paragraph(takeProse(testFacts.get("验证步骤") ?? [], "description", true), "待核实。")}`,
+      );
+    }
+    const results = testFacts.get("验证结果") ?? testFacts.get("实际结果");
+    if (results) {
+      fields.push(`- 验证结果：${paragraph(takeProse(results, "description", true), "待核实。")}`);
+    }
+    const limits = testFacts.get("影响范围与限制") ?? testFacts.get("未验证范围");
+    if (limits) {
+      fields.push(`- 影响范围与限制：${paragraph(takeProse(limits, "description", true), "待核实。")}`);
+    }
+    return fields.join("\n");
+  })();
 
   const pythonFields = readReportFields(sections.python);
   const pythonLocations = (pythonFields.get("用例位置") ?? [])
@@ -815,16 +1025,15 @@ export function prepareDeveloperDeliveryReport(
     ...[...new Set(pythonLocations)].map((location) => `用例位置：\`${location}\``),
     ...(pythonLocations.length ? [`预期结果：${paragraph(pythonExpected, "原报告未记录。")}`] : []),
   ];
-  if (replayRequests.length) {
+  if (embeddedPoC && !placeholderCount) {
     python.push(
-      "脚本按上方展示的绑定请求生成，采集到的认证信息和请求正文保持原值。脚本按报告中的顺序逐条重放；默认先尝试通过本机 Burp，代理不可用时提示后改为直连继续运行。可用 `BURP_PROXY` 指定代理，设为空字符串可禁用代理；HTTPS 拦截可设置 `BURP_CA_CERT` 信任 Burp CA。",
-      `\`\`\`python\n${renderPythonReplayScript(replayRequests)}\n\`\`\``,
+      "该 PoC 使用报告记录的协议和操作验证问题，并输出实际结果；运行前确认目标与测试范围。",
+      `\`\`\`python\n${embeddedPoC}\n\`\`\``,
     );
-  } else if (!pythonLocations.length) {
+  } else if (replayRequests.length) {
     python.push(
-      acceptance.length
-        ? `本报告未附 Python 脚本。复测预期见「${repairVerificationTitle}」。`
-        : "本报告未附 Python 脚本。",
+      "PoC 脚本按上方完整利用链生成，认证信息、业务参数和请求正文均保留采集原值。脚本默认先通过本机 Burp（`http://127.0.0.1:8080`）发送；Burp 未启动、端口不可达或代理配置无效时仅输出提示并改为直连，不会因此退出。可用 `BURP_PROXY` 指定代理，设为空字符串可禁用代理；HTTPS 拦截可设置 `BURP_CA_CERT` 信任 Burp CA。",
+      `\`\`\`python\n${renderPythonReplayScript(replayRequests)}\n\`\`\``,
     );
   }
 
@@ -839,15 +1048,16 @@ export function prepareDeveloperDeliveryReport(
   } else if (reportEvidenceVersion !== currentEvidenceVersion) {
     issues.push("测试记录有更新，交付前请核对报告");
   }
-  if (burpPackageAvailable || replayRequests.length || httpRecorded || httpExample) {
-    if (!replayRequests.length) issues.push("缺少完整原始 HTTP 请求报文");
-    if (incompleteReplayRequestCount) issues.push("部分绑定流量缺少完整 HTTP 请求报文");
+  if (!nonHTTP) {
+    if (!burpPackets.length) issues.push("Burp 复现章节缺少完整原始 HTTP 请求报文");
+    if (incompleteReplayRequestCount) issues.push("Burp 复现章节存在不完整 HTTP 请求报文");
+    if (placeholderCount) issues.push("部分 Burp 请求仍含待替换占位符，未生成 PoC 脚本");
+    if (pythonUnavailableCount) issues.push("部分 Burp 请求缺少带协议的目标地址，未生成 PoC 脚本");
     if (replayRequests.some((request) => request.bodyBase64)) {
       issues.push("留存请求正文为二进制，无法直接复制使用");
     }
-    if (!recordedVerification || recordedVerification.endsWith("待核对。")) issues.push("Burp 验证状态待核对");
-  } else if (!nonHTTP) {
-    issues.push("缺少 HTTP 证据或 Burp 不适用说明");
+  } else if (!embeddedPoC || placeholderCount) {
+    issues.push("非 HTTP 报告缺少可运行 PoC 脚本");
   }
 
   const markdown = [
@@ -855,6 +1065,7 @@ export function prepareDeveloperDeliveryReport(
     rating,
     "## 漏洞描述",
     paragraph(description, "原报告的开发说明待整理。"),
+    ...(affectedFunction.length ? [`受影响功能：${paragraph(affectedFunction, "待核实。")}`] : []),
     ...(descriptionFields
       ? [`已确认影响：${paragraph(takeProse(descriptionFields.get("已确认影响") ?? [], "description"), "待核实。")}`]
       : []),
@@ -862,15 +1073,13 @@ export function prepareDeveloperDeliveryReport(
       ? [`测试范围：${paragraph(takeProse(descriptionFields.get("测试范围") ?? [], "description"), "待核实。")}`]
       : []),
     `触发位置：${paragraph(location, "页面入口或接口归属待核实。")}`,
+    "## 攻击链路",
+    chain.length ? ["```text", ...chain, "```"].join("\n") : "攻击入口、请求动作与实际影响待核实。",
     "## 测试过程",
     testProcess,
-    "### Burp 复现包",
+    "## Burp 复现",
     reproduction,
-    ...[verification, evidenceVersions].filter(Boolean),
-    "### 攻击链路",
-    chain.length ? chain.map((line) => `- ${formatSentence(line)}`).join("\n") : "已观察到的影响见漏洞描述和测试过程。",
-    "### 复现脚本（Python）",
-    ...python,
+    ...(python.length ? ["### PoC 脚本（Python）", ...python] : []),
     "## 修复建议",
     paragraph(remediation, "修复建议待补充，请写明要调整的行为和修复后的预期结果。"),
     ...(acceptance.length || remediationFields
@@ -880,7 +1089,11 @@ export function prepareDeveloperDeliveryReport(
         ]
       : []),
   ].join("\n\n");
-  return { markdown, severity: score?.severity ?? "待评估", issues };
+  return {
+    markdown,
+    severity: score ? score.severity : "待评估",
+    issues,
+  };
 }
 
 export function formatDeveloperDeliveryReport(content: string, options?: DeliveryReportOptions) {

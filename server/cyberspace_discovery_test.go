@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/norma/tool"
@@ -327,6 +329,23 @@ func TestCyberspaceEdgeSignalsUseKnownSharedInfrastructureIndicators(t *testing.
 	}
 }
 
+type cyberspaceFixtureDNSResolver struct{}
+
+func (cyberspaceFixtureDNSResolver) LookupCNAME(context.Context, string) (string, error) {
+	return "", nil
+}
+
+func (cyberspaceFixtureDNSResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == cyberspaceFixtureDomain || strings.HasSuffix(host, "."+cyberspaceFixtureDomain) {
+		return []net.IPAddr{{IP: net.ParseIP(cyberspaceFixtureIP)}}, nil
+	}
+	return nil, &net.DNSError{Err: "fixture name not found", Name: host, IsNotFound: true}
+}
+
 func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 	dsn := os.Getenv("ARTEX_TEST_PG_DSN")
 	if dsn == "" {
@@ -365,6 +384,7 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 	}
 
 	search := newCyberspaceSearch(pg, t.TempDir())
+	search.resolver = cyberspaceFixtureDNSResolver{}
 	config, err := search.updatedConfig("fofa", cyberspaceConfig{}, cyberspaceConfigUpdate{Enabled: true, APIKey: "synthetic-api-key"})
 	if err != nil {
 		t.Fatal("prepare synthetic provider credential failed")
@@ -379,6 +399,7 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 	})
 
 	requestKinds := map[string]int{}
+	var requestKindsMu sync.Mutex
 	search.client.Transport = cyberspaceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "fofa.info" {
 			t.Errorf("unexpected provider host %q", req.URL.Host)
@@ -388,7 +409,9 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 			t.Fatal("provider request query was not valid base64")
 		}
 		fields := req.URL.Query().Get("fields")
+		requestKindsMu.Lock()
 		requestKinds[fields]++
+		requestKindsMu.Unlock()
 		response := `{"error":false,"results":[]}`
 		switch fields {
 		case "domain,title,port,protocol,server":
@@ -496,11 +519,17 @@ WHERE exploration_id=$1 AND kind='intent' AND payload->>'source'='cyberspace_sea
 		t.Fatalf("Worker tool assembly: Skill=%t backend tools=%v", loadedSkill, backendToolsVisible)
 	}
 	summary := server.discoverTaskAttackSurface(t.Context(), task)
-	if requestKinds["domain,title,port,protocol,server"] != 1 ||
-		requestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server"] != 1 ||
-		requestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server,org,asn"] != 2 ||
-		requestKinds["ip,domain,title,port,protocol,server,org,asn"] == 0 {
-		t.Fatalf("unexpected FOFA discovery request mix: %v", requestKinds)
+	requestKindsMu.Lock()
+	firstRequestKinds := make(map[string]int, len(requestKinds))
+	for fields, count := range requestKinds {
+		firstRequestKinds[fields] = count
+	}
+	requestKindsMu.Unlock()
+	if firstRequestKinds["domain,title,port,protocol,server"] != 1 ||
+		firstRequestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server"] != 1 ||
+		firstRequestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server,org,asn"] != 2 ||
+		firstRequestKinds["ip,domain,title,port,protocol,server,org,asn"] == 0 {
+		t.Fatalf("unexpected FOFA discovery request mix: %v", firstRequestKinds)
 	}
 	if summary.CandidatesSaved == 0 || summary.AutoScheduled == 0 || summary.PendingCandidates == 0 {
 		t.Fatalf("discovery summary = %+v, want both automatic and pending candidates", summary)

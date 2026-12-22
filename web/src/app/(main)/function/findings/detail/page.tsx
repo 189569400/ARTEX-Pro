@@ -169,7 +169,11 @@ function FindingDetailInner() {
             </Link>
           </Button>
           <ShieldAlertIcon className="size-4 text-muted-foreground" />
-          <h1 className="max-w-md truncate text-sm font-semibold" title={title}>
+          <h1
+            className="max-w-md truncate text-sm font-semibold"
+            title={`${finding.honeypot_suspected ? "【疑似蜜罐】" : ""}${title}`}
+          >
+            {finding.honeypot_suspected && <span className="mr-1 text-amber-500">【疑似蜜罐】</span>}
             {title}
           </h1>
           <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>
@@ -406,12 +410,12 @@ function FindingDetailInner() {
             category={finding.vulnclass}
             summary={finding.summary}
             findingId={finding.finding_id}
-            trafficCount={finding.traffic_count}
             cvssVector={finding.delivery_report_cvss_vector}
             reportEvidenceVersion={finding.delivery_report_evidence_version}
             currentEvidenceVersion={finding.delivery_report_current_evidence_version}
             stale={finding.delivery_report_stale}
             hasDetailedReport={Boolean(finding.report)}
+            honeypotSuspected={Boolean(finding.honeypot_suspected)}
           />
         </TabsContent>
       </div>

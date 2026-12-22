@@ -110,6 +110,11 @@ reap_child_group() {
 # 硬杀，正在跑的任务直接断在半路。
 forward() {
 	stopping=1
+	# Without setsid the child shares the supervisor's group.
+	if [ -z "$child_group_file" ] && [ "$child" -gt 0 ]; then
+		kill -TERM "$child" 2>/dev/null || true
+		return
+	fi
 	stop_child_group
 }
 trap forward INT TERM

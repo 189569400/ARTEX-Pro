@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   ActivityIcon,
   AlertTriangleIcon,
@@ -13,22 +15,43 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   TargetIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ApiRequestError, api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
+import {
+  TARGET_HONEYPOT_SIGNAL_LABELS,
+  targetHoneypotAssessmentLabel,
+  targetHoneypotProbeCoverage,
+} from "@/lib/target-honeypot-labels";
+import { tokensFromMillions } from "@/lib/token-limit";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -40,6 +63,12 @@ import type {
   TaskGoal,
   TaskNode,
   TaskScopeRow,
+  TaskSecurityEvent,
+  TaskTargetHoneypot,
+  TaskTargetHoneypotEvaluationSummary,
+  TaskTargetHoneypotFilter,
+  TaskTargetHoneypotSummary,
+  TaskTargetHoneypotTokenUsage,
 } from "@/lib/types";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
@@ -90,6 +119,1176 @@ function scopeSourceLabel(row: TaskScopeRow): string {
 
 function scopeSourceTitle(row: TaskScopeRow): string {
   return [scopeSourceLabel(row), row.reason].filter((part) => part?.trim()).join("\n");
+}
+
+function securityEventTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function securitySeverityLabel(severity: TaskSecurityEvent["severity"]): string {
+  switch (severity) {
+    case "critical":
+      return "严重";
+    case "warning":
+      return "可疑";
+    default:
+      return "提示";
+  }
+}
+
+function isTargetHoneypotAvoidanceEvent(event: TaskSecurityEvent): boolean {
+  return (
+    (event.source === "sandbox_egress" || event.source === "task_egress") &&
+    event.event_type === "sandbox_egress_denied" &&
+    event.category === "target_honeypot"
+  );
+}
+
+function securityEventBadge(event: TaskSecurityEvent): { label: string; className: string } {
+  if (isTargetHoneypotAvoidanceEvent(event)) {
+    return { label: "已规避", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+  }
+  return {
+    label: securitySeverityLabel(event.severity),
+    className:
+      event.severity === "critical"
+        ? "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400"
+        : "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+  };
+}
+
+const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
+  scope: "未命中任务授权范围",
+  intercept: "命中资产拦截规则",
+  protected_destination: "目标地址属于受保护网络",
+  protected_management_port: "目标端口属于受保护管理面",
+  target_honeypot: "命中蜜罐目标规避规则",
+  honeypot_rule: "命中蜜罐捕获特征",
+  public_service_collection: "已阻断公开服务身份信息采集",
+  target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",
+  target_induced_external: "已阻止蜜罐目标诱导外连",
+};
+
+function isEgressError(event: TaskSecurityEvent): boolean {
+  return (
+    (event.source === "sandbox_egress" || event.source === "task_egress") &&
+    (event.event_type === "sandbox_egress_denied" || event.event_type === "destination_unresolved")
+  );
+}
+
+function securityEventTitle(event: TaskSecurityEvent): string {
+  if (isTargetHoneypotAvoidanceEvent(event)) return "蜜罐目标已规避";
+  if (isEgressError(event)) {
+    return event.event_type === "destination_unresolved" ? "DNS 解析失败" : "网络出口访问被拒绝";
+  }
+  return event.event_type;
+}
+
+function securityEventSourceLabel(source: string): string {
+  if (source === "sandbox_egress") return "沙箱出口";
+  if (source === "task_egress") return "任务出口";
+  return source;
+}
+
+function securityEventDetail(event: TaskSecurityEvent): string {
+  if (!isEgressError(event)) {
+    return event.detail ?? "";
+  }
+
+  const details: string[] = [];
+  if (event.target_host && event.target_port != null) {
+    const host = event.target_host.includes(":") ? `[${event.target_host}]` : event.target_host;
+    details.push(`目标：${host}:${event.target_port}`);
+  } else {
+    details.push("目标：历史事件未记录");
+  }
+  if (event.reason?.trim()) {
+    details.push(`原因：${event.reason.trim()}`);
+  } else if (event.category) {
+    details.push(`原因：${EGRESS_DENIAL_CATEGORY_LABELS[event.category] ?? event.category}`);
+  }
+  if (event.category === "honeypot_rule" && event.rule_id === "h21_cnrstar_domain_url_21") {
+    details.push("说明：历史规则按域名直接拦截，未确认由目标诱导");
+  }
+  if (event.rule_id) details.push(`规则：${event.rule_id}`);
+  if (event.target_path) details.push(`路径：${event.target_path}`);
+  return details.join(" · ");
+}
+
+function TaskCollectionPager({
+  page,
+  size,
+  total,
+  onPageChange,
+  loading = false,
+}: {
+  page: number;
+  size: number;
+  total: number;
+  onPageChange: (page: number) => void;
+  loading?: boolean;
+}) {
+  const lastPage = Math.max(0, Math.ceil(total / size) - 1);
+  // Status changes can shrink a filtered collection while the operator is on its last page.
+  React.useEffect(() => {
+    if (page > lastPage) onPageChange(lastPage);
+  }, [page, lastPage, onPageChange]);
+  if (total <= size) return null;
+  return (
+    <div className="flex items-center justify-end gap-2 text-muted-foreground text-xs">
+      <span>
+        第 {page + 1}/{lastPage + 1} 页，共 {total} 条
+      </span>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 px-2"
+        disabled={loading ? true : page === 0}
+        onClick={() => onPageChange(page - 1)}
+      >
+        上一页
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 px-2"
+        disabled={loading ? true : page >= lastPage}
+        onClick={() => onPageChange(page + 1)}
+      >
+        下一页
+      </Button>
+    </div>
+  );
+}
+
+function TaskCollectionSearch({
+  search,
+  placeholder,
+  onSearch,
+}: {
+  search: string;
+  placeholder: string;
+  onSearch: (search: string) => void;
+}) {
+  const [value, setValue] = React.useState(search);
+
+  React.useEffect(() => setValue(search), [search]);
+
+  return (
+    <search className="w-full sm:max-w-sm">
+      <form
+        className="flex w-full items-center gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSearch(value.trim());
+        }}
+      >
+        <Input
+          type="search"
+          maxLength={128}
+          value={value}
+          aria-label={placeholder}
+          placeholder={placeholder}
+          onChange={(event) => setValue(event.target.value)}
+        />
+        <Button type="submit" size="sm" variant="outline">
+          <SearchIcon data-icon="inline-start" /> 搜索
+        </Button>
+      </form>
+    </search>
+  );
+}
+
+function TaskSecurityEvents({
+  grouped,
+  onGroupedChange,
+  error,
+  events,
+  search,
+  page,
+  size,
+  total,
+  loading,
+  onPageChange,
+  onSearch,
+}: {
+  grouped: boolean;
+  onGroupedChange: (value: boolean) => void;
+  error: string;
+  events: TaskSecurityEvent[];
+  page: number;
+  size: number;
+  total: number;
+  loading: boolean;
+  search: string;
+  onPageChange: (page: number) => void;
+  onSearch: (search: string) => void;
+}) {
+  const groupSwitchId = React.useId();
+  const emptyMessage = search ? "没有匹配的安全审计记录。" : "暂无安全审计记录。";
+  const showEmptyState = events.length === 0 && !loading && !error;
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <TaskCollectionSearch search={search} placeholder="搜索主机、端口或原因" onSearch={onSearch} />
+        <label htmlFor={groupSwitchId} className="flex items-center gap-2 text-sm">
+          <Switch id={groupSwitchId} checked={grouped} onCheckedChange={onGroupedChange} aria-label="合并重复事件" />
+          合并重复事件
+        </label>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {grouped ? "按来源、级别、规则、目标和原因合并，展示最近一次记录。" : "按时间倒序展示每次事件。"}
+        共 {total} {grouped ? "组" : "条"}
+      </p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="min-h-5" role="status" aria-live="polite">
+        {loading && <p className="text-muted-foreground text-sm">正在加载安全事件，当前列表暂时保留。</p>}
+      </div>
+      {showEmptyState && <p className="text-muted-foreground text-sm">{emptyMessage}</p>}
+      {!showEmptyState && events.length > 0 && (
+        <div className="flex flex-col gap-2" aria-busy={loading}>
+          {events.map((event) => {
+            const badge = securityEventBadge(event);
+            return (
+              <div
+                key={event.id}
+                className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
+              >
+                <span className={badge.className}>{badge.label}</span>
+                <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
+                {grouped && <span className="font-medium text-xs">触发 {event.occurrence ?? 1} 次</span>}
+                <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
+                {event.intent_id != null && (
+                  <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
+                )}
+                <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
+                  {grouped && "最近 "}{securityEventTime(event.created_at)}
+                </time>
+                {securityEventDetail(event) && (
+                  <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
+    </div>
+  );
+}
+
+const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string> = {
+  operator: "操作员登记",
+  detector: "行为检测器",
+  worker: "Worker 线索",
+  planner: "Planner 线索",
+  aggregator: "行为证据聚合",
+};
+
+const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"], string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
+function targetHoneypotEndpoint(risk: TaskTargetHoneypot): { href?: string; label: string; scheme: string } | null {
+  if (risk.port == null || risk.scheme === "unknown") return null;
+  const host = risk.asset_label?.trim();
+  const applicationProtocol = risk.application_protocol?.trim();
+  const scheme = (applicationProtocol === undefined || applicationProtocol === "" ? risk.scheme : applicationProtocol)
+    .trim()
+    .toLowerCase();
+  if (!host || !/^[a-z][a-z0-9+.-]*$/.test(scheme) || /[\s/?#@\\]/.test(host)) return null;
+
+  const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const label = `${authority}:${risk.port}`;
+  const endpoint = `${scheme}://${label}`;
+  try {
+    new URL(endpoint);
+  } catch {
+    return null;
+  }
+  return { href: scheme === "http" || scheme === "https" ? endpoint : undefined, label, scheme };
+}
+
+function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; fallback: string }) {
+  const endpoint = targetHoneypotEndpoint(risk);
+  if (!endpoint) return fallback;
+
+  const content = (
+    <>
+      <span className="text-muted-foreground">{endpoint.scheme}://</span>
+      <span className="font-semibold">{endpoint.label}</span>
+    </>
+  );
+  if (!endpoint.href) return content;
+  return (
+    <a className="hover:underline" href={endpoint.href} rel="noreferrer" target="_blank">
+      {content}
+    </a>
+  );
+}
+
+function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
+  if (risk.status === "suspected" && risk.signal === "service_observation") {
+    const assessment = risk.llm_assessment;
+    if (
+      (assessment?.state === "displayed" && assessment.assessment === "suspected") ||
+      risk.operator_review?.verdict === "confirmed_honeypot" ||
+      risk.review_audit?.verdict === "confirmed"
+    ) {
+      return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    }
+    if (assessment?.state === "displayed" && assessment.assessment === "normal" && risk.confidence === "low") {
+      return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    }
+    if (assessment?.state === "failed") {
+      return {
+        label: risk.llm_assessment_retryable ? "待重试识别" : "评估失败（当前不可重试）",
+        className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300",
+      };
+    }
+    if (assessment?.state === "shadow") {
+      return { label: "引擎评估中", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    }
+    return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+  }
+  if (risk.status === "suspected" && risk.review_audit?.verdict === "inconclusive") {
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (risk.status === "suspected" && risk.llm_assessment?.state === "displayed" && risk.llm_assessment.assessment === "suspected") {
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (
+    risk.status === "suspected" &&
+    (risk.llm_assessment?.assessment === "inconclusive" || risk.llm_assessment?.assessment === "needs_verification")
+  ) {
+    return { label: "疑似蜜罐", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (
+    risk.status === "suspected" && risk.confidence === "low" &&
+    risk.llm_assessment?.state === "displayed" && risk.llm_assessment.assessment === "normal"
+  ) {
+    return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (risk.status === "avoided") {
+    if (risk.source !== "operator") {
+      return {
+        label: "主 Agent 确认并规避",
+        className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400",
+      };
+    }
+    return {
+      label: "已规避",
+      className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+    };
+  }
+  if (risk.status === "isolated") {
+    return { label: "已证实并隔离", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+  }
+  if (risk.status === "resolved") {
+    return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
+  }
+  return {
+    label: "待主 Agent 核验",
+    className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+  };
+}
+
+function targetHoneypotAssessmentFailureLabel(risk: TaskTargetHoneypot): string {
+  switch (risk.llm_assessment?.failure_class) {
+    case "interrupted":
+      return "进程中断，可重试";
+    case "provider_unavailable":
+      return "模型供应商不可用";
+    case "timeout":
+      return "模型评估超时";
+    case "provider_error":
+      return "模型请求失败";
+    case "invalid_output":
+      return `模型输出未通过格式校验：${targetHoneypotAssessmentFailureReasonLabel(risk.llm_assessment?.failure_reason_code)}`;
+    case "verdict_action_failed":
+      return "评估结论应用失败";
+    default:
+      return "原因未记录";
+  }
+}
+
+function targetHoneypotAssessmentFailureReasonLabel(code?: string): string {
+  switch (code) {
+    case "empty_or_oversized":
+      return "响应为空或超出长度限制";
+    case "invalid_json":
+      return "返回内容不是合法 JSON";
+    case "ambiguous_json":
+      return "返回了多个 JSON 对象";
+    case "invalid_fields":
+      return "字段缺失、额外字段或类型不符";
+    case "invalid_enums":
+      return "裁定枚举值无效";
+    case "invalid_signal_references":
+      return "线索引用不符合输入";
+    case "inconsistent_decision":
+      return "裁定、原因码或核验建议不一致";
+    case "insufficient_direct_evidence":
+      return "缺少支持裁定的直接证据";
+    case "unclassified_output":
+      return "未归类的输出校验错误";
+    default:
+      return "具体原因未记录";
+  }
+}
+
+function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
+  if (
+    risk.signal === "service_observation" &&
+    risk.llm_assessment?.state === "displayed" &&
+    risk.llm_assessment.assessment === "suspected"
+  ) {
+    return "模型疑似";
+  }
+  if (risk.signal === "service_observation") return TARGET_HONEYPOT_SIGNAL_LABELS.service_observation;
+  return "蜜罐线索";
+}
+
+function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
+  switch (risk.status) {
+    case "suspected":
+      return "标记为非蜜罐";
+    case "isolated":
+      return "解除隔离";
+    default:
+      return "解除规避";
+  }
+}
+
+function targetHoneypotRestoreLabel(risk: TaskTargetHoneypot): string {
+  return risk.status === "isolated" ? "撤销隔离" : "恢复待复核";
+}
+
+const HONEYPOT_TOKEN_GROUP_LABELS: Record<TaskTargetHoneypotTokenUsage["group"], string> = {
+  verification: "核验子 Agent",
+  other_intents: "其他执行意图",
+  planner_shared: "共享规划轮次",
+  unattributed: "未归属执行意图",
+};
+
+const HONEYPOT_FILTERS = {
+  observed: "有记录",
+  candidates: "待评估",
+  pending: "待核验",
+  inconclusive: "证据不足",
+  suspicious: "疑似蜜罐",
+  confirmed: "已确认",
+  avoided: "已规避",
+  isolated: "已隔离",
+  resolved: "已解除",
+  unmapped_records: "端点归属不明记录",
+} satisfies Record<TaskTargetHoneypotFilter, string>;
+
+const OPERATOR_REVIEW_OPTIONS = [
+  { verdict: "confirmed_honeypot", label: "确认蜜罐" },
+  { verdict: "false_positive", label: "标记为正常服务" },
+  { verdict: "inconclusive", label: "证据不足" },
+] as const;
+
+const HONEYPOT_STATUS_FILTERS = ["candidates", "suspicious", "avoided", "isolated", "resolved"] as const;
+
+const HONEYPOT_TOKEN_METRICS = [
+  ["input_tokens", "输入 Token"],
+  ["output_tokens", "输出 Token"],
+  ["cache_read_tokens", "缓存读"],
+  ["cache_write_tokens", "缓存写"],
+] as const;
+
+function HoneypotTokenUsage({ usage }: { usage: TaskTargetHoneypotTokenUsage[] }) {
+  return (
+    <details open className="rounded-lg border border-border bg-muted/10">
+      <summary className="cursor-pointer px-3 py-2 text-sm font-medium">核验与任务 Token 用量</summary>
+      <div className="grid gap-3 px-3 pb-3 xl:grid-cols-2">
+        {usage.map((group) => (
+          <div key={group.group}>
+            <p className="mb-1.5 text-xs font-medium">{HONEYPOT_TOKEN_GROUP_LABELS[group.group]}</p>
+            <dl className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {HONEYPOT_TOKEN_METRICS.map(([key, label]) => (
+                <div key={key} className="min-w-0 rounded-md border border-border bg-muted/20 px-2 py-1.5">
+                  <dt className="text-[11px] text-muted-foreground">{label}</dt>
+                  <dd className="font-semibold text-sm tabular-nums" title={group[key].toLocaleString()}>
+                    {fmtTokens(group[key])}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function TaskTargetHoneypotsCard({
+  taskId,
+  risks,
+  summary,
+  evaluationSummary,
+  tokenUsage,
+  search,
+  enabled,
+  page,
+  size,
+  total,
+  showHandled,
+  filter,
+  loading,
+  onPageChange,
+  onSearch,
+  onViewChange,
+  onFilterChange,
+  onRefresh,
+}: {
+  taskId: string;
+  risks: TaskTargetHoneypot[];
+  summary: TaskTargetHoneypotSummary | null;
+  evaluationSummary: TaskTargetHoneypotEvaluationSummary | null;
+  tokenUsage: TaskTargetHoneypotTokenUsage[];
+  enabled: boolean;
+  page: number;
+  size: number;
+  total: number;
+  showHandled: boolean;
+  filter: TaskTargetHoneypotFilter | null;
+  loading: boolean;
+  search: string;
+  onPageChange: (page: number) => void;
+  onSearch: (search: string) => void;
+  onViewChange: (showHandled: boolean) => void;
+  onFilterChange: (filter: TaskTargetHoneypotFilter | null) => void;
+  onRefresh: (handled?: boolean) => Promise<void>;
+}) {
+  const [currentRisks, setCurrentRisks] = React.useState(risks);
+  const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [resolveRisk, setResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [operatorReviewRisk, setOperatorReviewRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
+  React.useEffect(() => setCurrentRisks(risks), [risks]);
+
+  const visibleRisks = loading || filter
+    ? currentRisks
+    : currentRisks.filter((risk) => (risk.status === "resolved" || risk.status === "isolated") === showHandled);
+  let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
+  if (enabled) emptyHoneypotMessage = "当前任务尚无蜜罐识别线索。";
+  if (search) emptyHoneypotMessage = "没有匹配的蜜罐资产线索。";
+  let emptyVisibleMessage = emptyHoneypotMessage;
+  if (filter) {
+    emptyVisibleMessage = `没有符合「${HONEYPOT_FILTERS[filter]}」的记录。`;
+  } else if (showHandled) {
+    emptyVisibleMessage = "本页没有已处置记录。";
+  } else if (currentRisks.length > 0) {
+    emptyVisibleMessage = "本页没有待评估、可疑或正在规避的线索。已隔离及已解除记录可在上方查看并恢复。";
+  }
+
+  const applyRisk = (updated: TaskTargetHoneypot) => {
+    setCurrentRisks((items) => items.map((item) => (item.id === updated.id ? updated : item)));
+  };
+
+  const isolate = async () => {
+    if (!isolateRisk) return;
+    setBusyRiskID(isolateRisk.id);
+    try {
+      const result = await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
+      applyRisk({
+        ...result.risk,
+        asset_label: isolateRisk.asset_label,
+      });
+      onViewChange(true);
+      await onRefresh(true);
+      toast.success(
+        `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
+          "已从当前线索移入“已处置记录”，可在那里撤销隔离",
+      );
+      setIsolateRisk(null);
+    } catch (reason) {
+      toast.error(`隔离失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const resolve = async (risk: TaskTargetHoneypot) => {
+    setBusyRiskID(risk.id);
+    try {
+      const updated = await api.resolveTaskTargetHoneypot(taskId, risk.id);
+      applyRisk({
+        ...updated,
+        asset_label: risk.asset_label,
+      });
+      onViewChange(true);
+      await onRefresh(true);
+      if (risk.port == null || risk.scheme === "unknown") {
+        toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
+      } else if (risk.status === "suspected") {
+        toast.success(
+          `已将 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 标记为非蜜罐线索；` +
+            "已从当前线索移入“已处置记录”，可在那里恢复复核",
+        );
+      } else {
+        toast.success(
+          `已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避；` +
+            "已从当前线索移入“已处置记录”，可在那里恢复复核",
+        );
+      }
+      setResolveRisk(null);
+      setLegacyResolveRisk(null);
+    } catch (reason) {
+      toast.error(`解除失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const restore = async () => {
+    if (!restoreRisk) return;
+    setBusyRiskID(restoreRisk.id);
+    try {
+      const updated = await api.restoreTaskTargetHoneypot(taskId, restoreRisk.id);
+      applyRisk({ ...updated, asset_label: restoreRisk.asset_label, llm_assessment: undefined });
+      toast.success(
+        restoreRisk.status === "isolated"
+          ? "已撤销隔离并恢复待复核；端点拦截规则保持关闭"
+          : "已恢复为待复核；此前的端点拦截规则保持关闭",
+      );
+      onViewChange(false);
+      await onRefresh(false);
+      setRestoreRisk(null);
+    } catch (reason) {
+      toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const retryAssessment = async (risk: TaskTargetHoneypot) => {
+    setBusyRiskID(risk.id);
+    try {
+      await api.retryTaskTargetHoneypotAssessment(taskId, risk.id);
+      toast.success("已重新提交蜜罐评估");
+      await onRefresh(showHandled);
+    } catch (reason) {
+      toast.error(`重试失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const saveOperatorReview = async (verdict: (typeof OPERATOR_REVIEW_OPTIONS)[number]["verdict"]) => {
+    if (!operatorReviewRisk || operatorReviewRisk.port == null || operatorReviewRisk.scheme === "unknown") return;
+    const risk = operatorReviewRisk;
+    setBusyRiskID(risk.id);
+    try {
+      const operatorReview = await api.reviewTaskTargetHoneypot(taskId, risk.id, verdict);
+      setCurrentRisks((items) =>
+        items.map((item) =>
+          item.asset_id === risk.asset_id && item.port === risk.port && item.scheme === risk.scheme
+            ? { ...item, operator_review: operatorReview }
+            : item,
+        ),
+      );
+      toast.success("人工判定已保存，供后续任务跨端口学习；当前任务和端点规则保持原状态");
+      setOperatorReviewRisk(null);
+    } catch (reason) {
+      toast.error(`保存人工判定失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const resolveActionIsFalsePositive = resolveRisk?.status === "suspected";
+  let restoreConfirmLabel = restoreRisk ? targetHoneypotRestoreLabel(restoreRisk) : "恢复待复核";
+  if (busyRiskID != null) restoreConfirmLabel = "恢复中";
+  let resolveDialogTitle = "确认解除端点规避？";
+  let resolveDialogDescription = "仅在确认当前线索为误报时继续。";
+  let resolveConfirmLabel = busyRiskID != null ? "解除中" : "确认解除规避";
+  if (resolveActionIsFalsePositive && resolveRisk) {
+    resolveDialogTitle = "确认标记为非蜜罐？";
+    resolveDialogDescription = `将关闭 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的当前蜜罐线索。后续出现新的独立证据时，系统仍会重新识别。`;
+    resolveConfirmLabel = busyRiskID != null ? "标记中" : "确认标记为非蜜罐";
+  } else if (resolveRisk) {
+    resolveDialogDescription = `将解除 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的端点拦截。任务可重新访问该服务；误操作后可从已解除记录恢复为待复核。`;
+  }
+
+  return (
+    <Card>
+      <CardHeader className="gap-3">
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
+        </CardTitle>
+        <div className="flex flex-col gap-3">
+          <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <fieldset className="flex flex-wrap gap-2">
+          <legend className="sr-only">蜜罐线索状态</legend>
+          <Button
+            type="button"
+            size="sm"
+            variant={!filter && !showHandled ? "default" : "outline"}
+            aria-pressed={!filter && !showHandled}
+            onClick={() => onViewChange(false)}
+          >
+            当前线索
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={!filter && showHandled ? "default" : "outline"}
+            aria-pressed={!filter && showHandled}
+            onClick={() => onViewChange(true)}
+          >
+            已处置记录
+          </Button>
+        </fieldset>
+        {summary && (
+          <fieldset className="flex flex-wrap items-center gap-1.5">
+            <legend className="sr-only">按端点类别和处置状态筛选</legend>
+            <span className="text-muted-foreground text-xs">端点统计</span>
+            {HONEYPOT_STATUS_FILTERS.map((key) => {
+              const selected = filter === key;
+              return (
+                <Button
+                  key={key}
+                  type="button"
+                  size="xs"
+                  variant={selected ? "default" : "secondary"}
+                  className={
+                    key === "suspicious" && !selected ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : undefined
+                  }
+                  aria-pressed={selected}
+                  onClick={() => onFilterChange(selected ? null : key)}
+                >
+                  {HONEYPOT_FILTERS[key]} {summary[key]}
+                </Button>
+              );
+            })}
+          </fieldset>
+        )}
+        {summary && summary.out_of_scope_records > 0 && (
+          <p className="text-muted-foreground text-sm" role="status">
+            {summary.out_of_scope_records} 条历史线索超出或无法核验任务授权端口范围；记录保留供审计，未纳入当前线索、端点统计或报告。
+          </p>
+        )}
+        {evaluationSummary &&
+          (evaluationSummary.labeled_endpoints > 0 ||
+            evaluationSummary.inconclusive_labels > 0 ||
+            evaluationSummary.out_of_scope_labels > 0 ||
+            evaluationSummary.unmapped_label_records > 0) && (
+          <fieldset
+            className="rounded-lg border border-border bg-muted/10 px-3 py-2.5"
+          >
+            <legend className="sr-only">蜜罐人工标注评测</legend>
+            <p className="text-sm font-medium">人工标注评测</p>
+            <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+              <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2">
+                <p className="font-medium">蜜罐识别</p>
+                <p className="mt-1 text-muted-foreground">
+                  {evaluationSummary.honeypots_detected}/{evaluationSummary.positive_labels} 个阳性端点（
+                  {evaluationSummary.positive_labels > 0
+                    ? `${Math.round((evaluationSummary.honeypots_detected / evaluationSummary.positive_labels) * 100)}%`
+                    : "无阳性样本"}
+                  ）
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  判为正常 {evaluationSummary.positive_as_normal} · 弃权 {evaluationSummary.positive_abstentions} · 未评估 {evaluationSummary.positive_unassessed}
+                </p>
+              </div>
+              <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2">
+                <p className="font-medium">正常服务识别</p>
+                <p className="mt-1 text-muted-foreground">
+                  {evaluationSummary.normal_false_alarms} 个误报 / {evaluationSummary.negative_labels} 个阴性端点
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  判为正常 {evaluationSummary.normal_correct} · 弃权 {evaluationSummary.negative_abstentions} · 未评估 {evaluationSummary.negative_unassessed}
+                </p>
+              </div>
+            </div>
+            {(evaluationSummary.inconclusive_labels > 0 || evaluationSummary.out_of_scope_labels > 0 || evaluationSummary.unmapped_label_records > 0) && (
+              <p className="mt-2 text-muted-foreground text-xs">
+                人工结论不确定 {evaluationSummary.inconclusive_labels} · 超出任务端口范围 {evaluationSummary.out_of_scope_labels} · 无法映射 {evaluationSummary.unmapped_label_records}
+              </p>
+            )}
+            <p className="mt-2 text-muted-foreground text-xs">
+              仅统计当前任务内人工标注端点；未盲标时不能视为独立真值。弃权和未评估单独计数，不代表独立蜜罐批次上的泛化结果。
+            </p>
+          </fieldset>
+        )}
+        {tokenUsage.length > 0 && <HoneypotTokenUsage usage={tokenUsage} />}
+        <div className="min-h-5" role="status" aria-live="polite">
+          {loading && <p className="text-muted-foreground text-sm">正在加载蜜罐线索，当前列表暂时保留。</p>}
+        </div>
+        {!loading && visibleRisks.length === 0 && (
+          <p className="text-muted-foreground text-sm">{emptyVisibleMessage}</p>
+        )}
+        {visibleRisks.length > 0 && (
+          <div className="flex flex-col gap-3" aria-busy={loading}>
+            {visibleRisks.map((risk) => {
+              const status = targetHoneypotStatus(risk);
+              const probeCoverage = targetHoneypotProbeCoverage(risk);
+              const llmAssessmentLabel = targetHoneypotAssessmentLabel(risk.llm_assessment);
+              const signalBadgeLabel = targetHoneypotSignalBadgeLabel(risk);
+              const legacy = risk.port == null || risk.scheme === "unknown";
+              const missingEndpointFields = [
+                risk.port == null ? "端口" : null,
+                risk.scheme === "unknown" ? "协议" : null,
+              ]
+                .filter(Boolean)
+                .join("和");
+              const endpoint = legacy
+                ? `${risk.asset_label || "资产信息不可用"} · 历史记录（${missingEndpointFields}未记录）`
+                : `${risk.asset_label || "资产信息不可用"} · ${risk.port}/${risk.scheme}`;
+              const intentHref =
+                risk.intent_id == null
+                  ? null
+                  : `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${encodeURIComponent(String(risk.intent_id))}`;
+              return (
+                <div
+                  key={risk.id}
+                  className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-md border px-3 py-3 text-sm"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{signalBadgeLabel}</span>
+                      <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
+                      {legacy && <span className={status.className}>{status.label}</span>}
+                      {probeCoverage && (
+                        <>
+                          <span className={probeCoverage.className} title={probeCoverage.title}>
+                            {probeCoverage.label}
+                          </span>
+                          {probeCoverage.detail && (
+                            <span className="text-muted-foreground text-xs" title={probeCoverage.title}>
+                              {probeCoverage.detail}
+                            </span>
+                          )}
+                        </>
+                      )}
+                      <span className="font-medium text-xs">
+                        <TargetHoneypotEndpoint fallback={endpoint} risk={risk} />
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1 text-muted-foreground text-xs">
+                      <p>
+                        <span className="text-foreground">识别依据：</span>
+                        {TARGET_HONEYPOT_SOURCE_LABELS[risk.source]} · {TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]} ·
+                        置信度：{TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.confidence]}
+                      </p>
+                      {llmAssessmentLabel && risk.llm_assessment && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>
+                          {llmAssessmentLabel}
+                          {risk.llm_assessment.confidence
+                            ? ` · 置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.llm_assessment.confidence]}`
+                            : ""}
+                        </p>
+                      )}
+                      {risk.llm_assessment?.state === "displayed" && risk.llm_assessment.adversarial_analysis && (
+                        <p>
+                          <span className="text-foreground">评估说明：</span>
+                          {risk.llm_assessment.adversarial_analysis}
+                        </p>
+                      )}
+                      {risk.llm_assessment?.state === "failed" && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>
+                          失败（{targetHoneypotAssessmentFailureLabel(risk)}）
+                        </p>
+                      )}
+                      {risk.llm_assessment?.state === "shadow" && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>处理中
+                        </p>
+                      )}
+                      {risk.operator_review && (
+                        <p>
+                          <span className="text-foreground">人工学习标签：</span>
+                          {OPERATOR_REVIEW_OPTIONS.find((option) => option.verdict === risk.operator_review?.verdict)?.label ??
+                            "已标记"}
+                          {" · "}
+                          {securityEventTime(risk.operator_review.reviewed_at)}
+                        </p>
+                      )}
+                      {risk.application_protocol ? (
+                        <p>
+                          <span className="text-foreground">应用协议：</span>
+                          {risk.application_protocol}（来自已记录的服务指纹）
+                        </p>
+                      ) : null}
+                      {risk.application_protocol && risk.scheme === "tcp" ? (
+                        <p>
+                          <span className="text-foreground">执行拦截：</span>
+                          tcp://（传输层规则；不影响展示为 {risk.application_protocol}://）
+                        </p>
+                      ) : null}
+                      <p>
+                        <span className="text-foreground">会话证据：</span>
+                        {intentHref ? (
+                          <Link className="text-primary underline underline-offset-2" href={intentHref}>
+                            查看关联意图 #{risk.intent_id}
+                          </Link>
+                        ) : (
+                          "未关联执行意图；当前记录没有可追溯的会话证据。"
+                        )}
+                      </p>
+                      {risk.review_audit && (
+                        <p>
+                          <span className="text-foreground">主 Agent 复核 · </span>
+                          <Link
+                            className="text-primary underline underline-offset-2"
+                            href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${risk.review_audit.verification_intent_id}`}
+                          >
+                            核验意图 #{risk.review_audit.verification_intent_id}
+                          </Link>
+                          {" · "}
+                          <time dateTime={risk.review_audit.reviewed_at}>{securityEventTime(risk.review_audit.reviewed_at)}</time>
+                        </p>
+                      )}
+                      <time dateTime={risk.updated_at}>状态更新时间：{securityEventTime(risk.updated_at)}</time>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {risk.llm_assessment_retryable && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyRiskID === risk.id}
+                        onClick={() => void retryAssessment(risk)}
+                      >
+                        {busyRiskID === risk.id ? "提交中" : "重试评估"}
+                      </Button>
+                    )}
+                    {legacy &&
+                      risk.status !== "resolved" &&
+                      (risk.block_rule_id != null ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => setLegacyResolveRisk(risk)}
+                        >
+                          解除旧范围规避
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => void resolve(risk)}
+                        >
+                          标记已复核
+                        </Button>
+                      ))}
+                    {!legacy && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => setOperatorReviewRisk(risk)}
+                        >
+                          {risk.operator_review ? "修改判定" : "人工确认"}
+                        </Button>
+                        {enabled && (risk.status === "suspected" || risk.status === "avoided") && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => setIsolateRisk(risk)}
+                          >
+                            确认隔离端点
+                          </Button>
+                        )}
+                        {risk.status !== "resolved" && risk.status !== "isolated" && (
+                          <Button
+                            size="sm"
+                            variant={risk.status === "suspected" ? "destructive" : "ghost"}
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => {
+                              setResolveRisk(risk);
+                            }}
+                          >
+                            {targetHoneypotResolveLabel(risk)}
+                          </Button>
+                        )}
+                        {(risk.status === "resolved" || risk.status === "isolated") && !legacy && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => setRestoreRisk(risk)}
+                          >
+                            {targetHoneypotRestoreLabel(risk)}
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
+      </CardContent>
+      <AlertDialog open={Boolean(resolveRisk)} onOpenChange={(open) => !open && busyRiskID == null && setResolveRisk(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{resolveDialogTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{resolveDialogDescription}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                if (resolveRisk) void resolve(resolveRisk);
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {resolveConfirmLabel}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(restoreRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setRestoreRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{restoreRisk?.status === "isolated" ? "撤销隔离并恢复复核？" : "恢复为待复核？"}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {restoreRisk
+                ? `${restoreRisk.asset_label || "目标服务"} · ${restoreRisk.port}/${restoreRisk.scheme} 将重新列为可疑并可继续复核。对应的端点拦截规则会保持关闭。`
+                : "该端点将重新进入蜜罐复核状态。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                void restore();
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : null}
+              {restoreConfirmLabel}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(isolateRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setIsolateRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认隔离该服务端点？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {isolateRisk
+                ? `${isolateRisk.asset_label || "目标服务"} · ${isolateRisk.port}/${isolateRisk.scheme} 将在当前任务中被精确拦截；同一目标地址的其他端口和其他目标地址不受影响。`
+                : "确认后只拦截对应服务端点。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                void isolate();
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {busyRiskID != null ? "隔离中" : "确认隔离"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(operatorReviewRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setOperatorReviewRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>标注端点判定</AlertDialogTitle>
+            <AlertDialogDescription>
+              {operatorReviewRisk
+                ? `${operatorReviewRisk.asset_label || "目标服务"} · ${operatorReviewRisk.port}/${operatorReviewRisk.scheme}。人工标签用于后续任务跨端口学习；保存后当前线索状态、任务运行状态和端点访问规则保持原值。`
+                : "人工标签用于后续任务的蜜罐识别学习。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" disabled={busyRiskID != null} onClick={() => setOperatorReviewRisk(null)}>
+              取消
+            </Button>
+            {OPERATOR_REVIEW_OPTIONS.map((option) => (
+              <Button
+                key={option.verdict}
+                disabled={busyRiskID != null}
+                onClick={() => void saveOperatorReview(option.verdict)}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+          <p className="text-muted-foreground text-right text-xs" role="status" aria-live="polite">
+            {busyRiskID === operatorReviewRisk?.id ? "正在保存人工判定…" : ""}
+          </p>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(legacyResolveRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setLegacyResolveRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>解除历史范围规避？</AlertDialogTitle>
+            <AlertDialogDescription>
+              这条旧记录缺少精确服务协议，可能也未记录端口；关联规则可能拦截该资产的多个服务。解除后任务可以访问旧规则覆盖的服务。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                if (legacyResolveRisk) void resolve(legacyResolveRisk);
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : null}
+              {busyRiskID != null ? "解除中" : "确认解除旧规则"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  );
 }
 
 function StatCard({
@@ -145,7 +1344,7 @@ function ExpandableTaskText({ text }: { text: string }) {
       <p
         ref={contentRef}
         id={contentId}
-        className={`text-sm leading-6 whitespace-pre-wrap break-words ${expanded ? "" : "max-h-24 overflow-hidden"}`}
+        className={`w-full min-w-0 text-sm leading-6 whitespace-pre-wrap break-words ${expanded ? "" : "max-h-24 overflow-hidden"}`}
       >
         {text}
       </p>
@@ -166,8 +1365,109 @@ function ExpandableTaskText({ text }: { text: string }) {
   );
 }
 
+function RaiseTaskTokenLimit({
+  taskId,
+  current,
+  used,
+  usageUnconfirmed,
+  onSaved,
+}: {
+  taskId: string;
+  current: number;
+  used: number | null;
+  usageUnconfirmed: boolean;
+  onSaved: (limit: number) => void;
+}) {
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const next = tokensFromMillions(draft);
+  const invalid = next === null || next <= Math.max(current, used ?? 0);
+  const hint = React.useId();
+
+  if (!editing) {
+    return (
+      <Button size="sm" variant="outline" className="w-fit" onClick={() => setEditing(true)}>
+        调高上限
+      </Button>
+    );
+  }
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || next === null || invalid) return;
+    setSaving(true);
+    try {
+      const result = await api.raiseTaskTokenLimit(taskId, current, next);
+      onSaved(result.token_limit);
+      toast.success("上限已更新。任务仍暂停，点击「继续」恢复。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存上限失败，请重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="grid gap-2" onSubmit={save}>
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor="new-token-limit" className="text-sm">新总上限（M）</label>
+        <Input
+          id="new-token-limit"
+          className="h-8 w-36"
+          inputMode="decimal"
+          value={draft}
+          disabled={saving}
+          aria-invalid={!!draft && invalid}
+          aria-describedby={hint}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setError("");
+          }}
+        />
+        <Button type="submit" size="sm" disabled={saving || invalid}>保存上限</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => {
+          setEditing(false);
+          setDraft("");
+          setError("");
+        }}>取消</Button>
+      </div>
+      <p id={hint} className="text-muted-foreground text-xs" aria-live="polite">
+        {invalid || next === null
+          ? "请输入高于当前上限和已用量的新总上限。"
+          : `新上限 ${fmtTokens(next)} Token${used === null || usageUnconfirmed ? "" : `，预计剩余 ${fmtTokens(next - used)} Token`}。`}
+        已用量保留，保存后仍暂停。
+      </p>
+      {error && <p className="text-destructive text-xs" role="alert">{error}</p>}
+    </form>
+  );
+}
+
+const TASK_SECURITY_PAGE_SIZE = 5;
+
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
+  const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
+  const [auditGrouped, setAuditGrouped] = React.useState(true);
+  const [auditError, setAuditError] = React.useState("");
+  const [constraintTab, setConstraintTab] = React.useState("rules");
+  const [securityEventsSearch, setSecurityEventsSearch] = React.useState("");
+  const [securityEventsPage, setSecurityEventsPage] = React.useState(0);
+  const [securityEventsTotal, setSecurityEventsTotal] = React.useState(0);
+  const [securityEventsLoading, setSecurityEventsLoading] = React.useState(true);
+  const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
+  const [targetHoneypotsSearch, setTargetHoneypotsSearch] = React.useState("");
+  const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
+  const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
+  const [targetHoneypotsAllTotal, setTargetHoneypotsAllTotal] = React.useState(0);
+  const [targetHoneypotSummary, setTargetHoneypotSummary] = React.useState<TaskTargetHoneypotSummary | null>(null);
+  const [targetHoneypotEvaluationSummary, setTargetHoneypotEvaluationSummary] = React.useState<TaskTargetHoneypotEvaluationSummary | null>(null);
+  const [targetHoneypotTokenUsage, setTargetHoneypotTokenUsage] = React.useState<TaskTargetHoneypotTokenUsage[]>([]);
+  const [targetHoneypotsHandled, setTargetHoneypotsHandled] = React.useState(false);
+  const [targetHoneypotFilter, setTargetHoneypotFilter] = React.useState<TaskTargetHoneypotFilter | null>(null);
+  const [targetHoneypotsLoading, setTargetHoneypotsLoading] = React.useState(true);
+  const targetHoneypotsRequest = React.useRef<AbortController | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -199,7 +1499,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
   // 约束管理：约束列表 + 新增表单 + 行内编辑状态。
-  const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
+  const [constraintInfo, setConstraintInfo] = React.useState<Awaited<ReturnType<typeof api.taskConstraints>>>();
+  const constraints = constraintInfo?.constraints ?? [];
+  const [conMode, setConMode] = React.useState<"ai" | "target_port">("ai");
+  const [constraintLoadError, setConstraintLoadError] = React.useState("");
+  const [preview, setPreview] = React.useState<Awaited<ReturnType<typeof api.previewConstraintPorts>>>();
   const [conText, setConText] = React.useState("");
   const [conKind, setConKind] = React.useState<TaskConstraint["kind"]>("deny");
   const [conBusy, setConBusy] = React.useState(false);
@@ -207,6 +1511,91 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingConId, setEditingConId] = React.useState<string | null>(null);
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
+
+  const refreshTargetHoneypots = React.useCallback(
+    async (resetPage = false, handled = targetHoneypotsHandled, filter = targetHoneypotFilter) => {
+      targetHoneypotsRequest.current?.abort();
+      const controller = new AbortController();
+      targetHoneypotsRequest.current = controller;
+      setTargetHoneypotsLoading(true);
+      try {
+        const page = resetPage ? 0 : targetHoneypotsPage;
+        if (resetPage && targetHoneypotsPage !== 0) setTargetHoneypotsPage(0);
+        const response = await api.taskTargetHoneypots(taskId, {
+          page,
+          size: TASK_SECURITY_PAGE_SIZE,
+          search: targetHoneypotsSearch,
+          handled,
+          filter,
+          includeSummary: true,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setTargetHoneypots(response.items);
+        setTargetHoneypotsTotal(response.total);
+        setTargetHoneypotsAllTotal(response.allTotal);
+        setTargetHoneypotSummary(response.summary);
+        setTargetHoneypotEvaluationSummary(response.evaluationSummary);
+        setTargetHoneypotTokenUsage(response.tokenUsage);
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          const message = reason instanceof Error ? reason.message : String(reason);
+          const request = reason instanceof ApiRequestError
+            ? `（${reason.method} ${reason.path}，HTTP ${reason.status}）`
+            : "";
+          toast.error(`蜜罐记录加载失败：${message}${request}`);
+        }
+      } finally {
+        if (!controller.signal.aborted) setTargetHoneypotsLoading(false);
+      }
+    },
+    [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled, targetHoneypotFilter],
+  );
+
+  React.useEffect(() => {
+    void refreshTargetHoneypots();
+    return () => targetHoneypotsRequest.current?.abort();
+  }, [refreshTargetHoneypots]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    let loading = false;
+    const controller = new AbortController();
+
+    const refreshSecurityEvents = async (showLoading = false) => {
+      if (loading) return;
+      loading = true;
+      if (showLoading) setSecurityEventsLoading(true);
+      try {
+        const response = await api.taskSecurityEvents(taskId, {
+          page: securityEventsPage,
+          size: TASK_SECURITY_PAGE_SIZE,
+          environmentOnly: true,
+          grouped: auditGrouped,
+          search: securityEventsSearch,
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        setAuditError("");
+        setSecurityEvents(response.events);
+        setSecurityEventsTotal(response.total);
+      } catch (reason) {
+        if (cancelled) return;
+        setAuditError(reason instanceof Error ? reason.message : "安全审计记录加载失败");
+      } finally {
+        loading = false;
+        if (!cancelled && showLoading) setSecurityEventsLoading(false);
+      }
+    };
+
+    void refreshSecurityEvents(true);
+    const timer = constraintTab === "audit" ? setInterval(() => void refreshSecurityEvents(), 3000) : undefined;
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [taskId, securityEventsPage, securityEventsSearch, auditGrouped, constraintTab]);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -289,14 +1678,32 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const constraintRequest = React.useRef(0);
   const loadConstraints = React.useCallback(async () => {
+    const sequence = ++constraintRequest.current;
     try {
       const resp = await api.taskConstraints(taskId);
-      setConstraints(resp.constraints);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
+      if (sequence !== constraintRequest.current) return;
+      setConstraintInfo(resp);
+      setConstraintLoadError("");
+    } catch (error) {
+      if (sequence !== constraintRequest.current) return;
+      setConstraintLoadError(error instanceof Error ? error.message : "无法确认当前操作约束");
     }
   }, [taskId]);
+
+  const previewPorts = async () => {
+    setConBusy(true);
+    setConErr("");
+    setPreview(undefined);
+    try {
+      setPreview(await api.previewConstraintPorts(taskId, conText.trim()));
+    } catch (error) {
+      setConErr(error instanceof Error ? error.message : "端口提取失败");
+    } finally {
+      setConBusy(false);
+    }
+  };
 
   const addConstraint = async () => {
     const text = conText.trim();
@@ -304,7 +1711,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setConBusy(true);
     setConErr("");
     try {
-      await api.addConstraint(taskId, text, conKind);
+      await api.addConstraint(taskId, text, conKind, conMode);
+      if (preview?.allow.length && preview.deny.length && conMode === "target_port") {
+        setPreview({ ...preview, [conKind]: [] });
+      } else {
+        setPreview(undefined);
+      }
       setConText("");
       await loadConstraints();
     } catch (e) {
@@ -332,7 +1744,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setConBusy(true);
     setConErr("");
     try {
-      await api.updateConstraint(taskId, c.id, text, editConKind);
+      await api.updateConstraint(taskId, c.id, text, editConKind, c.enforcement);
       cancelEditConstraint();
       await loadConstraints();
     } catch (e) {
@@ -343,11 +1755,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   };
 
   const removeConstraint = async (c: TaskConstraint) => {
-    setConstraints((prev) => prev.filter((x) => x.id !== c.id));
+    if (c.enforcement === "target_port" && !window.confirm("删除这条强制端口限制？下一次校验将使用其余规则。")) return;
+    setConBusy(true);
+    setConErr("");
     try {
       await api.deleteConstraint(taskId, c.id);
-    } catch {
-      await loadConstraints(); // 删除失败：重新拉取还原
+      await loadConstraints();
+    } catch (error) {
+      setConErr(error instanceof Error ? error.message : "删除失败");
+    } finally {
+      setConBusy(false);
     }
   };
 
@@ -414,43 +1831,33 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     let cancelled = false;
     let loading = false;
 
-    const load = async () => {
+    const load = async (includeCoverage = false) => {
       if (loading) return;
       loading = true;
       try {
         const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
           api.task(taskId),
-          api.stats(taskId),
+          api.stats(taskId).catch(() => null),
           api.intents(taskId),
           api.findings(taskId),
         ]);
         if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResp,
-        );
+        setTask(taskResp);
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (!cancelled) setCoverage(c);
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
+        if (includeCoverage) {
+          // Coverage aggregates can be costly on large task scopes, so they use the
+          // slower metadata cadence instead of competing with interactive refreshes.
+          api
+            .taskCoverage(taskId)
+            .then((c) => {
+              if (!cancelled) setCoverage(c);
+            })
+            .catch(() => {
+              // A transient coverage failure is retried by the next metadata refresh.
+            });
+        }
       } catch {
         // transient errors are ignored; the next poll will retry
       } finally {
@@ -458,28 +1865,50 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       }
     };
 
-    void load();
+    void load(true);
     void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
     const timer = setInterval(() => {
       void load();
+    }, 3000);
+    const metadataTimer = setInterval(() => {
+      void load(true);
       void loadTokens();
       void loadGoals();
       void loadConstraints();
-    }, 3000);
+    }, 15000);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      clearInterval(metadataTimer);
     };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [
+    taskId,
+    loadScope,
+    loadTokens,
+    loadGoals,
+    loadConstraints,
+  ]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
+  const runningCount = task?.metrics_unavailable ? "不可用" : (task?.in_flight ?? "—");
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
+  const tokenLimit = task?.id === taskId ? (task.token_limit ?? 0) : 0;
+  const usageUnconfirmed = task?.paused === true && task.token_pause_kind === "token_usage_unavailable";
+  const usedTokens = task?.tokens && !task.token_usage_unavailable ? task.tokens.input_tokens + task.tokens.output_tokens : null;
+  let tokenUsageLabel = "用量待确认";
+  let tokenLimitMessage: string | null = null;
+  if (usedTokens !== null) {
+    tokenUsageLabel = `已记账 ${fmtTokens(usedTokens)}`;
+    if (usedTokens >= tokenLimit) {
+      tokenLimitMessage = usedTokens === tokenLimit ? "已达到上限" : `已超出 ${fmtTokens(usedTokens - tokenLimit)} Token`;
+    }
+  }
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -503,16 +1932,53 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">描述</div>
             <ExpandableTaskText text={task?.description?.trim() || "—"} />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">目标</div>
             <ExpandableTaskText text={task?.goal?.trim() || "—"} />
           </div>
         </CardContent>
       </Card>
+      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) ||
+        targetHoneypotsAllTotal > 0 ||
+        targetHoneypotsSearch) && (
+        <TaskTargetHoneypotsCard
+          taskId={taskId}
+          risks={targetHoneypots}
+          summary={targetHoneypotSummary}
+          evaluationSummary={targetHoneypotEvaluationSummary}
+          tokenUsage={targetHoneypotTokenUsage}
+          search={targetHoneypotsSearch}
+          enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
+          page={targetHoneypotsPage}
+          size={TASK_SECURITY_PAGE_SIZE}
+          total={targetHoneypotsTotal}
+          showHandled={targetHoneypotsHandled}
+          filter={targetHoneypotFilter}
+          loading={targetHoneypotsLoading}
+          onPageChange={setTargetHoneypotsPage}
+          onViewChange={(showHandled) => {
+            if (!targetHoneypotFilter && targetHoneypotsHandled === showHandled) return;
+            setTargetHoneypotsLoading(true);
+            setTargetHoneypotsHandled(showHandled);
+            setTargetHoneypotFilter(null);
+            setTargetHoneypotsPage(0);
+          }}
+          onFilterChange={(filter) => {
+            setTargetHoneypotsLoading(true);
+            setTargetHoneypotFilter(filter);
+            setTargetHoneypotsPage(0);
+          }}
+          onRefresh={(handled) => refreshTargetHoneypots(true, handled, null)}
+          onSearch={(search) => {
+            setTargetHoneypotsSearch(search);
+            setTargetHoneypotsPage(0);
+          }}
+        />
+      )}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，
           删除仅通知规划者（不复活）。目标 = 最终可交付/可核验的结果，不是攻击步骤或侦察动作。 */}
       <Card>
@@ -635,135 +2101,248 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* 操作约束管理：allow=允许 / deny=禁止。约束会在下一轮规划时注入 planner/worker 的系统
-          提示以框定探索边界（注入范围可在 系统设置 里按 planner/worker 开关）。改动不即时打断，
-          下一轮规划自然读到。 */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldAlertIcon className="size-4 text-amber-500" /> 操作约束
-            <span className="text-muted-foreground text-xs font-normal">
-              （框定 planner/worker 的探索边界，共 {constraints.length} 条；改动下一轮规划生效）
-            </span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <NativeSelect
-              size="sm"
-              value={conKind}
-              onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
-            >
-              <NativeSelectOption value="deny">禁止</NativeSelectOption>
-              <NativeSelectOption value="allow">允许</NativeSelectOption>
-            </NativeSelect>
-            <Input
-              className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="一条操作约束，如『仅测当前端口，不扫其他端口』"
-              value={conText}
-              onChange={(e) => setConText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addConstraint();
-              }}
-              disabled={conBusy}
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={conBusy || !conText.trim()}
-              onClick={() => void addConstraint()}
-            >
-              <PlusIcon className="size-3.5" /> 添加
-            </Button>
-            {conErr && <span className="text-xs text-red-500">{conErr}</span>}
-          </div>
-          {/* 约束列表 */}
-          {constraints.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              {constraints.map((c) =>
-                editingConId === c.id ? (
-                  <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
-                    <NativeSelect
-                      size="sm"
-                      value={editConKind}
-                      onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
-                    >
-                      <NativeSelectOption value="deny">禁止</NativeSelectOption>
-                      <NativeSelectOption value="allow">允许</NativeSelectOption>
-                    </NativeSelect>
-                    <Input
-                      className="h-7 min-w-56 flex-1 text-sm"
-                      value={editConText}
-                      onChange={(e) => setEditConText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditConstraint(c);
-                        if (e.key === "Escape") cancelEditConstraint();
-                      }}
-                      disabled={conBusy}
-                      autoFocus
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy || !editConText.trim()}
-                      onClick={() => void saveEditConstraint(c)}
-                    >
-                      <CheckIcon className="size-3.5 text-emerald-500" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={cancelEditConstraint}
-                    >
-                      <XIcon className="size-3.5" />
-                    </Button>
-                  </div>
-                ) : (
-                  <div key={c.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                        c.kind === "allow"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-red-500/15 text-red-600 dark:text-red-400"
-                      }`}
-                    >
-                      {c.kind === "allow" ? "允许" : "禁止"}
-                    </span>
-                    <span className="min-w-0 flex-1 break-words">{c.text}</span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => startEditConstraint(c)}
-                    >
-                      <PencilIcon className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => void removeConstraint(c)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  </div>
-                ),
+        <CardContent>
+          <Tabs value={constraintTab} onValueChange={setConstraintTab} className="gap-4">
+            <TabsList className="max-w-full">
+              <TabsTrigger value="rules">规则管理</TabsTrigger>
+              <TabsTrigger value="assets">资产规则</TabsTrigger>
+              <TabsTrigger value="audit">安全审计记录</TabsTrigger>
+            </TabsList>
+            <TabsContent value="rules" className="flex flex-col gap-3">
+              {constraintLoadError && <p role="alert" className="text-destructive">{constraintLoadError}</p>}
+              {constraintInfo && !constraintLoadError && (
+                <div className="space-y-1 rounded-md bg-muted/50 p-3 text-sm">
+                  <p className={constraintInfo.port_pending ? "break-words text-amber-700 dark:text-amber-400" : "break-words"}>
+                    <b>目标端口</b>　{constraintInfo.port_summary || "未设置额外端口限制，仍受资产及网络策略约束"}
+                  </p>
+                  <p className="text-muted-foreground text-xs">
+                    AI 约束依赖模型遵守，下一轮读取。Planner {constraintInfo.inject_planner === false ? "已关闭" : "已开启"}，
+                    Worker {constraintInfo.inject_worker === false ? "已关闭" : "已开启"}。
+                  </p>
+                </div>
               )}
-            </div>
-          ) : (
-            <p className="text-muted-foreground text-sm">
-              暂无操作约束。建任务时会自动从描述/目标抽取；也可在此手动增删改，用来框定「允许/禁止做哪些操作」。
-            </p>
-          )}
+              <p className="text-muted-foreground text-xs">
+                强制拦截在沙箱下次校验任务目标时生效。手动允许范围与已有范围取交集，禁止优先。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <NativeSelect
+                  size="sm"
+                  aria-label="约束执行方式"
+                  value={conMode}
+                  disabled={conBusy}
+                  onChange={(event) => {
+                    setPreview(undefined);
+                    setConMode(event.target.value === "target_port" ? "target_port" : "ai");
+                    setConText("");
+                    setConErr("");
+                  }}
+                >
+                  <NativeSelectOption value="ai">AI 约束</NativeSelectOption>
+                  <NativeSelectOption value="target_port">强制拦截 · 目标端口</NativeSelectOption>
+                </NativeSelect>
+                <NativeSelect
+                  aria-label="约束类型"
+                  disabled={conBusy}
+                  size="sm"
+                  value={conKind}
+                  onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
+                >
+                  <NativeSelectOption value="deny">禁止</NativeSelectOption>
+                  <NativeSelectOption value="allow">允许</NativeSelectOption>
+                </NativeSelect>
+                <Input
+                  className="h-7 min-w-56 flex-1 text-sm"
+                  aria-label="约束内容"
+                  placeholder={conMode === "ai" ? "用自然语言描述操作边界" : "输入端口或范围，如 80, 443, 8000-8010"}
+                  value={conText}
+                  onChange={(e) => {
+                    setPreview(undefined);
+                    setConText(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addConstraint();
+                  }}
+                  disabled={conBusy}
+                />
+                {conMode === "ai" && (
+                  <Button size="sm" variant="outline" disabled={conBusy || !conText.trim()} onClick={previewPorts}>
+                    提取端口
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={conBusy || !conText.trim() || (conMode === "target_port" && !constraintInfo)}
+                  onClick={() => void addConstraint()}
+                >
+                  <PlusIcon className="size-3.5" /> 添加
+                </Button>
+                {conErr && <span className="text-xs text-red-500">{conErr}</span>}
+              </div>
+              {preview && (
+                <div role="status" className="space-y-2 rounded-md border p-3 text-sm">
+                  {preview.state === "none" ? (
+                    <p>模型未提取到明确的端口限制。可补充说明或直接填写端口。</p>
+                  ) : (
+                    <>
+                      <p>请核对以下待保存的端口范围。选择一组填入表单后点击「添加」，多组需分别保存。</p>
+                      {(["deny", "allow"] as const).map((kind) =>
+                        preview[kind].length > 0 ? (
+                          <div key={kind} className="flex flex-wrap items-center gap-2">
+                            <span className="min-w-0 flex-1 break-words">
+                              {kind === "deny" ? "禁止" : "仅限"} {preview[kind].join(", ")}
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={conBusy}
+                              onClick={() => {
+                                setConKind(kind);
+                                setConMode("target_port");
+                                setConText(preview[kind].join(","));
+                                setConErr("");
+                              }}
+                            >
+                              {kind === "deny" ? "填入禁止端口" : "填入允许端口"}
+                            </Button>
+                          </div>
+                        ) : null,
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+              {/* 约束列表 */}
+              {constraints.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {constraints.map((c) =>
+                    editingConId === c.id ? (
+                      <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
+                        <NativeSelect
+                          size="sm"
+                          aria-label="编辑约束类型"
+                          value={editConKind}
+                          onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
+                        >
+                          <NativeSelectOption value="deny">禁止</NativeSelectOption>
+                          <NativeSelectOption value="allow">允许</NativeSelectOption>
+                        </NativeSelect>
+                        <Input
+                          className="h-7 min-w-56 flex-1 text-sm"
+                          aria-label="编辑约束内容"
+                          value={editConText}
+                          onChange={(e) => setEditConText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveEditConstraint(c);
+                            if (e.key === "Escape") cancelEditConstraint();
+                          }}
+                          disabled={conBusy}
+                          autoFocus
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy || !editConText.trim()}
+                          onClick={() => void saveEditConstraint(c)}
+                        >
+                          <CheckIcon className="size-3.5 text-emerald-500" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          onClick={cancelEditConstraint}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                        <span className="text-xs text-muted-foreground">
+                          {c.enforcement === "target_port" ? "强制拦截 · 目标端口" : "AI 约束"}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
+                            c.kind === "allow"
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-red-500/15 text-red-600 dark:text-red-400"
+                          }`}
+                        >
+                          {c.kind === "allow" ? "允许" : "禁止"}
+                        </span>
+                        <span className="min-w-0 flex-1 break-words">{c.text}</span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          aria-label="编辑约束"
+                          onClick={() => startEditConstraint(c)}
+                        >
+                          <PencilIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          aria-label="删除约束"
+                          onClick={() => void removeConstraint(c)}
+                        >
+                          <Trash2Icon className="size-3.5 text-red-500" />
+                        </Button>
+                      </div>
+                    ),
+                  )}
+                </div>
+              ) : (
+                <p className="text-muted-foreground text-sm">
+                  暂无额外规则。
+                </p>
+              )}
+            </TabsContent>
+            <TabsContent value="assets">
+              <TaskInterceptRulesCard taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="audit">
+              <TaskSecurityEvents
+                grouped={auditGrouped}
+                error={auditError}
+                onGroupedChange={(value) => {
+                  setAuditGrouped(value);
+                  setSecurityEventsPage(0);
+                  setSecurityEvents([]);
+                  setSecurityEventsLoading(true);
+                }}
+                events={securityEvents}
+                search={securityEventsSearch}
+                page={securityEventsPage}
+                size={TASK_SECURITY_PAGE_SIZE}
+                total={securityEventsTotal}
+                loading={securityEventsLoading}
+                onPageChange={(page) => {
+                  setSecurityEventsLoading(true);
+                  setSecurityEventsPage(page);
+                }}
+                onSearch={(search) => {
+                  if (search === securityEventsSearch && securityEventsPage === 0) return;
+                  setSecurityEventsLoading(true);
+                  setSecurityEventsSearch(search);
+                  setSecurityEventsPage(0);
+                }}
+              />
+            </TabsContent>
+          </Tabs>
         </CardContent>
       </Card>
-      <TaskInterceptRulesCard taskId={taskId} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -797,7 +2376,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
-      {/* LLM Token 用量：按模型分组，数据来自 llm_records（需开启 LLM 录制）。 */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
@@ -808,6 +2386,50 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          {tokenLimit > 0 && (
+            <div className="grid gap-2 text-sm tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                <span
+                  title={
+                    usedTokens === null
+                      ? undefined
+                      : `精确用量：${usedTokens.toLocaleString("zh-CN")} / 上限：${tokenLimit.toLocaleString("zh-CN")} Token`
+                  }
+                >
+                  {tokenUsageLabel}
+                  {" / 上限 "}
+                  {fmtTokens(tokenLimit)} Token
+                </span>
+                {tokenLimitMessage && <span className="text-destructive font-medium">{tokenLimitMessage}</span>}
+              </div>
+              {usedTokens !== null && (
+                <Progress value={Math.min(100, (usedTokens / tokenLimit) * 100)} aria-hidden="true" />
+              )}
+              {usageUnconfirmed ? (
+                <p role="status" className="text-destructive text-xs">
+                  Token 用量无法确认，已暂停模型调用。已记账数量可能偏低，请核对供应商用量后再点击「继续」。
+                </p>
+              ) : (
+                <p className="text-muted-foreground text-xs">
+                  按 ARTEX 记录的输入与输出 Token 统计，缓存用量已包含在输入中。每次调用结束后核对用量，触顶时暂停。
+                </p>
+              )}
+              {task?.status === "paused" && (
+                <RaiseTaskTokenLimit
+                  key={`${taskId}:${tokenLimit}`}
+                  taskId={taskId}
+                  current={tokenLimit}
+                  used={usedTokens}
+                  usageUnconfirmed={usageUnconfirmed}
+                  onSaved={(limit) =>
+                    setTask((prev) =>
+                      prev?.id === taskId && prev.token_limit === tokenLimit ? { ...prev, token_limit: limit } : prev,
+                    )
+                  }
+                />
+              )}
+            </div>
+          )}
           {modelTokens.length > 0 ? (
             <>
               {/* 合计总览 */}
@@ -978,20 +2600,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">运行中 Worker</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
+            <div className="mt-1 text-lg font-semibold tabular-nums">{runningCount}</div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">最近活动</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity_unix ? new Date(task.last_activity_unix * 1000).toLocaleTimeString("zh-CN") : "—"}
             </div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              目标 {task?.metrics_unavailable ? "不可用" : `${task?.goals_met ?? "—"}/${task?.goals_total ?? "—"}`}
             </div>
-            <Progress value={goalsPct} className="mt-2" />
+            {!task?.metrics_unavailable && <Progress value={goalsPct} className="mt-2" />}
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
@@ -1036,7 +2658,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">确认漏洞</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-blue-600">{runningCount}</div>
               <div className="text-xs text-muted-foreground">执行中</div>
             </div>
             <div>
@@ -1151,8 +2773,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const load = React.useCallback(async () => {
     try {
       setRules(await api.taskInterceptRules(taskId));
-    } catch {
-      // 忽略瞬时错误
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "资产规则加载失败");
     }
   }, [taskId]);
 
@@ -1233,16 +2855,10 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
-          <span className="text-muted-foreground text-xs font-normal">
-            （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
-          </span>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
+        <p className="text-muted-foreground text-xs">
+          强制拦截 · 共 {rules.length} 条，仅本任务生效。先检查拦截规则，再检查允许列表。
+        </p>
         {/* 新增表单 */}
         <div className="flex flex-wrap items-center gap-2">
           <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
@@ -1384,7 +3000,6 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
         )}
-      </CardContent>
-    </Card>
+    </div>
   );
 }

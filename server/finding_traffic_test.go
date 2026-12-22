@@ -248,8 +248,9 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 
 func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	// 归档隔离任务需要确认 Runner 已释放，测试只使用本地生命周期替身。
+	s.workerCommandRunner = &dedicatedTaskRunnerLifecycleFake{&taskRunnerLifecycleFake{}}
 	ctx := context.Background()
-	s.ctx = ctx
 	body := []byte("evidence without original traffic\x00\xff")
 	seedServerEvidenceFlow(t, s, "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})
@@ -261,6 +262,15 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	tid := *finding.TaskID
+	task, err := s.m.pg.GetTask(tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedServerEvidenceFlow(t, s, "pending-only", []byte("candidate-only-body"))
+	c, err := s.evidenceStore().SubmitCandidate(ctx, db.RecordFindingInput{TaskID: tid, ExplorationID: task.ExplorationID, Worker: "fixture", Summary: "pending archive", Evidence: "stored evidence"}, []db.TrafficRef{{TrafficID: "pending-only", Role: "proof"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	sharedTask, err := s.m.CreateTask("shared evidence", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -284,11 +294,14 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.m.pg.EditFindingTraffic(ctx, f.FindingID, list.Bindings[0].ID, 1, nil, nil, true, nil); err == nil {
 		t.Fatal("write allowed after archive queued")
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
+	if err = s.runOneTaskArchiveJobWithContext(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
 		t.Fatal("archive retained hot finding")
+	}
+	if n, err := s.m.pg.Exploration(task.ExplorationID).PendingFindingCandidates(ctx); err != nil || n != 0 {
+		t.Fatal("archived candidate retained", err)
 	}
 	if err = s.evidenceStore().Collect(ctx, time.Now().Add(48*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -313,7 +326,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.m.pg.Exec(`DROP FUNCTION IF EXISTS fail_evidence_restore_test() CASCADE`)
-	if err = s.runOneTaskArchiveJob(); err == nil {
+	if err = s.runOneTaskArchiveJobWithContext(ctx); err == nil {
 		t.Fatal("expected restore failure")
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
@@ -325,8 +338,35 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
+	if err = s.runOneTaskArchiveJobWithContext(ctx); err != nil {
 		t.Fatal(err)
+	}
+	store := s.m.pg.Exploration(task.ExplorationID)
+	rows, err := store.FindingCandidates(ctx, "", c.ID, 0)
+	if err != nil || len(rows) != 1 || rows[0].Status != "pending" || len(rows[0].Refs) != 1 || rows[0].Detail.Evidence != "stored evidence" {
+		t.Fatal("candidate not restored", err)
+	}
+	if err = s.m.pg.SetPaused(tid, false); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := store.ReviewFindingCandidate(ctx, db.CandidateReview{ID: c.ID, Action: "accept"})
+	if err != nil {
+		t.Fatal("review restored candidate", err)
+	}
+	captured, err := s.m.pg.GetFindingTraffic(ctx, accepted.FindingID)
+	if err != nil || len(captured.Bindings) != 1 {
+		t.Fatal("candidate traffic not restored", err)
+	}
+	reader, _, err := s.evidenceStore().OpenBody(captured.Bindings[0].Snapshot, "response")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateBody, err := io.ReadAll(reader)
+	if closeErr := reader.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil || string(candidateBody) != "candidate-only-body" {
+		t.Fatal("restored candidate body", err)
 	}
 	restored, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
 	if err != nil {
@@ -472,5 +512,47 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		if !strings.Contains(w.Body.String(), fmt.Sprint(list.Bindings[0].ID)) {
 			t.Fatal("export omitted evidence ID", format)
 		}
+	}
+}
+
+func TestFindingTrafficMergedReportDoesNotTrigger(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	finding, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.m.pg.GetTask(*finding.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last int64
+	if err = s.m.pg.QueryRow(`SELECT COALESCE(max(id),0) FROM activity`).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.m.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(last, 10)); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err = s.m.pg.QueryRow(`SELECT count(*) FROM agent_trigger_dispatches`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "report_finding", ToolUseID: "merged-fixture", Detail: `finding merged: 123
+{"finding_id":"123","finding_node_id":"123","merged":true}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &Scheduler{pg: s.m.pg}
+	scheduler.fireToolCalls([]*db.AgentTrigger{{OnToolCall: true, ToolNames: []string{"report_finding"}, AgentKey: "reporter"}})
+	if got := scheduler.mustState(schedKeyLastToolCall); got != strconv.FormatInt(id, 10) {
+		t.Fatal("merged finding must still advance watermark", got)
+	}
+	var after int
+	if err = s.m.pg.QueryRow(`SELECT count(*) FROM agent_trigger_dispatches`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("merged finding created %d trigger dispatches", after-before)
 	}
 }

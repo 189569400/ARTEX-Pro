@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -70,6 +71,76 @@ func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestEvidenceCheckTracksBoundVersion(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := t.Context()
+	const quote = "引用核验使用合成记录"
+	seedExchange(t, s, "1", []byte(quote), false)
+	in.EvidenceQuotes = []db.FindingEvidenceQuote{{TrafficID: "1", Side: "response", Quote: quote}}
+	ref := db.TrafficRef{TrafficID: "1", Role: "proof"}
+	rec, err := s.Record(ctx, in, []db.TrafficRef{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Traffic.Bindings) != 1 {
+		t.Fatal("缺少初始证据绑定")
+	}
+	check := func(version int64, status string) {
+		t.Helper()
+		var got int64
+		var row, node, rowNote, nodeNote string
+		err := s.DB.QueryRow(`SELECT f.evidence_version, f.evidence_check_status, n.payload->>'evidence_check_status',
+			f.evidence_check_note, n.payload->>'evidence_check_note'
+			FROM findings f JOIN exploration_nodes n ON n.id=f.node_id WHERE f.id=$1`, rec.FindingID).
+			Scan(&got, &row, &node, &rowNote, &nodeNote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != version || row != status || node != status || rowNote == "" || rowNote != nodeNote {
+			t.Fatalf("证据版本 %d，记录与节点核验状态 %s/%s，期望 %d %s 且说明一致", got, row, node, version, status)
+		}
+	}
+	check(1, db.EvidenceCheckMatched)
+	// 直接观察事务提交后的状态，避免上层自动复核掩盖错误的版本变化。
+	add := func(ref db.TrafficRef) {
+		t.Helper()
+		if err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+			if err := db.LockFindingEvidenceTx(tx, rec.FindingID, nil); err != nil {
+				return err
+			}
+			prepared, err := s.prepare(ctx, []db.TrafficRef{ref})
+			if err != nil {
+				return err
+			}
+			return db.AddFindingTrafficTx(tx, rec.FindingID, prepared)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(ref)
+	check(1, db.EvidenceCheckMatched)
+	seedExchange(t, s, "2", []byte("补充记录"), false)
+	add(db.TrafficRef{TrafficID: "2", Role: "supporting"})
+	check(2, db.EvidenceCheckNotAssessed)
+	err = s.DB.SetFindingEvidenceCheck(ctx, rec.FindingID, 1, in.EvidenceQuotes, db.EvidenceCheckMatched, "过期结论", "")
+	if !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatalf("过期版本应被拒绝，err=%v", err)
+	}
+	check(2, db.EvidenceCheckNotAssessed)
+	if err := s.RecheckFindingEvidence(ctx, rec.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	check(2, db.EvidenceCheckMatched)
+	if err := s.DB.EditFindingTraffic(ctx, rec.FindingID, rec.Traffic.Bindings[0].ID, 2, nil, nil, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(3, db.EvidenceCheckNotAssessed)
+	if err := s.RecheckFindingEvidence(ctx, rec.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	check(3, db.EvidenceCheckUnmatched)
 }
 
 func TestEvidenceBindingLifecycle(t *testing.T) {
@@ -329,5 +400,72 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 	bad.URL = "http://tampered.local/"
 	if err = s.InstallSnapshots(ctx, []db.TrafficEvidenceSnapshot{bad}, archive); err == nil {
 		t.Fatal("accepted tampered snapshot")
+	}
+}
+
+func TestReportReviewSerializesEvidenceChanges(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	rec, err := s.Record(ctx, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedExchange(t, s, "1", []byte("review evidence"), false)
+	counter := "original counterevidence"
+	review := s.FindingEvidenceReview(nil, &counter)
+	check := review.Check
+	entered, release := make(chan struct{}), make(chan struct{})
+	review.Check = func(ctx context.Context, q []db.FindingEvidenceQuote, b []db.FindingTrafficBinding) ([]db.FindingEvidenceQuote, string, string) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return check(ctx, q, b)
+	}
+	done := make(chan error, 3)
+	go func() {
+		_, err := s.DB.SetFindingReportsByNodeIDWithReview(ctx, rec.NodeID, "detail", "delivery", "", 0, review)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() {
+		_, err := s.Bind(ctx, rec.FindingID, []db.TrafficRef{{TrafficID: "1", Role: "proof"}})
+		done <- err
+	}()
+	go func() { done <- s.RecheckFindingEvidence(ctx, rec.FindingID) }()
+	close(release)
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := int64(0)
+	stale := "stale"
+	_, err = s.DB.SetFindingReportVersionByNodeIDWithReview(ctx, rec.NodeID, "stale", &v, s.FindingEvidenceReview(nil, &stale))
+	if !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("stale version", err)
+	}
+	if err := s.UpdateFindingEvidence(ctx, rec.FindingID, nil, &stale); !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("unversioned overwrite", err)
+	}
+	bad := s.FindingEvidenceReview(nil, &stale)
+	bad.Check = func(context.Context, []db.FindingEvidenceQuote, []db.FindingTrafficBinding) ([]db.FindingEvidenceQuote, string, string) {
+		return nil, "invalid", ""
+	}
+	if _, err = s.DB.SetFindingReportsByNodeIDWithReview(ctx, rec.NodeID, "bad", "bad", "", 2, bad); err == nil || errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("invalid review", err)
+	}
+	var ok bool
+	err = s.DB.QueryRow(`SELECT f.counterevidence=$2 AND f.report='detail' AND f.evidence_version=2 AND f.report_evidence_version=1 AND r.content='delivery' AND r.evidence_version=1 FROM findings f JOIN finding_delivery_reports r ON r.finding_id=f.id WHERE f.id=$1`, rec.FindingID, counter).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatal("inconsistent review after binding", err)
 	}
 }

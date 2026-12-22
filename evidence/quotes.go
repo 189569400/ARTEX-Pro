@@ -35,7 +35,7 @@ func (s *Store) checkEvidenceQuotes(ctx context.Context, quotes []db.FindingEvid
 		return append([]db.FindingEvidenceQuote(nil), quotes...), db.EvidenceCheckNotAssessed, "尚无绑定的 HTTP 证据"
 	}
 	if len(quotes) > maxEvidenceQuoteCount {
-		return []db.FindingEvidenceQuote{}, db.EvidenceCheckNotAssessed, "引用数量超过核验上限"
+		return append([]db.FindingEvidenceQuote(nil), quotes...), db.EvidenceCheckNotAssessed, "引用数量超过核验上限"
 	}
 	bySnapshot := make(map[string]db.FindingTrafficBinding, len(bindings))
 	byTraffic := make(map[string]db.FindingTrafficBinding, len(bindings))
@@ -180,30 +180,16 @@ func headerValue(block, name string) string {
 	return ""
 }
 
+func (s *Store) FindingEvidenceReview(quotes *[]db.FindingEvidenceQuote, counterevidence *string) *db.FindingEvidenceReview {
+	return &db.FindingEvidenceReview{Quotes: quotes, Counterevidence: counterevidence, Check: s.checkEvidenceQuotes}
+}
+
 func (s *Store) RecheckFindingEvidence(ctx context.Context, findingID int64) error {
 	return s.UpdateFindingEvidence(ctx, findingID, nil, nil)
 }
 
+// Versionless callers can recheck current evidence but cannot overwrite a
+// newer revision. Report writers supply their version in the report transaction.
 func (s *Store) UpdateFindingEvidence(ctx context.Context, findingID int64, quotes *[]db.FindingEvidenceQuote, counterevidence *string) error {
-	finding, err := s.DB.GetFinding(findingID)
-	if err != nil {
-		return err
-	}
-	if finding == nil {
-		return db.ErrFindingNotFound
-	}
-	currentQuotes := finding.EvidenceQuotes
-	if quotes != nil {
-		currentQuotes = *quotes
-	}
-	currentCounterevidence := finding.Counterevidence
-	if counterevidence != nil {
-		currentCounterevidence = *counterevidence
-	}
-	traffic, err := s.DB.GetFindingTraffic(ctx, findingID)
-	if err != nil {
-		return err
-	}
-	checked, status, note := s.checkEvidenceQuotes(ctx, currentQuotes, traffic.Bindings)
-	return s.DB.SetFindingEvidenceCheck(ctx, findingID, traffic.Version, checked, status, note, currentCounterevidence)
+	return s.DB.ReviewFindingEvidence(ctx, findingID, nil, *s.FindingEvidenceReview(quotes, counterevidence))
 }
