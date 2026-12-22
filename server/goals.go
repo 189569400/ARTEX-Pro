@@ -150,6 +150,8 @@ func (s *Server) admitTaskLocked(t *Task, mode string, source taskAdmissionSourc
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
+	t.runnerReleaseMu.Lock()
+	defer t.runnerReleaseMu.Unlock()
 	if mode != "bootstrap" {
 		mode = "resume"
 	}

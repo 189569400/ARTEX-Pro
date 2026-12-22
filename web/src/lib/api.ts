@@ -549,7 +549,7 @@ export const api = {
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume" | "stop") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string; runner_released?: boolean }>(`/tasks/${encodeURIComponent(id)}/control`, {
+    post<{ id: string; paused: boolean; queued: boolean; status: Task["status"]; runner_released?: boolean }>(`/tasks/${encodeURIComponent(id)}/control`, {
       action,
     }),
   raiseTaskTokenLimit: (id: string, expected: number, limit: number) =>

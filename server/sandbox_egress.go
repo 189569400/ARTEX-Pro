@@ -37,6 +37,32 @@ func sandboxEgressPolicyRoute(path string) bool {
 	}
 }
 
+// Both allocating a network and opening a connection require an admitted
+// task. Draining workers can finish local writes, but cannot open new exits.
+func (s *Server) sandboxNetworkTask(ctx context.Context, id, intent int64, host string, port int) *Task {
+	key := strconv.FormatInt(id, 10)
+	task, ok := s.m.Task(key)
+	if ok && task != nil {
+		state := task.lifecycleSnapshot()
+		ok = (state.Status == "running" || state.Status == "created") && !state.Paused && !state.Queued && state.SandboxError == "" && task.integrityInProgress.Load() == 0 && task.windowSnapshot().allowed(time.Now())
+		if ok && s.engine != nil {
+			ok = !s.engine.IsPaused(key) && !s.engine.IsDeleting(key) && !s.engine.isSettling(key)
+		}
+		if ok {
+			err := s.m.pg.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND status IN ('created','running') AND NOT paused AND NOT queued AND deleted_at IS NULL AND archived_at IS NULL)`, id).Scan(&ok)
+			if err != nil {
+				log.Printf("[sandbox-egress] task %d 无法核对生命周期: %v", id, err)
+				ok = false
+			}
+		}
+		if ok {
+			return task
+		}
+	}
+	s.writeSandboxEgressDenied(id, intent, "task_lifecycle", "", host, port, "")
+	return nil
+}
+
 func (s *Server) authorizeSandboxNetworkPool(w http.ResponseWriter, r *http.Request) {
 	if !s.sandboxEgressAuthorized(r) {
 		writeErr(w, http.StatusUnauthorized, "未授权")
@@ -52,8 +78,8 @@ func (s *Server) authorizeSandboxNetworkPool(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
-	if task, ok := s.m.Task(strconv.FormatInt(request.TaskID, 10)); ok && db.IsTaskStopState(task.lifecycleSnapshot().Status) {
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务正在停止或已停止"})
+	if s.sandboxNetworkTask(r.Context(), request.TaskID, 0, "", 0) == nil {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "当前任务状态不允许分配网络"})
 		return
 	}
 	pool, err := netip.ParsePrefix(strings.TrimSpace(request.Subnet))
@@ -120,9 +146,9 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	request.Host = host
-	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
-	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
+	task := s.sandboxNetworkTask(r.Context(), request.TaskID, request.IntentID, request.Host, request.Port)
+	if task == nil {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "当前任务状态不允许网络访问"})
 		return
 	}
 	portPolicy, err := s.m.Assets().TaskPortPolicy(request.TaskID)

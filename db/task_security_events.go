@@ -135,6 +135,9 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		switch key {
 		case "category":
 			switch value {
+			case "task_lifecycle":
+				event.Reason = "当前任务状态不允许网络访问"
+				event.Category = value
 			case "task_port_scope":
 				event.Reason = "目标端口不在任务授权范围"
 				value = "scope"

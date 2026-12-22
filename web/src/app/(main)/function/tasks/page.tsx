@@ -314,8 +314,14 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 }
 
 // 隔离开关只表示配置。旧接口可能只返回运行或冻结标记。
+function taskOccupiesSandbox(task: Task) {
+  if (task.runner_exists !== undefined) return task.runner_exists;
+  return !task.runner_released && (task.runner_active === true || task.runner_paused === true);
+}
+
 function taskSandboxState(task: Task) {
-  if (task.runner_released || !(task.runner_exists ?? (task.runner_active || task.runner_paused))) return null;
+  if (task.runner_release_pending) return taskOccupiesSandbox(task) ? "releasing" : "unconfirmed";
+  if (!taskOccupiesSandbox(task)) return null;
   if (task.runner_paused) return "frozen";
   if (task.runner_active) return "active";
   return "unknown";
@@ -376,7 +382,7 @@ export default function TasksPage() {
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
-      if (sandboxOnly && !taskSandboxState(t)) return false;
+      if (sandboxOnly && !taskOccupiesSandbox(t)) return false;
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
@@ -1207,6 +1213,16 @@ function ConcurrencySettingsDialog() {
 }
 
 const SANDBOX_BADGES = {
+  releasing: {
+    label: "沙箱待释放",
+    hint: "任务已结束，仍检测到沙箱容器，系统将重试释放",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+  unconfirmed: {
+    label: "释放待确认",
+    hint: "任务已结束，尚未确认释放。没有容器存活证据时不计入占用数量",
+    color: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
   active: {
     label: "沙箱运行中",
     hint: "任务沙箱容器正在运行",
@@ -1336,14 +1352,15 @@ const TaskRow = React.memo(function TaskRow({
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
+        {!task.metrics_unavailable && typeof task.goals_total === "number" && task.goals_total > 0 ? (
           `${task.goals_met}/${task.goals_total}`
         ) : (
-          <span className="text-muted-foreground">—</span>
+          <span className="text-muted-foreground">{task.metrics_unavailable ? "不可用" : "—"}</span>
         )}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
         {(() => {
+          if (task.metrics_unavailable) return "不可用";
           const f = task.findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
           if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
@@ -1364,10 +1381,10 @@ const TaskRow = React.memo(function TaskRow({
         })()}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
-        {task.in_flight && task.in_flight > 0 ? (
+        {!task.metrics_unavailable && task.in_flight && task.in_flight > 0 ? (
           <span className="text-foreground font-medium">{task.in_flight}</span>
         ) : (
-          <span className="text-muted-foreground">0</span>
+          <span className="text-muted-foreground">{task.metrics_unavailable ? "不可用" : "0"}</span>
         )}
       </TableCell>
       <TableCell className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums">
@@ -1387,12 +1404,12 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell
         className="text-right text-xs whitespace-nowrap tabular-nums"
         title={
-          task.tokens
+          task.tokens && !task.token_usage_unavailable
             ? `输入 ${task.tokens.input_tokens} · 缓存 ${task.tokens.cache_read_tokens} · 输出 ${task.tokens.output_tokens}${task.token_limit ? ` · 上限 ${task.token_limit}` : ""}`
             : undefined
         }
       >
-        {task.tokens ? (
+        {task.tokens && !task.token_usage_unavailable ? (
           <span className="text-muted-foreground">
             入 <span className="text-foreground">{fmtTokens(task.tokens.input_tokens)}</span>
             {" · 缓 "}
@@ -1401,7 +1418,7 @@ const TaskRow = React.memo(function TaskRow({
             <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
-          "—"
+          <span className="text-muted-foreground">{task.token_usage_unavailable ? "不可用" : "—"}</span>
         )}
         {task.token_limit ? <div className="text-muted-foreground">上限 {fmtTokens(task.token_limit)}</div> : null}
       </TableCell>

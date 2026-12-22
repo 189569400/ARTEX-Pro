@@ -118,6 +118,11 @@ func TestSandboxNetworkPoolPolicyPostgresIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{m: &Manager{pg: pg, assets: assets}, sandboxEgressPolicyToken: "fixture-policy"}
+	s.m.tasks = make(map[string]*Task)
+	for _, row := range []*db.Task{allowed, conflicting} {
+		task := taskFromPG(row, pg.Exploration(row.ExplorationID), nil)
+		s.m.tasks[task.ID] = task
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /network-pool", s.authorizeSandboxNetworkPool)
 	policyServer := httptest.NewServer(mux)

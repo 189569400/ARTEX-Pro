@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -316,10 +317,47 @@ const (
 	maxAssetPageSize     = 200
 )
 
+// URL.Query silently discards malformed parameters. A dropped scope must
+// never turn a task-specific request into a global asset search.
+func (s *Server) assetTaskScope(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "查询参数无效")
+		return 0, false
+	}
+	values, provided := q["task_id"]
+	if !provided {
+		return 0, true
+	}
+	if len(values) != 1 || q.Get("company_id") != "" {
+		writeErr(w, http.StatusBadRequest, "任务筛选条件重复或冲突")
+		return 0, false
+	}
+	id, err := strconv.ParseInt(values[0], 10, 64)
+	if err != nil || id <= 0 || strings.HasPrefix(values[0], "+") {
+		writeErr(w, http.StatusBadRequest, "任务编号无效")
+		return 0, false
+	}
+	var live bool
+	if err := s.m.pg.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`, id).Scan(&live); err != nil {
+		writeErr(w, http.StatusInternalServerError, "任务范围查询失败")
+		return 0, false
+	}
+	if !live {
+		writeErr(w, http.StatusBadRequest, "任务不存在或不可用")
+		return 0, false
+	}
+	return id, true
+}
+
 func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	as := s.assetStore()
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
+		return
+	}
+	taskID, ok := s.assetTaskScope(w, r)
+	if !ok {
 		return
 	}
 	q := r.URL.Query()
@@ -348,14 +386,12 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		// task_id scopes the DSL search to a task's assets (the task detail
 		// "测试资产" search); 0 means the global asset view.
-		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
 		total, err = as.CountDSL(dsl, typ, taskID)
 		if err == nil && offset < total {
 			assets, err = as.QueryDSL(dsl, typ, taskID, limit, offset)
 		}
 	} else {
 		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
-		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
 		switch {
 		case companyID > 0:
 			total, err = as.CountByCompany(companyID, typ)
@@ -401,7 +437,11 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 	}
 	var counts map[string]int
 	var err error
-	if taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64); taskID > 0 {
+	taskID, ok := s.assetTaskScope(w, r)
+	if !ok {
+		return
+	}
+	if taskID > 0 {
 		counts, err = as.CountsByTypeForTask(taskID)
 	} else {
 		counts, err = as.CountsByType()

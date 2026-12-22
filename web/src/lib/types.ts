@@ -50,6 +50,9 @@ export interface Task {
   runner_active?: boolean;
   runner_paused?: boolean;
   runner_released?: boolean;
+  runner_release_pending?: boolean;
+  metrics_unavailable?: boolean;
+  token_usage_unavailable?: boolean;
   run_window?: TaskRunWindow;
   run_window_revision?: number;
   run_window_status?: "scheduled" | "approved" | "closed" | "pausing";
@@ -1776,7 +1779,11 @@ export interface Stats {
   llm_configured: boolean;
   roe_enabled: boolean;
   findings_confirmed: number;
-  active_task?: Partial<Task>;
+  active_task?: Omit<Partial<Task>, "last_activity"> & {
+    engine_paused?: boolean;
+    llm_in_flight?: number;
+    last_activity?: number;
+  };
 }
 
 // ---- Intercept Rules ----

@@ -272,3 +272,31 @@ func TestCompanyScopeSystemFailureIsHTTP500(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAssetTaskScopeRejectsInvalidTask(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	task, err := pg.CreateTask("asset scope", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.DeleteTask(task.ID)
+	s := &Server{m: &Manager{pg: pg}}
+	for _, handler := range []http.HandlerFunc{s.listAssets, s.assetCounts} {
+		for _, suffix := range []string{"", "&dsl=domain%3D%22fixture.example%22"} {
+			for _, q := range []string{"task_id=", "task_id=0", "task_id=-1", "task_id=abc", "task_id=9223372036854775808", "task_id=9223372036854775807", "task_id=1&task_id=2", "task_id=%ZZ", "task_id=" + i64s(task.ID) + "&company_id=1"} {
+				w := httptest.NewRecorder()
+				handler(w, httptest.NewRequest(http.MethodGet, "/api/assets?"+q+suffix, nil))
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("scope %q status=%d", q, w.Code)
+				}
+			}
+		}
+		for _, q := range []string{"", "?task_id=" + i64s(task.ID)} {
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest(http.MethodGet, "/api/assets"+q, nil))
+			if w.Code != http.StatusOK {
+				t.Fatal(q, w.Code)
+			}
+		}
+	}
+}

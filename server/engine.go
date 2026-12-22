@@ -679,6 +679,12 @@ func (e *Engine) closeRunnerTask(taskID int64) {
 }
 
 func (e *Engine) closeRunnerTaskWithCause(taskID int64, cause string) {
+	if e.m != nil && cause != runner.TaskDestructionCauseDeleted {
+		if task, ok := e.m.Task(strconv.FormatInt(taskID, 10)); ok {
+			e.releaseTerminalRunner(task, taskID, cause)
+			return
+		}
+	}
 	if taskID > 0 && e.runnerTaskClose != nil {
 		if err := e.runnerTaskClose(taskID, cause); err != nil {
 			log.Printf("[runner] 释放任务 %d 的执行环境失败: %v", taskID, err)

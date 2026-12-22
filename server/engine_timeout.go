@@ -10,7 +10,6 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/runner"
 )
 
 // 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
@@ -19,9 +18,10 @@ import (
 //   ④ 等在跑 worker drain(受 grace) → ⑤ 终局一轮 planner 判定 → ⑥ 定终态(带守卫)
 
 const (
-	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
-	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
-	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
+	finalPlannerReadyTimeout = 30 * time.Second
+	settleDrainGrace         = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
+	deadlinePollInterval     = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
+	deadlineMaxSleep         = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
 )
 
 // ---------- settling 状态 ----------
@@ -223,29 +223,60 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
 	met := e.runFinalPlannerRound(ctx, t)
-	if !e.beginTaskOperation(t.ID) {
-		return
-	}
-	defer e.decInflight(t.ID)
+	e.persistDeadline(ctx, t, met, e.m.finishAtDeadline)
+}
 
-	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
-	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
-	status, won, err := e.m.finishAtDeadline(t.ID, met)
-	switch {
-	case err != nil:
-		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
-	case won:
-		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
-		if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
-			cause := runner.TaskDestructionCauseTimeout
-			if status == "done" {
-				cause = runner.TaskDestructionCauseCompleted
-			}
-			e.closeRunnerTaskWithCause(taskID, cause)
+// Retry only the guarded write. Holding an inflight slot during backoff
+// would prevent stop/delete from draining the task.
+func (e *Engine) persistDeadline(ctx context.Context, t *Task, met bool, finish func(string, bool) (string, bool, error)) {
+	delay := 250 * time.Millisecond
+	for ctx.Err() == nil && e.isSettling(t.ID) {
+		if !e.beginTaskOperation(t.ID) {
+			return
 		}
-	default:
-		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
+		status, won, err := finish(t.ID, met)
+		if err == nil && !won && !isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			// A lost commit acknowledgement can leave the live handle stale.
+			status, won, err = e.m.reconcileDeadline(t)
+		}
+		if err == nil && won {
+			log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+			if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
+				e.closeRunnerTaskWithCause(taskID, terminalRunnerCause(status))
+			}
+		}
+		e.decInflight(t.ID)
+		if err == nil {
+			return
+		}
+		log.Printf("[deadline] task %s 落终态失败，%s 后重试: %v", t.ID, delay, err)
+		if sleepCtx(ctx, delay) {
+			return
+		}
+		delay = min(2*delay, 10*time.Second)
 	}
+}
+
+func (m *Manager) reconcileDeadline(t *Task) (string, bool, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		return "", false, err
+	}
+	row, err := m.pg.GetTask(id)
+	if err != nil || row == nil || !db.IsTerminal(row.Status) || db.IsTaskStopState(row.Status) {
+		return "", false, err
+	}
+	changed := false
+	t.updateLifecycle(func(state *taskLifecycleState) {
+		if !db.IsTerminal(state.Status) && !db.IsTaskStopState(state.Status) {
+			state.Status = row.Status
+			state.CompletedAt = unixOrZero(row.CompletedAt)
+			changed = true
+		}
+	})
+	return row.Status, changed, nil
 }
 
 // A submission can win the task lock after final planning but before done.
@@ -262,8 +293,12 @@ func (m *Manager) finishAtDeadline(id string, met bool) (string, bool, error) {
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
-// LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
-func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
+// LLM to be ready without letting an unavailable provider stall settlement.
+func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) bool {
+	return e.runFinalPlannerRoundWithin(ctx, t, finalPlannerReadyTimeout)
+}
+
+func (e *Engine) runFinalPlannerRoundWithin(ctx context.Context, t *Task, readyTimeout time.Duration) (met bool) {
 	window := t.windowSnapshot()
 	if e.IsDeleting(t.ID) || !window.allowed(time.Now()) {
 		return false
@@ -276,12 +311,14 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	if ctx.Err() != nil {
 		return false
 	}
+	readyCtx, stopWaiting := context.WithTimeout(ctx, readyTimeout)
+	defer stopWaiting()
 	planner, _ := e.snapshotFor(t)
 	for planner == nil {
-		if sleepCtx(ctx, deadlinePollInterval) {
+		if sleepCtx(readyCtx, deadlinePollInterval) {
 			return false
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if status := e.m.TaskStatus(t.ID); isTerminalStatus(status) || db.IsTaskStopState(status) {
 			return false
 		}
 		if e.IsDeleting(t.ID) {

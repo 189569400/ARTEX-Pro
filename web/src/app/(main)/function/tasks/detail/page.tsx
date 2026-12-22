@@ -219,7 +219,8 @@ function TaskDetailInner() {
   const id = searchParams.get("id") ?? "";
   const requestedTab = searchParams.get("tab");
   const [task, setTask] = React.useState<Task | null>(null);
-  const [paused, setPaused] = React.useState(false);
+  const queued = task?.status === "queued" || task?.queued === true;
+  const paused = !queued && task?.status === "paused";
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState(() =>
     requestedTab && TABS.some((candidate) => candidate.value === requestedTab) ? requestedTab : "sessions",
@@ -275,24 +276,13 @@ function TaskDetailInner() {
     if (taskLoadInFlight.current?.id === id) return;
     const request = { id };
     taskLoadInFlight.current = request;
-    return Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== request) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        const waitingForScheduledStart = base.status === "created" && base.run_window_status === "scheduled";
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = waitingForScheduledStart ? false : at.paused;
-        }
-        setTask(base);
-        setPaused(waitingForScheduledStart ? false : (at?.paused ?? base.paused ?? false));
+    return api
+      .task(id)
+      .then((current) => {
+        if (taskLoadInFlight.current === request) setTask(current);
       })
       .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
+        if (taskLoadInFlight.current === request) setTask((current) => (current?.id === id ? current : null));
       })
       .finally(() => {
         if (taskLoadInFlight.current === request) {
@@ -324,7 +314,6 @@ function TaskDetailInner() {
           }
         : current,
     );
-    setPaused(updated.paused ?? false);
     // An earlier poll may still carry the old window revision.
     taskLoadInFlight.current = null;
     void load();
@@ -336,14 +325,15 @@ function TaskDetailInner() {
     const next = pauseUnconfirmed || !paused;
     setControlling(true);
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
-      setPaused(next);
-      if (!next) {
-        setTask((current) =>
-          current?.id === id ? { ...current, runner_paused: false, runner_released: false } : current,
-        );
-      }
-      toast.success(next ? "已暂停探索" : "已恢复探索");
+      const result = await api.controlTask(id, next ? "pause" : "resume");
+      setTask((current) => {
+        if (current?.id !== id) return current;
+        const updated = { ...current, status: result.status, paused: result.paused, queued: result.queued };
+        if (next || result.queued) return updated;
+        return { ...updated, runner_paused: false, runner_released: false };
+      });
+      if (result.queued) toast.success("任务已进入队列");
+      else toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error(`操作失败：${(e as Error).message}`);
     } finally {
@@ -369,7 +359,6 @@ function TaskDetailInner() {
     setStopping(true);
     try {
       const result = await api.controlTask(id, "stop");
-      setPaused(false);
       setTask((current) =>
         current?.id === id
           ? {
@@ -396,7 +385,7 @@ function TaskDetailInner() {
   }
 
   async function archiveTask() {
-    if (!task || archiving) return;
+    if (!task || !canArchive || archiving) return;
     setArchiving(true);
     try {
       await api.archiveTask(task.id);
@@ -428,19 +417,16 @@ function TaskDetailInner() {
   const stoppingStatus = task.status === "stopping";
   const pauseUnconfirmed = task.status === "sandbox_lifecycle_error";
   const canResume = paused && !pauseUnconfirmed;
-  const archiveLifecycleEligible = terminal || canResume || task.status === "paused";
+  const archiveLifecycleEligible = !queued && (terminal || canResume);
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
-  let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
+  let archiveDisabledReason = queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
   if (archiveLifecycleEligible && task.archive_blocked_by_task_id) {
     archiveDisabledReason = `任务被未归档任务 #${task.archive_blocked_by_task_id} 直接继承，请先归档依赖任务`;
   }
-  const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
-  let statusDomain: "task" | "engine" = terminal || stoppingStatus ? "task" : "engine";
-  let statusValue: string = terminal || stoppingStatus ? task.status : engineMode;
-  if ((pauseUnconfirmed || task.sandbox_lifecycle_error) && !terminal && !stoppingStatus) {
-    statusDomain = "task";
-    statusValue = "sandbox_lifecycle_error";
-  }
+  const statusError = (pauseUnconfirmed || task.sandbox_lifecycle_error) && !terminal && !stoppingStatus;
+  let statusValue = task.status;
+  if (statusError) statusValue = "sandbox_lifecycle_error";
+  else if (queued && !terminal && !stoppingStatus) statusValue = "queued";
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
   let controlLabel = "暂停";
@@ -516,7 +502,7 @@ function TaskDetailInner() {
                   (pauseUnconfirmed ? "暂停状态与沙箱冻结状态不一致，请重试暂停或停止任务" : undefined)
                 }
               >
-                <StatusBadge domain={statusDomain} value={statusValue} dot className="h-6" />
+                <StatusBadge domain="task" value={statusValue} dot className="h-6" />
               </span>
             )}
             {task.runner_released && (

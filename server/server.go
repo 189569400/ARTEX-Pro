@@ -339,7 +339,7 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 			if err := revoker.RevokeTask(ctx, taskID); err != nil {
 				return fmt.Errorf("撤销任务能力失败: %w", err)
 			}
-			if cause == runner.TaskDestructionCauseHoneypotDetected {
+			if cause == runner.TaskDestructionCauseHoneypotDetected || cause == runner.TaskDestructionCauseCompleted || cause == runner.TaskDestructionCauseTimeout || cause == runner.TaskDestructionCauseClosed {
 				return errors.New("已撤销任务能力，执行环境释放未确认")
 			}
 			return nil
@@ -460,6 +460,9 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	if m.pg != nil && (hasCloserWithCause || hasCloser) {
+		s.goBackground(s.terminalRunnerReleaseLoop)
+	}
 	if m.pg != nil {
 		s.goBackground(s.resumeInterruptedTargetHoneypotLLMAssessments)
 	}
@@ -1364,31 +1367,28 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["llm_configured"] = s.engine.ReadyFor(t)
 
-	st, _ := t.Store.Stats()
-	out["exploration"] = st
-
-	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
+	if st, err := t.Store.Stats(); err != nil {
+		log.Printf("[stats] exploration task=%s: %v", t.ID, err)
+		out["exploration"] = nil
+	} else {
+		out["exploration"] = st
 	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	var metric db.TaskListMetrics
+	if err == nil {
+		metric, err = s.m.pg.TaskListMetricsForTask(id)
 	}
+	if err != nil {
+		log.Printf("[stats] metrics task=%s: %v", t.ID, err)
+	}
+	lifecycle := t.lifecycleSnapshot()
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
-	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
+	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused && !lifecycle.Queued && !lifecycle.Paused && !db.IsTerminal(lifecycle.Status) && !db.IsTaskStopState(lifecycle.Status)
 	// A live event-driven engine with no work is healthy idle. Only a persisted
 	// running intent without any corresponding LLM call can be considered stalled.
-	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
+	stalled := err == nil && running && activeCalls == 0 && metric.RunningIntents > 0 && last > 0 && time.Now().Unix()-last > 120
 
 	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
 	engineMode := "idle"
@@ -1402,18 +1402,20 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["engine_mode"] = engineMode
 
-	out["active_task"] = map[string]any{
+	active := map[string]any{
 		"id": t.ID, "description": t.Description, "goal": t.Goal,
-		"running":       running,
-		"paused":        paused,
-		"engine_mode":   engineMode,
-		"in_flight":     inFlight,
-		"llm_in_flight": activeCalls,
-		"last_activity": last,
-		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
+		"running": running, "paused": lifecycle.Paused, "queued": lifecycle.Queued,
+		"engine_paused": paused, "engine_mode": engineMode,
+		"llm_in_flight": activeCalls, "last_activity": last,
+		"metrics_unavailable": err != nil,
 	}
+	if err == nil {
+		active["in_flight"] = metric.RunningIntents
+		active["goals_total"] = metric.Goals.Total
+		active["goals_met"] = metric.Goals.Met
+		active["stalled"] = stalled
+	}
+	out["active_task"] = active
 	writeJSON(w, 200, out)
 }
 
@@ -1424,15 +1426,25 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	list := s.m.List()
 	metrics, metricsErr := s.m.PG().TaskListMetricsAll()
+	if metricsErr != nil {
+		log.Printf("[tasks] list metrics: %v", metricsErr)
+	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	runnerStates, runnerErr := s.m.PG().TaskSandboxRunnerReleases(r.Context(), 0)
+	if runnerErr != nil {
+		log.Printf("[tasks] list runner releases: %v", runnerErr)
+		runnerStates = map[int64]bool{}
+	}
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		s.applyTaskRunnerLifecycle(&dto, t, time.Now())
+		s.applyTaskRunnerSnapshot(&dto, t, time.Now(), runnerStates)
 		s.fillWindowDrainState(&dto, t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric, hasMetrics := metrics[t.ExpID]
-		if metricsErr == nil && hasMetrics {
+		dto.MetricsUnavailable = metricsErr != nil || !hasMetrics
+		dto.TokenUsageUnavailable = dto.MetricsUnavailable
+		if !dto.MetricsUnavailable {
 			setPausedTaskReportStatus(&dto, metric.IncompleteFindingReports)
 		}
 		s.applyTaskMetrics(&dto, metric)
@@ -2307,12 +2319,14 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[tasks] metrics task=%s: %v", t.ID, metricsErr)
 			usage, usageErr := pg.TaskLLMTokenUsage(t.ID)
 			if usageErr != nil {
+				dto.TokenUsageUnavailable = true
 				log.Printf("[tasks] token usage task=%s: %v", t.ID, usageErr)
 			} else {
 				metric.Tokens = usage
 			}
 		}
 	}
+	dto.MetricsUnavailable = metricsErr != nil || pg == nil
 	s.applyTaskMetrics(&dto, metric)
 	s.fillWindowDrainState(&dto, t)
 	if metricsErr == nil {

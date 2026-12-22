@@ -145,6 +145,41 @@ func (d *DB) UpsertTaskSandboxMetrics(metrics []TaskSandboxMetricInput) error {
 	return nil
 }
 
+const runnerReleasedSQL = `CASE
+			WHEN state.task_id IS NULL THEN COALESCE(metric.destroyed_at IS NOT NULL, FALSE)
+			WHEN metric.task_id IS NULL THEN state.runner_released
+			WHEN state.updated_at >= COALESCE(metric.destroyed_at, metric.sandbox_created_at) THEN state.runner_released
+			ELSE metric.destroyed_at IS NOT NULL
+		END`
+
+// TaskSandboxRunnerReleases returns only tasks with durable Runner evidence.
+// A missing key differs from a failed release even after a configuration change.
+// A zero taskID loads one snapshot for the list or the recovery loop.
+func (d *DB) TaskSandboxRunnerReleases(ctx context.Context, taskID int64) (map[int64]bool, error) {
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
+	rows, err := d.QueryContext(ctx, `SELECT t.id,`+runnerReleasedSQL+`
+FROM tasks t LEFT JOIN task_sandbox_runner_state state ON state.task_id=t.id
+LEFT JOIN task_sandbox_metrics metric ON metric.task_id=t.id
+WHERE (t.id=$1 OR ($1=0 AND t.deleted_at IS NULL AND t.archived_at IS NULL))
+AND (state.task_id IS NOT NULL OR metric.task_id IS NOT NULL)`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		var released bool
+		if err := rows.Scan(&id, &released); err != nil {
+			return nil, err
+		}
+		out[id] = released
+	}
+	return out, rows.Err()
+}
+
 // TaskSandboxRunnerReleased reads durable state because the Supervisor keeps live Runner state in memory.
 func (d *DB) TaskSandboxRunnerReleased(taskID int64) (bool, error) {
 	if d == nil || d.DB == nil {
@@ -153,21 +188,11 @@ func (d *DB) TaskSandboxRunnerReleased(taskID int64) (bool, error) {
 	if taskID <= 0 {
 		return false, fmt.Errorf("task id must be positive")
 	}
-	var released bool
-	err := d.QueryRow(`
-		SELECT CASE
-			WHEN state.task_id IS NULL THEN COALESCE(metric.destroyed_at IS NOT NULL, FALSE)
-			WHEN metric.task_id IS NULL THEN state.runner_released
-			WHEN state.updated_at >= COALESCE(metric.destroyed_at, metric.sandbox_created_at) THEN state.runner_released
-			ELSE metric.destroyed_at IS NOT NULL
-		END
-		FROM (SELECT $1::BIGINT AS task_id) requested
-		LEFT JOIN task_sandbox_runner_state state ON state.task_id=requested.task_id
-		LEFT JOIN task_sandbox_metrics metric ON metric.task_id=requested.task_id`, taskID).Scan(&released)
+	states, err := d.TaskSandboxRunnerReleases(context.Background(), taskID)
 	if err != nil {
 		return false, fmt.Errorf("query task sandbox lifecycle: %w", err)
 	}
-	return released, nil
+	return states[taskID], nil
 }
 
 // SetTaskSandboxRunnerReleased persists operator controls because Runner state is lost when Supervisor restarts.

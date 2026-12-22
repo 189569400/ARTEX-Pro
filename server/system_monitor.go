@@ -118,13 +118,24 @@ func (s *Server) getSystemMonitor(w http.ResponseWriter, _ *http.Request) {
 			sample.ObservedAt = disk.observedAt
 		}
 	}
-	if !s.antiHoneypotRunnerAvailable() {
-		count := 0
-		sample.SandboxCount = &count
-	} else if snapshot := s.taskRunnerSnapshotAt(now); snapshot != nil {
-		count := len(snapshot.active)
-		sample.SandboxCount = &count
+	snapshot := s.taskRunners.Load()
+	complete := snapshot != nil && taskRunnerEvidenceFresh(snapshot.metrics.CollectedAt, now)
+	count := 0
+	if complete {
+		count = len(snapshot.active)
 		sample.MemoryUsedBytes = snapshot.metrics.DeploymentMemoryBytes
+	}
+	// Partial samples can prove individual containers are live, but cannot
+	// confirm release or extend the lifetime of missing observations.
+	if snapshot != nil {
+		for id, seen := range snapshot.partialLive {
+			if (!complete || snapshot.active[id] == nil) && taskRunnerEvidenceFresh(seen, now) {
+				count++
+			}
+		}
+	}
+	if complete || count > 0 || !s.antiHoneypotRunnerAvailable() {
+		sample.SandboxCount = &count
 	}
 	writeJSON(w, http.StatusOK, sample)
 }

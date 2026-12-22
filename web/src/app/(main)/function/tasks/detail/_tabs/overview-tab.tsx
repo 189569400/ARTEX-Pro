@@ -1837,24 +1837,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       try {
         const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
           api.task(taskId),
-          api.stats(taskId),
+          api.stats(taskId).catch(() => null),
           api.intents(taskId),
           api.findings(taskId),
         ]);
         if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResp,
-        );
+        setTask(taskResp);
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
@@ -1908,10 +1896,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
+  const runningCount = task?.metrics_unavailable ? "不可用" : (task?.in_flight ?? "—");
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   const tokenLimit = task?.id === taskId ? (task.token_limit ?? 0) : 0;
   const usageUnconfirmed = task?.paused === true && task.token_pause_kind === "token_usage_unavailable";
-  const usedTokens = task?.tokens ? task.tokens.input_tokens + task.tokens.output_tokens : null;
+  const usedTokens = task?.tokens && !task.token_usage_unavailable ? task.tokens.input_tokens + task.tokens.output_tokens : null;
   let tokenUsageLabel = "用量待确认";
   let tokenLimitMessage: string | null = null;
   if (usedTokens !== null) {
@@ -2611,20 +2600,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">运行中 Worker</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
+            <div className="mt-1 text-lg font-semibold tabular-nums">{runningCount}</div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">最近活动</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity_unix ? new Date(task.last_activity_unix * 1000).toLocaleTimeString("zh-CN") : "—"}
             </div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              目标 {task?.metrics_unavailable ? "不可用" : `${task?.goals_met ?? "—"}/${task?.goals_total ?? "—"}`}
             </div>
-            <Progress value={goalsPct} className="mt-2" />
+            {!task?.metrics_unavailable && <Progress value={goalsPct} className="mt-2" />}
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
@@ -2669,7 +2658,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">确认漏洞</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-blue-600">{runningCount}</div>
               <div className="text-xs text-muted-foreground">执行中</div>
             </div>
             <div>

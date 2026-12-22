@@ -62,10 +62,22 @@ func TestSystemMonitorSeparatesWorkspaceAndHostSamples(t *testing.T) {
 		sample.MemoryUsedBytes == nil || *sample.MemoryUsedBytes != used || sample.SandboxCount == nil || *sample.SandboxCount != 1 {
 		t.Fatalf("missing host stats obscured workspace usage: %+v", sample)
 	}
+	partial := time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: partial, ActiveRunners: 3,
+		Tasks: []runner.SandboxTaskMetric{{TaskID: 42}, {TaskID: 43}}}, partial)
+	if sample := read(); sample.SandboxCount == nil || *sample.SandboxCount != 2 || !s.taskRunnerExists(43, time.Now()) {
+		t.Fatal("monitor count must match distinct observed task containers")
+	}
 	stale := now.Add(-time.Minute)
 	s.taskRunners.Store(nil)
 	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: stale, DeploymentMemoryBytes: &used}, stale)
-	if sample := read(); sample.MemoryUsedBytes != nil || sample.WorkspaceUsedBytes == nil {
+	if sample := read(); sample.MemoryUsedBytes != nil || sample.WorkspaceUsedBytes == nil || sample.SandboxCount != nil {
 		t.Fatalf("expired Runner metrics leaked or obscured workspace usage: %+v", sample)
+	}
+	partial = time.Now()
+	s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: partial, ActiveRunners: 2,
+		Tasks: []runner.SandboxTaskMetric{{TaskID: 43}}}, partial)
+	if sample := read(); sample.SandboxCount == nil || *sample.SandboxCount != 1 || sample.MemoryUsedBytes != nil {
+		t.Fatal("stale full sample must not obscure newer container evidence")
 	}
 }

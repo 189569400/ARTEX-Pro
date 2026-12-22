@@ -982,3 +982,84 @@ func TestStopTaskControlCancelsScopedRunAndReleasesRunner(t *testing.T) {
 		t.Fatalf("未使用沙箱的任务应直接停止：result=%+v err=%v", result, err)
 	}
 }
+
+func TestTerminalRunnerRetryAndVisibility(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, status := range []string{"done", "failed", "timeout"} {
+		t.Run(status, func(t *testing.T) {
+			fake := &taskRunnerLifecycleFake{err: errors.New("supervisor unavailable")}
+			s := &Server{ctx: t.Context(), m: m, engine: NewEngine(m), workerCommandRunner: &dedicatedTaskRunnerLifecycleFake{fake}}
+			task, err := m.CreateTask("terminal runner", "fixture", nil, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+			id, err := parseTaskID(task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.SetTaskStatus(task.ID, status); err != nil {
+				t.Fatal(err)
+			}
+			s.engine.SetRunnerTaskCloserWithCause(func(id int64, cause string) error { return s.closeTaskRunner(t.Context(), id, cause) })
+			if err := m.pg.SetTaskSandboxRunnerReleased(id, true); err != nil {
+				t.Fatal(err)
+			}
+			s.engine.closeRunnerTaskWithCause(id, terminalRunnerCause(status))
+			if released, err := m.pg.TaskSandboxRunnerReleased(id); err != nil || released {
+				t.Fatal(released, err)
+			}
+			now := time.Now()
+			dto := TaskDTO{Status: status}
+			s.applyTaskRunnerLifecycle(&dto, task, now)
+			if !dto.RunnerReleasePending || dto.RunnerExists || dto.Status != status {
+				t.Fatalf("unavailable: %+v", dto)
+			}
+			restarted := &Server{m: m}
+			legacy := &Task{ID: task.ID}
+			persisted := TaskDTO{Status: status}
+			restarted.applyTaskRunnerLifecycle(&persisted, legacy, now)
+			if !persisted.RunnerReleasePending || persisted.RunnerExists {
+				t.Fatalf("lost pending state without supervisor: %+v", persisted)
+			}
+			states, err := m.pg.TaskSandboxRunnerReleases(t.Context(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listed := TaskDTO{Status: status}
+			restarted.applyTaskRunnerSnapshot(&listed, legacy, now, states)
+			if !listed.RunnerReleasePending || listed.RunnerExists {
+				t.Fatalf("list missed failed release: %+v", listed)
+			}
+			s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now, ActiveRunners: 1, Tasks: []runner.SandboxTaskMetric{{TaskID: id}}}, now)
+			s.applyTaskRunnerLifecycle(&dto, task, now)
+			if !dto.RunnerReleasePending || !dto.RunnerExists || !dto.RunnerActive || dto.Status != status {
+				t.Fatalf("live: %+v", dto)
+			}
+			fake.err = nil
+			fake.closedTaskID = 0
+			s.retryTerminalRunnerReleases()
+			if released, err := m.pg.TaskSandboxRunnerReleased(id); err != nil || !released || fake.closedTaskID != id {
+				t.Fatal(released, err, fake.closedTaskID)
+			}
+			now = now.Add(time.Second)
+			s.observeTaskRunners(runner.SandboxMetrics{CollectedAt: now}, now)
+			s.applyTaskRunnerLifecycle(&dto, task, now)
+			if dto.RunnerExists || dto.RunnerReleasePending || !dto.RunnerReleased {
+				t.Fatalf("released: %+v", dto)
+			}
+			fake.closedTaskID = 0
+			if err := m.SetTaskStatus(task.ID, "running"); err != nil {
+				t.Fatal(err)
+			}
+			s.engine.releaseTerminalRunner(task, id, terminalRunnerCause(status))
+			if fake.closedTaskID != 0 {
+				t.Fatal("closed revived task")
+			}
+		})
+	}
+}

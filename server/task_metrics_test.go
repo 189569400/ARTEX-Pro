@@ -145,3 +145,87 @@ func TestTaskDetailMatchesListMetricsPostgresIntegration(t *testing.T) {
 		t.Error("未产生指标的关联任务不应继承来源任务的统计值")
 	}
 }
+
+func TestTaskMetricsUnboundedAndUnavailable(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	if err := pg.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	row, err := pg.CreateTask("aggregate", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.DeleteTaskCascade(row.ID, false, true)
+	task := taskFromPG(row, pg.Exploration(row.ExplorationID), nil)
+	m := &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}
+	s := newAdmissionTestServer(t, m, nil)
+	defer s.Close()
+	if _, err = pg.Exec(`INSERT INTO exploration_nodes(exploration_id,kind,state)
+SELECT $1::bigint,'intent','running' FROM generate_series(1,100001)
+UNION ALL SELECT $1::bigint,'goal','met' FROM generate_series(1,10001)`, task.ExpID); err != nil {
+		t.Fatal(err)
+	}
+	get := func(handler http.HandlerFunc, v any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/?task="+task.ID, nil)
+		req.SetPathValue("id", task.ID)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), v) != nil {
+			t.Fatalf("HTTP %d", rec.Code)
+		}
+	}
+	check := func(unavailable bool) {
+		t.Helper()
+		var list struct {
+			Tasks []TaskDTO `json:"tasks"`
+		}
+		var detail TaskDTO
+		var stats struct {
+			Active map[string]any `json:"active_task"`
+		}
+		get(s.listTasks, &list)
+		get(s.getTask, &detail)
+		get(s.stats, &stats)
+		if len(list.Tasks) != 1 {
+			t.Fatal("missing task")
+		}
+		for _, v := range []TaskDTO{list.Tasks[0], detail} {
+			if v.MetricsUnavailable != unavailable {
+				t.Fatal("wrong availability")
+			}
+			if !unavailable && (v.InFlight != 100001 || v.GoalsMet != 10001 || v.GoalsTotal != 10001) {
+				t.Fatal("truncated task counts")
+			}
+		}
+		a := stats.Active
+		if a["metrics_unavailable"] != unavailable || a["llm_in_flight"] == nil {
+			t.Fatal("lost heartbeat")
+		}
+		if unavailable {
+			if a["in_flight"] != nil || a["goals_total"] != nil || a["goals_met"] != nil || a["stalled"] != nil || detail.TokenUsageUnavailable {
+				t.Fatal("missing metrics reported as zero or lost token fallback")
+			}
+		} else if a["in_flight"] != float64(100001) || a["goals_total"] != float64(10001) || a["goals_met"] != float64(10001) {
+			t.Fatal("truncated stats")
+		}
+	}
+	check(false)
+	// Shadow only this connection's activity table, leaving the token ledger
+	// and task reads operational while the aggregate SQL fails.
+	// Discard prepared statements that already resolve activity to public.
+	pg.SetMaxIdleConns(0)
+	pg.SetMaxOpenConns(1)
+	pg.SetMaxIdleConns(1)
+	defer pg.SetMaxIdleConns(0)
+	if _, err = pg.Exec(`CREATE TEMP VIEW activity AS SELECT true AS created_at, 1::bigint AS exploration_id`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pg.Exec(`SET search_path TO pg_temp,public`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pg.TaskListMetricsForTask(row.ID); err == nil {
+		t.Fatal("expected aggregate query to fail on shadow relation")
+	}
+	check(true)
+}

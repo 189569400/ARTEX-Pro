@@ -29,6 +29,9 @@ import (
 // sharing the process-wide asset store. ID is the PG task id as a string; ExpID
 // is the exploration the task owns.
 type Task struct {
+	// A delayed terminal cleanup must finish before admission can revive this task.
+	runnerReleaseMu sync.Mutex
+
 	ID           string `json:"id"`
 	WorkspaceKey string `json:"-"`
 	ExpID        int64  `json:"exploration_id"`

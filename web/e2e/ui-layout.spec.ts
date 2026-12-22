@@ -228,6 +228,31 @@ test("sandbox filter respects explicit absence and release over older runner fla
   await expect(page.getByRole("row").filter({ hasText: "旧版冻结记录" })).toContainText("沙箱已冻结");
 });
 
+test("task list distinguishes unavailable aggregates from zero counts", async ({ page }) => {
+  const tasks = [{ ...task, metrics_unavailable: true, token_usage_unavailable: true }];
+  await page.route("**/api/tasks", (route) => route.fulfill({ json: { tasks, active: task.id } }));
+  await page.goto("/function/tasks");
+  const row = page.getByRole("row").filter({ hasText: task.name });
+  await expect(row.getByText("不可用", { exact: true })).toHaveCount(4);
+});
+
+test("sandbox filter distinguishes live terminal containers from unconfirmed release", async ({ page }) => {
+  await page.setViewportSize({ width: 1512, height: 900 });
+  const tasks = [
+    { ...task, name: "仍有容器", status: "done", runner_exists: true, runner_release_pending: true },
+    { ...task, id: "72", name: "采样不可用", status: "timeout", runner_exists: false, runner_release_pending: true },
+    { ...task, id: "71", name: "已回收", status: "failed", runner_exists: false, runner_released: true },
+  ];
+  await page.route("**/api/tasks", (route) => route.fulfill({ json: { tasks, active: task.id } }));
+  await page.route("**/api/system-monitor", (route) => route.fulfill({ json: { sandbox_count: 1 } }));
+  await page.goto("/function/tasks");
+  await expect(page.getByRole("group", { name: "系统监控" })).toContainText("沙箱 1");
+  await expect(page.getByRole("row").filter({ hasText: "采样不可用" })).toContainText("释放待确认");
+  await page.getByRole("button", { name: "占用沙箱", exact: true }).click();
+  await expect(page.getByText("1/3 条", { exact: true })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: "仍有容器" })).toContainText("沙箱待释放");
+});
+
 test("sandbox filter finds a retained container across pages and follows release", async ({ page }) => {
   const others = Array.from({ length: 20 }, (_, i) => ({ ...task, id: String(i + 2), name: `任务 ${i + 2}` }));
   let released = false;
@@ -536,3 +561,51 @@ test("task operation controls remain within the sticky action column", async ({ 
   }
   expect(pageErrors).toEqual([]);
 });
+
+for (const reason of ["capacity", "no-llm", "resume"]) {
+  test(`queued detail respects admission state after ${reason}`, async ({ page }) => {
+    let queued = reason !== "resume";
+    await page.route("**/api/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      let json: unknown = {};
+      if (path === "/api/tasks/73/control") {
+        expect(route.request().postDataJSON()).toEqual({ action: "resume" });
+        queued = true;
+      }
+      if (path === "/api/tasks/73" || path === "/api/tasks/73/control") {
+        json = {
+          ...task,
+          status: queued ? "queued" : "paused",
+          paused: !queued,
+          queued,
+          goals_total: 10001,
+          goals_met: 10001,
+          in_flight: 100001,
+        };
+      }
+      if (path === "/api/stats") {
+        json = {
+          engine_mode: "paused",
+          llm_configured: reason !== "no-llm",
+          active_task: { id: task.id, paused: true, goals_total: 1, goals_met: 0, in_flight: 0 },
+        };
+      }
+      if (path === "/api/conversations") json = { conversations: [] };
+      if (path === "/api/llm/profiles") json = { profiles: [] };
+      if (path === "/api/tasks/73/scope") json = { scope: [] };
+      if (path === "/api/llm/records/by-model") json = { models: [] };
+      if (path === "/api/tasks/73/security-events") json = { events: [], total: 0 };
+      if (path.startsWith("/api/exploration/")) json = [];
+      await route.fulfill({ json });
+    });
+    await page.goto("/function/tasks/detail?id=73&tab=overview");
+    const resume = page.getByRole("button", { name: "恢复", exact: true });
+    if (!queued) await resume.click();
+    await expect(page.getByRole("status", { name: "任务与沙箱状态" })).toContainText("排队中");
+    await expect(resume).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "暂停", exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "排队中的任务必须先暂停" })).toBeDisabled();
+    await expect(page.getByText("目标 10001/10001", { exact: true })).toBeVisible();
+    await expect(page.getByText("100001", { exact: true }).first()).toBeVisible();
+  });
+}

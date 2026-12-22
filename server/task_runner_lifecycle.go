@@ -157,6 +157,10 @@ func stoppedTaskStatus(status string, requiresSandbox bool, released, runnerExis
 }
 
 func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Time) {
+	s.applyTaskRunnerSnapshot(dto, task, now, nil)
+}
+
+func (s *Server) applyTaskRunnerSnapshot(dto *TaskDTO, task *Task, now time.Time, states map[int64]bool) {
 	if s == nil || dto == nil || task == nil {
 		return
 	}
@@ -169,16 +173,18 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 	runnerExists := metric != nil
 	requiresSandbox := taskRunnerReleaseExpected(task, s.workerCommandRunner)
 	if dto.Status == "paused" || dto.Status == "sandbox_lifecycle_error" ||
-		dto.Status == "stopping" || (dto.Status == "stopped" && (requiresSandbox || runnerExists)) {
-		if s.m != nil {
-			if pg := s.m.PG(); pg != nil {
-				released, queryErr := pg.TaskSandboxRunnerReleased(taskID)
-				if queryErr != nil {
-					log.Printf("[tasks] runner lifecycle task=%s: %v", task.ID, queryErr)
-				} else {
-					dto.RunnerReleased = released
-				}
+		dto.Status == "stopping" || isTerminalStatus(dto.Status) {
+		if states == nil && s.m != nil && s.m.PG() != nil {
+			var queryErr error
+			states, queryErr = s.m.PG().TaskSandboxRunnerReleases(context.Background(), taskID)
+			if queryErr != nil {
+				log.Printf("[tasks] runner lifecycle task=%s: %v", task.ID, queryErr)
 			}
+		}
+		released, tracked := states[taskID]
+		dto.RunnerReleased = released
+		if !db.IsTaskStopState(dto.Status) {
+			requiresSandbox = requiresSandbox || tracked
 		}
 	}
 	if runnerExists {
@@ -186,7 +192,8 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 		dto.RunnerReleased = false
 	}
 	dto.Status = stoppedTaskStatus(dto.Status, requiresSandbox, dto.RunnerReleased, runnerExists)
-	dto.RunnerExists = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && runnerExists
+	dto.RunnerExists = runnerExists
+	dto.RunnerReleasePending = isTerminalStatus(dto.Status) && (runnerExists || (requiresSandbox && !dto.RunnerReleased))
 	frozen := taskRunnerFrozen(metric)
 	// 生成任务状态和补全 DTO 之间可能收到更新的容器状态。
 	if dto.Status == "paused" && runnerExists && !frozen {
@@ -194,6 +201,92 @@ func (s *Server) applyTaskRunnerLifecycle(dto *TaskDTO, task *Task, now time.Tim
 	}
 	dto.RunnerActive = metric != nil && !metric.PauseUnconfirmed && taskRunnerUnfrozen(dto.RunnerExists, frozen)
 	dto.RunnerPaused = taskRunnerPaused(dto.Status, dto.RunnerExists, frozen, dto.SandboxError)
+}
+
+func terminalRunnerCause(status string) string {
+	switch status {
+	case "done":
+		return runner.TaskDestructionCauseCompleted
+	case "timeout":
+		return runner.TaskDestructionCauseTimeout
+	default:
+		return runner.TaskDestructionCauseClosed
+	}
+}
+
+func (e *Engine) releaseTerminalRunner(t *Task, id int64, cause string) {
+	t.runnerReleaseMu.Lock()
+	defer t.runnerReleaseMu.Unlock()
+	status := t.lifecycleSnapshot().Status
+	if !db.IsTerminal(status) || db.IsTaskStopState(status) || e.IsDeleting(t.ID) || terminalRunnerCause(status) != cause {
+		return
+	}
+	if e.runnerTaskClose == nil && !t.AntiHoneypotEnabled {
+		return
+	}
+	var releaseErr error
+	if e.runnerTaskClose == nil {
+		releaseErr = errors.New("Sandbox Supervisor 不可用")
+	} else {
+		releaseErr = e.runnerTaskClose(id, cause)
+	}
+	if releaseErr != nil {
+		log.Printf("[runner] 任务 %d 释放未确认，将重试: %v", id, releaseErr)
+	}
+	if e.m != nil && e.m.pg != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), taskRunnerCloseTimeout)
+		defer cancel()
+		if err := e.m.pg.SetTaskSandboxRunnerReleasedContext(ctx, id, releaseErr == nil); err != nil {
+			log.Printf("[runner] 任务 %d 释放状态保存失败: %v", id, err)
+		}
+	}
+}
+
+// Cleanup must keep retrying even when metrics collection is unavailable.
+func (s *Server) retryTerminalRunnerReleases() {
+	states, err := s.m.pg.TaskSandboxRunnerReleases(s.ctx, 0)
+	if err != nil {
+		if s.ctx.Err() == nil {
+			log.Printf("[runner] 查询待释放任务失败: %v", err)
+		}
+		return
+	}
+	now := time.Now()
+	for _, task := range s.m.List() {
+		if s.ctx.Err() != nil {
+			return
+		}
+		status := task.lifecycleSnapshot().Status
+		if !db.IsTerminal(status) || db.IsTaskStopState(status) {
+			continue
+		}
+		id, err := strconv.ParseInt(task.ID, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		released, tracked := states[id]
+		if !s.taskRunnerExists(id, now) && (released || (!tracked && !taskRunnerReleaseExpected(task, s.workerCommandRunner))) {
+			continue
+		}
+		if !s.engine.beginTaskOperation(task.ID) {
+			continue
+		}
+		s.engine.releaseTerminalRunner(task, id, terminalRunnerCause(status))
+		s.engine.decInflight(task.ID)
+	}
+}
+
+func (s *Server) terminalRunnerReleaseLoop() {
+	ticker := time.NewTicker(sandboxMetricsPollInterval)
+	defer ticker.Stop()
+	for {
+		s.retryTerminalRunnerReleases()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // closeTaskRunner releases a task-owned Runner synchronously so an operator can

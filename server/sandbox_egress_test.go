@@ -881,3 +881,76 @@ func TestSandboxNetworkPoolPolicyRequiresTokenAndAvailableStore(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxEgressLifecycleAndAudit(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	task, err := m.CreateTask("egress lifecycle", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	id, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m, engine: NewEngine(m), sandboxEgressPolicyToken: rand.Text()}
+	if err := m.SetTaskStatus(task.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	if s.sandboxNetworkTask(t.Context(), id, 0, "", 0) == nil {
+		t.Fatal("active task denied")
+	}
+	states := []string{"paused", "queued", "settling", "stopping", "stopped", "done", "failed", "timeout", "deleting"}
+	for _, status := range states {
+		task.updateLifecycle(func(l *taskLifecycleState) {
+			l.Status = "running"
+			l.Paused = status == "paused"
+			l.Queued = status == "queued"
+			switch status {
+			case "settling":
+				s.engine.markSettling(task.ID)
+			case "deleting":
+				s.engine.deleting.Store(task.ID, true)
+			case "paused", "queued":
+			default:
+				l.Status = status
+			}
+		})
+		for _, pool := range []bool{false, true} {
+			var body any = sandbox.EgressPolicyRequest{TaskID: id, Host: "192.0.2.1", Port: 1, Scheme: "tcp"}
+			if pool {
+				body = sandbox.EgressNetworkPoolRequest{TaskID: id, Subnet: "192.0.2.0/24"}
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(raw)))
+			req.Header.Set("Authorization", "Bearer "+s.sandboxEgressPolicyToken)
+			w := httptest.NewRecorder()
+			if pool {
+				s.authorizeSandboxNetworkPool(w, req)
+			} else {
+				s.authorizeSandboxEgress(w, req)
+			}
+			var result sandbox.EgressPolicyResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Allowed || !strings.Contains(result.Reason, "状态") {
+				t.Fatal(status, pool, w.Code, result)
+			}
+		}
+		s.engine.settling.Delete(task.ID)
+	}
+	events, err := m.pg.ListTaskSecurityEvents(id, 50)
+	if err != nil || len(events) != 2*len(states) {
+		t.Fatal(len(events), err)
+	}
+	for _, event := range events {
+		if event.Category != "task_lifecycle" || event.Reason == "" {
+			t.Fatal("missing lifecycle audit")
+		}
+	}
+}
