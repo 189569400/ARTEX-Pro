@@ -373,30 +373,57 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	return out, rows.Err()
 }
 
-// MarkDeliveriesSent 把一批投递标记为已送达。
-func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64) error {
-	ph, args := placeholders(2, ids)
-	if len(args) == 0 {
-		return nil
+// Attempts can be reset by manual retry or deferral. Match the exact
+// database lease as well, including when a different sender reclaimed the ID.
+const deliveryLeaseSQL = `unnest($1::bigint[], $2::integer[], $3::timestamptz[]) AS lease(delivery_id, attempt_no, expires)
+WHERE d.id=lease.delivery_id AND d.state='sending' AND d.attempts=lease.attempt_no
+  AND d.next_attempt_at=lease.expires AND d.next_attempt_at>clock_timestamp()`
+
+func deliveryClaimArgs(claims []*NotificationDelivery) []any {
+	ids := make([]int64, len(claims))
+	attempts := make([]int32, len(claims))
+	expires := make([]time.Time, len(claims))
+	for i, claim := range claims {
+		ids[i], attempts[i], expires[i] = claim.ID, int32(claim.Attempts), claim.NextAttemptAt
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`)`, append([]any{NotifyStateSent}, args...)...)
-	return err
+	return []any{ids, attempts, expires}
+}
+
+// A digest is rendered as one message. If any row was cancelled before
+// dispatch, the remaining rows must be rendered again without it.
+func (d *DB) DeliveryClaimsCurrent(ctx context.Context, claims []*NotificationDelivery) (bool, error) {
+	if len(claims) == 0 {
+		return false, nil
+	}
+	var count int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries d
+JOIN notification_channels c ON c.id=d.channel_id, `+deliveryLeaseSQL+` AND c.enabled`, deliveryClaimArgs(claims)...).Scan(&count)
+	return count == len(claims), err
+}
+
+func (d *DB) updateDeliveryClaims(ctx context.Context, claims []*NotificationDelivery, assignments string, fields ...any) (int64, error) {
+	if len(claims) == 0 {
+		return 0, nil
+	}
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries d SET `+assignments+` FROM `+deliveryLeaseSQL, append(deliveryClaimArgs(claims), fields...)...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// A transport acknowledgement cannot recall an already dispatched message.
+// Return the count recorded so the caller can distinguish late acknowledgements.
+func (d *DB) MarkDeliveriesSent(ctx context.Context, claims []*NotificationDelivery) (int64, error) {
+	return d.updateDeliveryClaims(ctx, claims, `state=$4, sent_at=now(), last_error=''`, NotifyStateSent)
 }
 
 // RescheduleDeliveries 把一批投递退回 pending 并推后重试时间。
 //
 // 退回 pending 而不是引入新的中间状态，是为了让「还剩几次机会」只由一个地方
 // 表达（MaxNotifyAttempts），避免状态机的分支随重试策略膨胀。
-func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.Duration, errMsg string) error {
-	ph, args := placeholders(4, ids)
-	if len(args) == 0 {
-		return nil
-	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, next_attempt_at=now()+make_interval(secs => $2), last_error=$3
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, args...)...)
+func (d *DB) RescheduleDeliveries(ctx context.Context, claims []*NotificationDelivery, delay time.Duration, errMsg string) error {
+	_, err := d.updateDeliveryClaims(ctx, claims, `state=$4, next_attempt_at=now()+make_interval(secs => $5), last_error=$6`, NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg))
 	return err
 }
 
@@ -409,27 +436,14 @@ WHERE id IN (`+ph+`)`,
 //
 // GREATEST(...,0) 兜住「有人手工重发把 attempts 清零后又走到这里」的情况，
 // 不让计数变成负数。
-func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) error {
-	ph, args := placeholders(3, ids)
-	if len(args) == 0 {
-		return nil
-	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, attempts=GREATEST(attempts-1, 0), next_attempt_at=now(), last_error=$2
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStatePending, truncateNotifyError(reason)}, args...)...)
+func (d *DB) DeferDeliveries(ctx context.Context, claims []*NotificationDelivery, reason string) error {
+	_, err := d.updateDeliveryClaims(ctx, claims, `state=$4, attempts=GREATEST(d.attempts-1,0),next_attempt_at=now(),last_error=$5`, NotifyStatePending, truncateNotifyError(reason))
 	return err
 }
 
 // FailDeliveries 把一批投递标记为最终失败，等待人工在投递历史里重发。
-func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) error {
-	// 占位符从 $3 开始：$1 是 state、$2 是 last_error。
-	ph, args := placeholders(3, ids)
-	if len(args) == 0 {
-		return nil
-	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2 WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStateFailed, truncateNotifyError(errMsg)}, args...)...)
+func (d *DB) FailDeliveries(ctx context.Context, claims []*NotificationDelivery, errMsg string) error {
+	_, err := d.updateDeliveryClaims(ctx, claims, `state=$4, last_error=$5`, NotifyStateFailed, truncateNotifyError(errMsg))
 	return err
 }
 

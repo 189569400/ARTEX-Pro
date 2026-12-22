@@ -750,6 +750,22 @@ func TestNotificationSuppressesAvoidedTargetFinding(t *testing.T) {
 	if deliveries != 1 {
 		t.Fatalf("同批有效漏洞应继续生成投递，得到 %d 条", deliveries)
 	}
+	const vector = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N"
+	if err := d.SaveFindingDeliveryReport(ctx, task.ID, valid.FindingID, valid.Traffic.Version, "CVSS 4.0："+vector+" 评分 5.0", vector); err != nil {
+		t.Fatal(err)
+	}
+	sending, err := d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(sending) != 1 {
+		t.Fatal("claim before cancellation", err)
+	}
+	avoid(21443)
+	if n, err := d.SkipFindingNotificationsForTargetHoneypot(ctx, task.ID, assetID, 21443, "https"); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	assertStaleDeliveryClaim(t, d, sending)
+	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, sending[0].ID).Scan(&state); err != nil || state != NotifyStateSkipped {
+		t.Fatal(state, err)
+	}
 }
 
 func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
@@ -827,6 +843,13 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	}
 	if len(second) != 1 {
 		t.Fatalf("租约过期的 sending 行应可被重新领取，得到 %d 条", len(second))
+	}
+	assertStaleDeliveryClaim(t, d, first)
+	// Even after a manual retry resets attempts, the old lease is distinct.
+	first[0].Attempts = second[0].Attempts
+	assertStaleDeliveryClaim(t, d, first)
+	if valid, err := d.DeliveryClaimsCurrent(ctx, second); err != nil || !valid {
+		t.Fatal("stale callback changed new lease", err)
 	}
 	if second[0].Attempts != 2 {
 		t.Fatalf("重新领取应累加尝试次数，得到 %d", second[0].Attempts)
@@ -916,11 +939,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	// 必须整批重排而不是只重排一条——投递引擎发汇总消息时就是这样处理的
 	// （一条消息代表整批，成败与共）。只重排一条的话，其余仍在租约期内，
 	// 重领自然只拿到那一条。
-	allIDs := make([]int64, 0, len(batch))
-	for _, dl := range batch {
-		allIDs = append(allIDs, dl.ID)
-	}
-	if err := d.RescheduleDeliveries(ctx, allIDs, time.Second, "模拟失败"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, batch, time.Second, "模拟失败"); err != nil {
 		t.Fatal(err)
 	}
 	// 把租约推到过去，模拟退避时间已到。
@@ -953,7 +972,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	}
 	id := got[0].ID
 
-	if err := d.RescheduleDeliveries(ctx, []int64{id}, time.Second, "网络抖动"); err != nil {
+	if err := d.RescheduleDeliveries(ctx, got, time.Second, "网络抖动"); err != nil {
 		t.Fatal(err)
 	}
 	var state, lastErr string
@@ -964,7 +983,14 @@ func TestDeliveryStateTransitions(t *testing.T) {
 		t.Fatalf("重排后应为 pending 并记录原因，得到 state=%s err=%q", state, lastErr)
 	}
 
-	if err := d.FailDeliveries(ctx, []int64{id}, "重试耗尽"); err != nil {
+	if _, err := d.Exec(`UPDATE notification_deliveries SET next_attempt_at=now() WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatal("reclaim", err)
+	}
+	if err := d.FailDeliveries(ctx, got, "重试耗尽"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, id).Scan(&state); err != nil {
@@ -991,7 +1017,11 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	}
 
 	// 已送达的投递不应能被重发。
-	if err := d.MarkDeliveriesSent(ctx, []int64{id}); err != nil {
+	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 1, time.Minute)
+	if err != nil || len(got) != 1 {
+		t.Fatal("manual retry", err)
+	}
+	if n, err := d.MarkDeliveriesSent(ctx, got); err != nil || n != 1 {
 		t.Fatal(err)
 	}
 	if err := d.RetryNotificationDelivery(ctx, id); err == nil {
@@ -1397,5 +1427,25 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	// 快照要带渲染所需字段，否则推送出来是空壳。
 	if snap.Name != "复测目标" || snap.Severity != "high" {
 		t.Fatalf("快照缺少渲染字段: %+v", snap)
+	}
+}
+
+func assertStaleDeliveryClaim(t *testing.T, d *DB, claims []*NotificationDelivery) {
+	t.Helper()
+	ctx := t.Context()
+	if current, err := d.DeliveryClaimsCurrent(ctx, claims); err != nil || current {
+		t.Fatal("stale delivery still eligible", err)
+	}
+	if n, err := d.MarkDeliveriesSent(ctx, claims); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if err := d.RescheduleDeliveries(ctx, claims, time.Minute, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeferDeliveries(ctx, claims, "defer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FailDeliveries(ctx, claims, "failed"); err != nil {
+		t.Fatal(err)
 	}
 }

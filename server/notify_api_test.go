@@ -1324,3 +1324,56 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
 	}
 }
+
+func TestNotifyCancellationDuringSend(t *testing.T) {
+	f := newNotifyFixture(t)
+	ctx := t.Context()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer hook.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	id := f.createChannel(t, map[string]any{"name": "取消测试", "kind": notify.KindDingTalk, "config": map[string]any{"webhook": hook.URL}})
+	f.record(t, "fixture", "high")
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	ch := f.channel(t, id)
+	claims, err := f.pg.ClaimRealtimeDeliveries(ctx, id, 1, time.Minute)
+	if err != nil || len(claims) != 1 {
+		t.Fatal(len(claims), err)
+	}
+	done := make(chan int, 1)
+	go func() { done <- f.n.sendRealtimeDeliveries(ctx, ch, claims, "") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no webhook request")
+	}
+	if err := f.pg.SetNotificationChannelEnabled(ctx, id, false); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if attempts := <-done; attempts != 1 {
+		t.Fatal("already sent", attempts)
+	}
+	if attempts := f.n.sendRealtimeDeliveries(ctx, ch, claims, ""); attempts != 0 {
+		t.Fatal("sent after cancellation", attempts)
+	}
+	var skipped bool
+	if err := f.pg.QueryRow(`SELECT state='skipped' AND sent_at IS NULL AND last_error='渠道已停用' FROM notification_deliveries WHERE id=$1`, claims[0].ID).Scan(&skipped); err != nil || !skipped {
+		t.Fatal("cancellation overwritten", err)
+	}
+}
