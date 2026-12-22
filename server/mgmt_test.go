@@ -19,6 +19,9 @@ func TestMgmtAPI(t *testing.T) {
 	if m.pg == nil {
 		t.Skip("postgres unavailable — skipping management API test")
 	}
+	// 测试 Server 使用后台 context 启动通知循环；不在用例结束时关闭会泄漏到后续用例，
+	// 与它们直接调用的 stepDigest 并发投递同一渠道。
+	defer m.Close()
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 	h := s.Handler()
