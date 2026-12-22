@@ -55,6 +55,37 @@ func (p *sideAgentProvider) Complete(_ context.Context, req llm.CompletionReques
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("main finished")}}, "end_turn", llm.Usage{}, nil
 }
 
+func TestSideCaptureParent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  RunInfo
+		want sidequestion.Parent
+	}{
+		{"conversation", RunInfo{SessionID: "conv-1"}, sidequestion.Parent{ConversationID: 1}},
+		{"triggered", RunInfo{SessionID: "conv-1", TaskID: 2}, sidequestion.Parent{ConversationID: 1}},
+		{"conversation with worker context", RunInfo{SessionID: "conv-1", TaskID: 2, ExplorationID: 3, IntentID: 4}, sidequestion.Parent{ConversationID: 1}},
+		{"main", RunInfo{TaskID: 2, ExplorationID: 3}, sidequestion.Parent{TaskID: 2, ExplorationID: 3}},
+		{"worker", RunInfo{TaskID: 2, ExplorationID: 3, IntentID: 4}, sidequestion.Parent{TaskID: 2, ExplorationID: 3, IntentID: 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := sideCaptureParent(tc.run)
+			if !ok || got != tc.want {
+				t.Fatalf("got %+v, ok=%t, want %+v", got, ok, tc.want)
+			}
+		})
+	}
+	for _, run := range []RunInfo{{TaskID: 2}, {ExplorationID: 3}, {TaskID: 2, ExplorationID: 3, IntentID: -1}} {
+		if _, ok := sideCaptureParent(run); ok {
+			t.Errorf("accepted incomplete task parent %+v", run)
+		}
+	}
+	for _, sessionID := range []string{"conv-", "conv-0", "conv--1", "conv-+1", "conv-01", "conv-bad", "conv-9223372036854775808"} {
+		if _, ok := sideCaptureParent(RunInfo{SessionID: sessionID, TaskID: 2, ExplorationID: 3}); ok {
+			t.Errorf("invalid conversation %q fell back to task capture", sessionID)
+		}
+	}
+}
+
 func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stream", false: "atomic"}[streaming], func(t *testing.T) {
