@@ -24,6 +24,9 @@ func (d *DB) CompleteTaskArchive(
 	if snapshot == nil || snapshot.FormatVersion != TaskArchiveFormatVersion {
 		return ErrTaskArchiveFormatMismatch
 	}
+	if err := validateArchiveDependents(snapshot); err != nil {
+		return err
+	}
 	countsRaw, err := json.Marshal(snapshot.DataCounts)
 	if err != nil {
 		return err
@@ -66,6 +69,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	}
 	// Prevent task/asset ownership from changing while exclusivity is rechecked.
 	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	if err := checkArchiveDependentsTx(tx, snapshot); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
@@ -122,6 +128,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if len(snapshot.ExclusiveAssetIDs) > 0 {
 		if _, err := tx.Exec(`DELETE FROM assets asset
 WHERE asset.id=ANY($2::bigint[]) AND asset.company_id IS NULL
+AND NOT EXISTS (SELECT 1 FROM task_target_honeypots WHERE asset_id=asset.id AND task_id<>$1)
+AND NOT EXISTS (SELECT 1 FROM task_target_honeypot_operator_reviews WHERE asset_id=asset.id AND task_id<>$1)
+AND NOT EXISTS (SELECT 1 FROM task_asset_links WHERE asset_id=asset.id AND task_id<>$1)
 AND NOT EXISTS (SELECT 1 FROM tasks task WHERE task.id<>$1 AND task.deleted_at IS NULL AND task.id=ANY(asset.task_ids))
 AND NOT EXISTS (
  SELECT 1 FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id
@@ -183,6 +192,9 @@ func (d *DB) restoreTaskArchive(
 ) ([]string, error) {
 	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return nil, ErrTaskArchiveFormatMismatch
+	}
+	if err := validateArchiveDependents(snapshot); err != nil {
+		return nil, err
 	}
 	streamedLLMRecords := snapshot.StreamedTables["llm_records"]
 	if (len(snapshot.StreamedTables) > 0 && snapshot.FormatVersion < 2) ||
@@ -253,9 +265,10 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err != nil {
 		return nil, err
 	}
-	remappedTables["findings"], err = normalizeArchivedFindingVersions(remappedTables["findings"])
-	if err != nil {
-		return nil, err
+	if snapshot.FormatVersion < 6 {
+		if err := fillLegacyArchiveDefaults(remappedTables); err != nil {
+			return nil, err
+		}
 	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
@@ -294,6 +307,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	if err := insertArchiveRows(tx, "finding_delivery_reports", remappedTables["finding_delivery_reports"]); err != nil {
 		return nil, fmt.Errorf("restore finding_delivery_reports: %w", err)
+	}
+	if snapshot.FormatVersion >= 6 {
+		if err := restoreArchiveDependents(tx, taskID, remappedTables, assetMap, &warnings); err != nil {
+			return nil, err
+		}
 	}
 	if err := restoreCandidatesTx(tx, snapshot, expID, assetMap); err != nil {
 		return nil, err
@@ -392,53 +410,17 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 }
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
-	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with v3 archives predating side memory.
-	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
-		var rows []map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &rows); err != nil {
+	if table == "side_question_sessions" || table == "side_question_requests" {
+		rows := map[string]json.RawMessage{table: raw}
+		if err := fillLegacyArchiveDefaults(rows); err != nil {
 			return err
 		}
-		field := "memory"
-		if table == "side_question_requests" {
-			field = "context_info"
-		}
-		for _, row := range rows {
-			if len(row[field]) == 0 || string(row[field]) == "null" {
-				row[field] = json.RawMessage(`{}`)
-			}
-		}
-		var err error
-		raw, err = json.Marshal(rows)
-		if err != nil {
-			return err
-		}
-	}
-	if table == "task_cyberspace_candidates" && len(raw) > 0 {
-		var rows []map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &rows); err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if len(row["result_review_status"]) == 0 {
-				row["result_review_status"] = json.RawMessage(`""`)
-			}
-			if len(row["result_review_reason"]) == 0 {
-				row["result_review_reason"] = json.RawMessage(`""`)
-			}
-			if len(row["result_review_history"]) == 0 {
-				row["result_review_history"] = json.RawMessage(`[]`)
-			}
-		}
-		var err error
-		raw, err = json.Marshal(rows)
-		if err != nil {
-			return err
-		}
+		raw = rows[table]
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"finding_retests": true, "finding_report_recoveries": true,
 		"finding_delivery_reports": true, "finding_candidates": true, "finding_candidate_traffic": true,
 		"task_cyberspace_evidence": true, "task_cyberspace_candidates": true, "task_cyberspace_reviews": true,
 		"task_redteam_authorization_scopes": true,
@@ -632,6 +614,7 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 				if !ok {
 					continue
 				}
+				remapArchiveEndpoints(payload, mapping)
 				container = payload
 			}
 			if values, ok := container[key].([]any); ok {

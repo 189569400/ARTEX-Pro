@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 5
+	TaskArchiveFormatVersion       = 6
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 	TaskArchiveTrafficBodyMissing  = "流量正文缺失。可补齐文件后重试，或确认按现有数据归档。"
@@ -563,6 +563,8 @@ func rawRowCount(raw json.RawMessage) int64 {
 
 func archiveAssetIDsQuery() string {
 	return `SELECT id FROM assets WHERE $1=ANY(task_ids)
+UNION SELECT asset_id FROM task_target_honeypots WHERE task_id=$1
+UNION SELECT asset_id FROM task_target_honeypot_operator_reviews WHERE task_id=$1
 UNION SELECT link.asset_id FROM task_asset_links link WHERE link.task_id=$1
 UNION SELECT anchor.asset_id FROM exploration_anchors anchor
       JOIN exploration_nodes node ON node.id=anchor.node_id WHERE node.exploration_id=$2
@@ -610,11 +612,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		return nil, err
 	}
 	tables := make(map[string]json.RawMessage)
-	queries := []struct {
-		name  string
-		query string
-		args  []any
-	}{
+	queries := []archiveQuery{
 		{"tasks", `SELECT * FROM tasks WHERE id=$1`, []any{taskID}},
 		{"explorations", `SELECT * FROM explorations WHERE id=$1`, []any{expID}},
 		{"exploration_nodes", `SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
@@ -646,6 +644,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"side_question_requests", `SELECT r.* FROM side_question_requests r JOIN side_question_sessions s ON s.session_key=r.session_key WHERE s.task_id=$1 ORDER BY r.ordinal`, []any{taskID}},
 		{"assets", `SELECT asset.* FROM assets asset WHERE asset.id IN (` + archiveAssetIDsQuery() + `) ORDER BY asset.id`, []any{taskID, expID}},
 	}
+	queries = append(queries, archiveDependentQueries(taskID)...)
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
@@ -730,6 +729,9 @@ func archiveAssetMetadata(tx *sql.Tx, taskID, expID int64, assetRows json.RawMes
 	rowsID, err := tx.Query(`WITH candidate AS (`+archiveAssetIDsQuery()+`)
 SELECT asset.id FROM assets asset JOIN candidate ON candidate.id=asset.id
 WHERE asset.company_id IS NULL
+AND NOT EXISTS (SELECT 1 FROM task_target_honeypots WHERE asset_id=asset.id AND task_id<>$1)
+AND NOT EXISTS (SELECT 1 FROM task_target_honeypot_operator_reviews WHERE asset_id=asset.id AND task_id<>$1)
+AND NOT EXISTS (SELECT 1 FROM task_asset_links WHERE asset_id=asset.id AND task_id<>$1)
 AND NOT EXISTS (SELECT 1 FROM tasks task WHERE task.id<>$1 AND task.deleted_at IS NULL AND task.id=ANY(asset.task_ids))
 AND NOT EXISTS (
  SELECT 1 FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id

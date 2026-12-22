@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -612,5 +613,157 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 	}
 	if !foundClass {
 		t.Fatalf("archive finding class %q missing", vulnclass)
+	}
+}
+
+func TestTaskArchiveDependentRows(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(q string, args ...any) { t.Helper(); _, err := d.Exec(q, args...); must(err) }
+	id := func(q string, args ...any) int64 {
+		t.Helper()
+		var n int64
+		must(d.QueryRow(q, args...).Scan(&n))
+		return n
+	}
+	must(d.EnsureLLMRecordsTable())
+	must(d.EnsureLLMUsageTable())
+	task, err := d.CreateTask("archive dependent rows", "fixture", nil, 0, 0)
+	must(err)
+	other, err := d.CreateTask("archive shared owner", "fixture", nil, 0, 0)
+	must(err)
+	defer d.DeleteTask(other.ID)
+	defer d.DeleteTask(task.ID)
+	defer d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+	asset := func(key string, owner int64) int64 {
+		a, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("%s-%d.example", key, task.ID), TaskID: owner})
+		must(err)
+		return a
+	}
+	exclusive, shared := asset("exclusive", task.ID), asset("shared", task.ID)
+	asset("shared", other.ID)
+	endpoint := map[string]any{"asset_id": exclusive}
+	text := fmt.Sprintf("original asset_id=%d", exclusive)
+	entry := map[string]any{"target_endpoint": endpoint, "evidence": text}
+	node, err := d.Exploration(task.ExplorationID).AddNode(KindFact, map[string]any{"asset_ids": []int64{exclusive}, "target_endpoint": endpoint, "related_endpoints": []any{endpoint}, "merged_evidence": []any{entry}, "merged_evidence_receipts": map[string]any{"key": entry}}, 1, "confirmed", "worker", nil)
+	must(err)
+	fid, err := d.AddFinding(task.ID, node, "fixture", "history", SeverityCritical, "summary", text, "worker", []int64{exclusive})
+	must(err)
+	cid := id(`INSERT INTO conversations(agent_key) VALUES('fixture') RETURNING id`)
+	exec(`INSERT INTO finding_retests(finding_id,conversation_id,status,verdict,snapshot,evidence,notes,summary,error) VALUES
+($1,NULL,'completed','fixed','{"n":1}','first','note','summary',''),
+($1,NULL,'failed','inconclusive','{"n":2}','second','','','failure'),
+($1,$2,'running','','{"n":3}','third','','','')`, fid, cid)
+	exec(`INSERT INTO finding_report_recoveries(finding_id,task_id,node_id,state,attempts,last_error) VALUES($1,$2,$3,'running',2,'prior')`, fid, task.ID, node)
+	rule := id(`INSERT INTO task_intercept_rules(task_id,kind,pattern) VALUES($1,'exact_domain','fixture.example') RETURNING id`, task.ID)
+	var oldRisk int64
+	for i, a := range []int64{exclusive, shared} {
+		risk := id(`INSERT INTO task_target_honeypots(task_id,asset_id,source,signal,confidence,status,block_rule_id) VALUES($1,$2,'operator','operator_review','low',$3,$4) RETURNING id`, task.ID, a, []string{"suspected", "resolved"}[i], rule)
+		if i == 0 {
+			oldRisk = risk
+		}
+		exec(`INSERT INTO task_target_honeypot_llm_assessments(task_id,risk_id,summary_hash,rule_version,prompt_version,assessment_input,attempt)
+SELECT $1,$2,repeat('a',64),'v1','v2','{}',i FROM generate_series(1,2) i`, task.ID, risk)
+		exec(`INSERT INTO task_target_honeypot_feature_snapshots(task_id,risk_id,intent_id,feature_version,snapshot_hash,features)
+SELECT $1,$2,i,'v1',repeat('b',64),'{"key":1}' FROM generate_series(1,2) i`, task.ID, risk)
+		exec(`INSERT INTO task_target_honeypot_operator_reviews(task_id,asset_id,target_port,target_scheme,verdict) VALUES($1,$2,1,'tcp','inconclusive'),($1,$2,1,'tcp','false_positive')`, task.ID, a)
+	}
+	must(d.SetPaused(task.ID, true))
+	job, err := d.QueueTaskArchive(task.ID)
+	must(err)
+	_, err = d.ClaimTaskArchiveJob(t.Context())
+	must(err)
+	s, err := d.SnapshotTaskArchive(task.ID)
+	must(err)
+	// A late retest update can invalidate the package without changing any count.
+	exec(`UPDATE finding_retests SET notes='late note' WHERE finding_id=$1 AND status='completed'`, fid)
+	if err := d.CompleteTaskArchive(job.ID, s, "fixture", "archive", 1, 1); !errors.Is(err, ErrTaskArchiveState) {
+		t.Fatalf("stale snapshot accepted or unexpected error: %v", err)
+	}
+	if id(`SELECT count(*) FROM finding_retests WHERE finding_id=$1 AND notes='late note'`, fid) != 1 {
+		t.Fatal("late retest update lost after rejected archive")
+	}
+	s, err = d.SnapshotTaskArchive(task.ID)
+	must(err)
+	for _, q := range archiveDependentQueries(task.ID) {
+		s.DataCounts[q.name]++
+		if validateArchiveDependents(s) == nil {
+			t.Fatal(q.name)
+		}
+		s.DataCounts[q.name]--
+	}
+	must(d.CompleteTaskArchive(job.ID, s, "fixture", "archive", 1, 1))
+	if id(`SELECT count(*) FROM task_target_honeypots WHERE task_id=$1`, task.ID) != 1 {
+		t.Fatal("shared risk lost")
+	}
+	exec(`DELETE FROM conversations WHERE id=$1`, cid)
+	exec(`DELETE FROM task_intercept_rules WHERE id=$1`, rule)
+	newAsset := asset("exclusive", other.ID)
+	exec(`INSERT INTO task_target_honeypots(id,task_id,asset_id,source,signal,confidence) VALUES($1,$2,$3,'operator','operator_review','low')`, oldRisk, other.ID, shared)
+	_, err = d.QueueTaskArchiveRestore(job.ID)
+	must(err)
+	_, err = d.ClaimTaskArchiveJob(t.Context())
+	must(err)
+	warnings, err := d.RestoreTaskArchive(job.ID, s, 0)
+	must(err)
+	if newAsset == exclusive || !strings.Contains(strings.Join(warnings, " "), "复测会话") {
+		t.Fatal("missing remap or warning")
+	}
+	restored, err := d.SnapshotTaskArchive(task.ID)
+	must(err)
+	for _, q := range archiveDependentQueries(task.ID) {
+		if s.DataCounts[q.name] != restored.DataCounts[q.name] {
+			t.Fatal(q.name)
+		}
+	}
+	before, err := decodeArchiveRows(s.Tables["finding_retests"])
+	must(err)
+	after, err := decodeArchiveRows(restored.Tables["finding_retests"])
+	must(err)
+	for i := range before {
+		if i == 2 {
+			if after[i]["finished_at"] == nil || after[i]["error"] == "" || after[i]["status"] != "stopped" || after[i]["conversation_id"] != nil {
+				t.Fatal("running retest not interrupted")
+			}
+			for _, key := range []string{"finished_at", "error", "status", "conversation_id"} {
+				delete(before[i], key)
+				delete(after[i], key)
+			}
+		}
+		if !reflect.DeepEqual(before[i], after[i]) {
+			t.Fatalf("retest %d changed", i)
+		}
+	}
+	previous, err := decodeArchiveRows(s.Tables["finding_report_recoveries"])
+	must(err)
+	current, err := decodeArchiveRows(restored.Tables["finding_report_recoveries"])
+	must(err)
+	if len(current) != 1 || current[0]["state"] != "pending" || current[0]["next_attempt_at"] == nil {
+		t.Fatal("recovery not requeued")
+	}
+	for _, key := range []string{"state", "next_attempt_at", "updated_at"} {
+		delete(previous[0], key)
+		delete(current[0], key)
+	}
+	if !reflect.DeepEqual(previous, current) {
+		t.Fatal("recovery data changed")
+	}
+	if id(`SELECT count(*) FROM task_target_honeypots r JOIN task_target_honeypot_feature_snapshots s ON s.risk_id=r.id JOIN task_target_honeypot_llm_assessments l ON l.risk_id=r.id WHERE r.task_id=$1 AND r.asset_id=$2 AND r.id<>$3 AND r.status='suspected' AND r.block_rule_id IS NULL AND s.features='{"key":1}' AND l.prompt_version='v2'`, task.ID, newAsset, oldRisk) != 4 {
+		t.Fatal("risk children remapping")
+	}
+	if id(`SELECT count(*) FROM task_target_honeypot_operator_reviews WHERE task_id=$1 AND asset_id=$2`, task.ID, newAsset) != 2 {
+		t.Fatal("review remapping")
+	}
+	if id(`SELECT count(*) FROM exploration_nodes WHERE id=$1 AND payload#>>'{asset_ids,0}'=$2 AND payload#>>'{target_endpoint,asset_id}'=$2 AND payload#>>'{related_endpoints,0,asset_id}'=$2 AND payload#>>'{merged_evidence,0,target_endpoint,asset_id}'=$2 AND payload#>>'{merged_evidence_receipts,key,target_endpoint,asset_id}'=$2 AND payload#>>'{merged_evidence,0,evidence}'=$3`, node, fmt.Sprint(newAsset), text) != 1 {
+		t.Fatal("structured endpoint remapping")
 	}
 }

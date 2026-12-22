@@ -111,19 +111,30 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 	return err
 }
 
-func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, error) {
-	rows, err := decodeArchiveRows(raw)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		for _, key := range []string{"evidence_version", "report_evidence_version"} {
-			if row[key] == nil {
-				row[key] = 0
+func remapArchiveEndpoints(payload map[string]any, mapping map[int64]int64) {
+	remap := func(value any) {
+		endpoint, _ := value.(map[string]any)
+		if id, ok := jsonInt64(endpoint["asset_id"]); ok {
+			if mapped, exists := mapping[id]; exists {
+				endpoint["asset_id"] = mapped
 			}
 		}
 	}
-	return json.Marshal(rows)
+	remap(payload["target_endpoint"])
+	related, _ := payload["related_endpoints"].([]any)
+	for _, endpoint := range related {
+		remap(endpoint)
+	}
+	merged, _ := payload["merged_evidence"].([]any)
+	for _, item := range merged {
+		entry, _ := item.(map[string]any)
+		remap(entry["target_endpoint"])
+	}
+	receipts, _ := payload["merged_evidence_receipts"].(map[string]any)
+	for _, item := range receipts {
+		entry, _ := item.(map[string]any)
+		remap(entry["target_endpoint"])
+	}
 }
 
 // Remap only structured IDs. Original free-text evidence must survive a restore verbatim.

@@ -677,7 +677,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
     allow_missing_traffic_bodies BOOLEAN NOT NULL DEFAULT false,
-    format_version             INTEGER NOT NULL DEFAULT 5,
+    format_version             INTEGER NOT NULL DEFAULT 6,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -698,7 +698,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 5;
+ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 6;
 ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS archive_started_at TIMESTAMPTZ;
 ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS allow_missing_traffic_bodies BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
