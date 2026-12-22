@@ -540,7 +540,6 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if run.IntentID > 0 {
 				return actool.Errorf("Worker 只能提交候选，不能写入正式报告"), nil
 			}
-			var resolvedFindingID int64
 			if run.TaskID > 0 {
 				findingID, err := s.m.pg.FindingIDByNodeID(nodeID)
 				if err != nil {
@@ -549,13 +548,16 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 					}
 					return actool.Errorf(err.Error()), nil
 				}
-				resolvedFindingID = findingID
 				if err := s.agentFindingTrafficAccess(ctx, findingID, true); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 			}
 			var n int64
 			var err error
+			var review *db.FindingEvidenceReview
+			if a.EvidenceQuotes != nil || a.Counterevidence != nil {
+				review = s.evidenceStore().FindingEvidenceReview(a.EvidenceQuotes, a.Counterevidence)
+			}
 			if a.DeliveryReport != "" || a.CVSSVector != "" {
 				if strings.TrimSpace(a.DeliveryReport) == "" || a.EvidenceVersion == nil {
 					return actool.Errorf("交付报告和 evidence_version 必填"), nil
@@ -568,28 +570,15 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 					return actool.Errorf(err.Error()), nil
 				}
 				deliveryReport := normalizeDeliveryNarrative(stripDeliveryTrafficEvidence(a.DeliveryReport), false)
-				n, err = s.m.pg.SetFindingReportsByNodeID(ctx, nodeID, a.Report, deliveryReport, vector, *a.EvidenceVersion)
+				n, err = s.m.pg.SetFindingReportsByNodeIDWithReview(ctx, nodeID, a.Report, deliveryReport, vector, *a.EvidenceVersion, review)
 			} else {
-				n, err = s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+				n, err = s.m.pg.SetFindingReportVersionByNodeIDWithReview(ctx, nodeID, a.Report, a.EvidenceVersion, review)
 			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(仅允许更新正式发现)", nodeID)), nil
-			}
-			if a.EvidenceQuotes != nil || a.Counterevidence != nil {
-				findingID := resolvedFindingID
-				if findingID == 0 {
-					var findErr error
-					findingID, findErr = s.m.pg.FindingIDByNodeID(nodeID)
-					if findErr != nil {
-						return actool.Errorf(findErr.Error()), nil
-					}
-				}
-				if err := s.evidenceStore().UpdateFindingEvidence(ctx, findingID, a.EvidenceQuotes, a.Counterevidence); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
 			}
 			if a.DeliveryReport != "" {
 				return actool.Text(fmt.Sprintf("finding %d reports updated (detailed %d chars, delivery %d chars including Burp reproduction package)", nodeID, len(a.Report), len(a.DeliveryReport))), nil

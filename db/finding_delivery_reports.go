@@ -123,7 +123,11 @@ evidence_version=EXCLUDED.evidence_version, updated_at=now()`,
 	return tx.Commit()
 }
 
-func (d *DB) SetFindingReportsByNodeID(ctx context.Context, nodeID int64, report, deliveryReport, vector string, evidenceVersion int64) (n int64, err error) {
+func (d *DB) SetFindingReportsByNodeID(ctx context.Context, nodeID int64, report, deliveryReport, vector string, evidenceVersion int64) (int64, error) {
+	return d.SetFindingReportsByNodeIDWithReview(ctx, nodeID, report, deliveryReport, vector, evidenceVersion, nil)
+}
+
+func (d *DB) SetFindingReportsByNodeIDWithReview(ctx context.Context, nodeID int64, report, deliveryReport, vector string, evidenceVersion int64, review *FindingEvidenceReview) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var findingID int64
 		var taskID sql.NullInt64
@@ -143,6 +147,13 @@ func (d *DB) SetFindingReportsByNodeID(ctx context.Context, nodeID int64, report
 			return err
 		} else if suppressed {
 			return ErrFindingTargetHoneypotSuppressed
+		}
+		if review != nil {
+			updated, err := review.apply(ctx, tx, findingID, &evidenceVersion)
+			if err != nil {
+				return err
+			}
+			evidenceVersion = updated
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE findings SET report=$2,report_evidence_version=$3 WHERE id=$1`, findingID, report, evidenceVersion)
 		if err != nil {

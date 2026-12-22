@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -279,27 +280,56 @@ func TestFindingCandidateExplicitMergeTargetsCompatibleFinding(t *testing.T) {
 }
 
 func TestFindingCandidateAcceptanceRechecksEndpoint(t *testing.T) {
-	d, s, in := candidateFixture(t)
-	ctx := t.Context()
-	c, err := s.SubmitFindingCandidate(ctx, in, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep := in.TargetEndpoint
-	if _, err := d.RecordAndAvoidTaskTargetHoneypot(TaskTargetHoneypotInput{TaskID: in.TaskID, AssetID: ep.AssetID, Port: ep.Port, Scheme: ep.Scheme, Source: "detector", Signal: "interaction_trap", Confidence: "high"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ReviewFindingCandidate(ctx, CandidateReview{ID: c.ID, Action: "accept"}); !errors.Is(err, ErrFindingTargetHoneypotAvoided) {
-		t.Fatal("stale approval", err)
-	}
-	if n, err := s.PendingFindingCandidates(ctx); err != nil || n != 1 {
-		t.Fatal("lost pending", err)
-	}
-	if rows, err := s.ListByKind(KindFinding, 10); err != nil || len(rows) != 0 {
-		t.Fatal("unexpected formal finding", err)
-	}
-	if _, err := s.ReviewFindingCandidate(ctx, CandidateReview{ID: c.ID, Action: "reject", Reason: "out_of_scope"}); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{"accept", "automatic", "merge"} {
+		t.Run(path, func(t *testing.T) {
+			d, s, in := candidateFixture(t)
+			ctx := t.Context()
+			review := CandidateReview{Action: "accept"}
+			var nodeID int64
+			if path != "accept" {
+				original, err := s.RecordFinding(ctx, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				nodeID = original.NodeID
+				if path == "merge" {
+					review.Action = "merge"
+					review.NodeID = nodeID
+				}
+				in.Evidence = "additional evidence"
+				in.Counterevidence = "new counterevidence"
+			}
+			c, err := s.SubmitFindingCandidate(ctx, in, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			review.ID = c.ID
+			ep := in.TargetEndpoint
+			if _, err := d.RecordAndAvoidTaskTargetHoneypot(TaskTargetHoneypotInput{TaskID: in.TaskID, AssetID: ep.AssetID, Port: ep.Port, Scheme: ep.Scheme, Source: "detector", Signal: "interaction_trap", Confidence: "high"}); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := func() string {
+				t.Helper()
+				var value string
+				if err := d.QueryRow(`SELECT COALESCE(jsonb_agg(jsonb_build_array(f,n.payload,b))::text,'[]') FROM findings f JOIN exploration_nodes n ON n.id=f.node_id LEFT JOIN finding_traffic_bindings b ON b.finding_id=f.id WHERE f.task_id=$1`, in.TaskID).Scan(&value); err != nil {
+					t.Fatal(err)
+				}
+				return value
+			}
+			before := snapshot()
+			if _, err = s.ReviewFindingCandidate(ctx, review); !errors.Is(err, ErrFindingTargetHoneypotAvoided) {
+				t.Fatal("stale approval", err)
+			}
+			if snapshot() != before {
+				t.Fatal("finding or evidence changed after refusal")
+			}
+			if n, err := s.PendingFindingCandidates(ctx); err != nil || n != 1 {
+				t.Fatal("lost pending", err)
+			}
+			if _, err = s.ReviewFindingCandidate(ctx, CandidateReview{ID: c.ID, Action: "reject", Reason: "out_of_scope"}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -380,5 +410,60 @@ func TestFindingCandidateReportDispatchRollback(t *testing.T) {
 	}
 	if result, err := s.ReviewFindingCandidate(ctx, r); err != nil || result.Status != "accepted" {
 		t.Fatal("retry", err)
+	}
+}
+
+func TestCandidateMergeDuringReportReview(t *testing.T) {
+	d, s, in := candidateFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f, err := s.RecordFinding(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Counterevidence = "additional counterevidence"
+	in.Evidence = "supplement"
+	c, err := s.SubmitFindingCandidate(ctx, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	review := &FindingEvidenceReview{Check: func(ctx context.Context, q []FindingEvidenceQuote, _ []FindingTrafficBinding) ([]FindingEvidenceQuote, string, string) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return q, EvidenceCheckNotAssessed, "fixture"
+	}}
+	done := make(chan error, 2)
+	v := int64(0)
+	go func() {
+		_, err := d.SetFindingReportVersionByNodeIDWithReview(ctx, f.NodeID, "detail", &v, review)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() {
+		_, err := s.ReviewFindingCandidate(ctx, CandidateReview{ID: c.ID, Action: "merge", NodeID: f.NodeID})
+		done <- err
+	}()
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = d.SetFindingReportVersionByNodeID(ctx, f.NodeID, "stale", &v); !errors.Is(err, ErrEvidenceConflict) {
+		t.Fatal("stale report", err)
+	}
+	got, err := d.GetFinding(f.FindingID)
+	if err != nil || !strings.Contains(got.Counterevidence, in.Counterevidence) || got.Report != "detail" {
+		t.Fatal("merge lost", err)
 	}
 }

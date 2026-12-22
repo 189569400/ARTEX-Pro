@@ -402,3 +402,70 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 		t.Fatal("accepted tampered snapshot")
 	}
 }
+
+func TestReportReviewSerializesEvidenceChanges(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	rec, err := s.Record(ctx, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedExchange(t, s, "1", []byte("review evidence"), false)
+	counter := "original counterevidence"
+	review := s.FindingEvidenceReview(nil, &counter)
+	check := review.Check
+	entered, release := make(chan struct{}), make(chan struct{})
+	review.Check = func(ctx context.Context, q []db.FindingEvidenceQuote, b []db.FindingTrafficBinding) ([]db.FindingEvidenceQuote, string, string) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return check(ctx, q, b)
+	}
+	done := make(chan error, 3)
+	go func() {
+		_, err := s.DB.SetFindingReportsByNodeIDWithReview(ctx, rec.NodeID, "detail", "delivery", "", 0, review)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() {
+		_, err := s.Bind(ctx, rec.FindingID, []db.TrafficRef{{TrafficID: "1", Role: "proof"}})
+		done <- err
+	}()
+	go func() { done <- s.RecheckFindingEvidence(ctx, rec.FindingID) }()
+	close(release)
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := int64(0)
+	stale := "stale"
+	_, err = s.DB.SetFindingReportVersionByNodeIDWithReview(ctx, rec.NodeID, "stale", &v, s.FindingEvidenceReview(nil, &stale))
+	if !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("stale version", err)
+	}
+	if err := s.UpdateFindingEvidence(ctx, rec.FindingID, nil, &stale); !errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("unversioned overwrite", err)
+	}
+	bad := s.FindingEvidenceReview(nil, &stale)
+	bad.Check = func(context.Context, []db.FindingEvidenceQuote, []db.FindingTrafficBinding) ([]db.FindingEvidenceQuote, string, string) {
+		return nil, "invalid", ""
+	}
+	if _, err = s.DB.SetFindingReportsByNodeIDWithReview(ctx, rec.NodeID, "bad", "bad", "", 2, bad); err == nil || errors.Is(err, db.ErrEvidenceConflict) {
+		t.Fatal("invalid review", err)
+	}
+	var ok bool
+	err = s.DB.QueryRow(`SELECT f.counterevidence=$2 AND f.report='detail' AND f.evidence_version=2 AND f.report_evidence_version=1 AND r.content='delivery' AND r.evidence_version=1 FROM findings f JOIN finding_delivery_reports r ON r.finding_id=f.id WHERE f.id=$1`, rec.FindingID, counter).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatal("inconsistent review after binding", err)
+	}
+}

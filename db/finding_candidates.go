@@ -357,6 +357,9 @@ func (s *ExplorationStore) ReviewFindingCandidate(ctx context.Context, r Candida
 		status := "rejected"
 		var nodeID, findingID any
 		if r.Action != "reject" {
+			if err := validateFindingInputTx(tx, &in); err != nil {
+				return err
+			}
 			if len(c.CheckedQuotes) == len(in.EvidenceQuotes) {
 				in.EvidenceQuotes = c.CheckedQuotes
 			}
@@ -389,7 +392,7 @@ func (s *ExplorationStore) ReviewFindingCandidate(ctx context.Context, r Candida
 				nodeID, findingID = f.NodeID, f.FindingID
 				status = "merged"
 			} else {
-				f, err = RecordFindingTx(ctx, tx, in, prepared)
+				f, err = recordValidatedFindingTx(ctx, tx, in, prepared, identity)
 				if err != nil {
 					return err
 				}

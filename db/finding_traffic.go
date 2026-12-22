@@ -736,6 +736,14 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if err := validateFindingInputTx(tx, &in); err != nil {
 		return nil, err
 	}
+	identity, err := findingIdentityForInput(tx, in.TargetEndpoint, in)
+	if err != nil {
+		return nil, err
+	}
+	return recordValidatedFindingTx(ctx, tx, in, prepared, identity)
+}
+
+func recordValidatedFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence, identity findingIdentity) (*RecordedFinding, error) {
 	if in.EvidenceCheckStatus == "" {
 		in.EvidenceCheckStatus = EvidenceCheckNotAssessed
 	}
@@ -743,10 +751,6 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		in.EvidenceQuotes = []FindingEvidenceQuote{}
 	}
 	quotesJSON, err := json.Marshal(in.EvidenceQuotes)
-	if err != nil {
-		return nil, err
-	}
-	identity, err := findingIdentityForInput(tx, in.TargetEndpoint, in)
 	if err != nil {
 		return nil, err
 	}
@@ -871,7 +875,11 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	return rows.Err()
 }
 
-func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
+func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (int64, error) {
+	return d.SetFindingReportVersionByNodeIDWithReview(ctx, nodeID, report, version, nil)
+}
+
+func (d *DB) SetFindingReportVersionByNodeIDWithReview(ctx context.Context, nodeID int64, report string, version *int64, review *FindingEvidenceReview) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var id int64
 		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); err != nil {
@@ -887,6 +895,13 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 			return err
 		} else if suppressed {
 			return ErrFindingTargetHoneypotSuppressed
+		}
+		if review != nil {
+			updated, err := review.apply(ctx, tx, id, version)
+			if err != nil {
+				return err
+			}
+			version = &updated
 		}
 		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
 		if err != nil {
