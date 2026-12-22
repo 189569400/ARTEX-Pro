@@ -79,6 +79,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash -n install.sh scripts/deploy.sh scripts/generate-sandbox-tls.sh
+      - name: Verify stable and prerelease tag classification
+        run: |
+          test "$(bash scripts/release-channel.sh v1.2.3)" = stable=true
+          for tag in v1.2.3-rc.1 v1.2.3-beta v0.0.1-1; do
+            test "$(bash scripts/release-channel.sh "$tag")" = stable=false
+          done
+          for tag in vlatest v01.2.3 v1.2 v1.2.3- v1.2.3-rc..1; do
+            if bash scripts/release-channel.sh "$tag"; then exit 1; fi
+          done
       - name: Verify local image replacement tag
         run: |
           default_images="$(docker compose --env-file /dev/null -f docker-compose.local.yml config --images)"
