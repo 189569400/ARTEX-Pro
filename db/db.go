@@ -131,12 +131,19 @@ func ensureDatabase(dsn string) error {
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
 func Open(dsn string) (*DB, error) {
+	db, _, err := OpenWithInitStatus(dsn)
+	return db, err
+}
+
+// OpenWithInitStatus reports whether this call initialized the application
+// schema. Inspecting the tables after Open cannot distinguish an upgrade.
+func OpenWithInitStatus(dsn string) (*DB, bool, error) {
 	if err := ensureDatabase(dsn); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
 	// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
@@ -150,7 +157,7 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
-		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+		return nil, false, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
 	d := &DB{sqlDB}
 	newDatabase := false
@@ -178,9 +185,9 @@ func Open(dsn string) (*DB, error) {
 	})
 	if err != nil {
 		sqlDB.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return d, nil
+	return d, newDatabase, nil
 }
 
 // seedNewDeploymentDefaults runs only when Open found no application settings
@@ -194,6 +201,16 @@ func (d *DB) seedNewDeploymentDefaults() error {
 	defer tx.Rollback()
 	if err := seedNewDeploymentRuntimeDefaults(tx); err != nil {
 		return err
+	}
+	// An absent grant can be an explicit revocation. Only a new installation
+	// can safely grant the built-in defaults without changing operator choices.
+	if _, err := tx.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT a.id, 'mcp', m.id, '', true
+FROM agents AS a CROSS JOIN mcp_servers AS m
+WHERE m.name IN ('browser', 'ScopeSentry')
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`); err != nil {
+		return fmt.Errorf("seed initial MCP visibility: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit defaults transaction: %w", err)

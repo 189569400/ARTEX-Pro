@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -297,9 +298,9 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 	}
 }
 
-func TestDefaultMCPAccessMigratesAndSeedsNewAgents(t *testing.T) {
+func TestDefaultMCPAccessPreservesExistingChoicesAndSeedsNewAgents(t *testing.T) {
 	dsn := isolatedTestDSN(t)
-	d, err := Open(dsn)
+	d, fresh, err := OpenWithInitStatus(dsn)
 	if err != nil {
 		t.Fatalf("open isolated PostgreSQL database: %v", err)
 	}
@@ -309,6 +310,25 @@ func TestDefaultMCPAccessMigratesAndSeedsNewAgents(t *testing.T) {
 		}
 	})
 
+	reopen := func() {
+		t.Helper()
+		next, initialized, err := OpenWithInitStatus(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := d
+		d = next
+		if initialized {
+			t.Error("existing deployment classified as new")
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !fresh {
+		t.Fatal("empty test database classified as existing")
+	}
 	agents, err := d.ListAgents()
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +336,17 @@ func TestDefaultMCPAccessMigratesAndSeedsNewAgents(t *testing.T) {
 	worker, err := d.GetAgentByKey("worker")
 	if err != nil || worker == nil {
 		t.Fatalf("worker agent: %v", err)
+	}
+	var browserID int64
+	var enabled bool
+	if err := d.QueryRow(`SELECT id, enabled FROM mcp_servers WHERE name='browser'`).Scan(&browserID, &enabled); err != nil || !enabled {
+		t.Fatalf("new database browser default: enabled=%v err=%v", enabled, err)
+	}
+	if ids, err := d.ResourceAgents("mcp", browserID); err != nil || len(ids) != len(agents) {
+		t.Fatalf("new database browser visibility: agents=%v err=%v", ids, err)
+	}
+	if err := d.ToggleVisibility(worker.ID, "mcp", browserID, false); err != nil {
+		t.Fatal(err)
 	}
 	newMCP := &MCPServer{
 		Name: "test-configured-mcp", Transport: "http", URL: "http://127.0.0.1:12345",
@@ -384,43 +415,37 @@ VALUES ($1, 'mcp', $2, '', false)`, worker.ID, mcpID); err != nil {
 	if err := d.SeedDefaultSkillVisibility("test-installed-skill"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.ApplyDefaultMCPAccessOnce(); err != nil {
-		t.Fatalf("apply MCP access defaults: %v", err)
-	}
-
+	reopen()
 	servers, err := d.ListMCP()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var browserEnabled, configuredMCPEnabled, scopeSentryDisabled bool
+	disabled := 0
 	for _, server := range servers {
-		switch server.Name {
-		case "browser":
-			browserEnabled = server.Enabled
-		case "test-configured-mcp":
-			configuredMCPEnabled = server.Enabled
-		case "ScopeSentry":
-			scopeSentryDisabled = !server.Enabled
+		if server.ID == browserID || server.ID == mcpID || server.ID == placeholderID {
+			if server.Enabled {
+				t.Fatalf("reopening enabled disabled MCP %d", server.ID)
+			}
+			disabled++
 		}
 	}
-	if !browserEnabled {
-		t.Fatal("configured browser MCP should be enabled by the migration")
+	if disabled != 3 {
+		t.Fatalf("expected three preserved disabled records, got %d", disabled)
 	}
-	if !configuredMCPEnabled {
-		t.Fatal("configured MCP should be enabled by the migration")
+	if ids, err := d.ResourceAgents("mcp", browserID); err != nil || len(ids) != len(agents)-1 {
+		t.Fatalf("reopening changed browser grants: agents=%v err=%v", ids, err)
 	}
-	if !scopeSentryDisabled {
-		t.Fatal("unconfigured ScopeSentry placeholder should remain disabled")
+	repaired, err := d.CreateAgentWithoutMCPAccess("upgrade_agent", "Upgrade Agent", "")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	visibleAgents, err = d.ResourceAgents("mcp", mcpID)
-	if err != nil || len(visibleAgents) != len(agents)-1 {
-		t.Fatalf("migrated MCP visibility=%v err=%v, want all agents except the explicit opt-out", visibleAgents, err)
+	if ids, err := d.AgentVisible(repaired.ID, "mcp"); err != nil || len(ids) != 0 {
+		t.Fatalf("automatic repair granted MCP access: %v, err=%v", ids, err)
 	}
-	for _, id := range visibleAgents {
-		if id == worker.ID {
-			t.Fatal("initial migration overwrote an explicit MCP opt-out")
-		}
+	var rows, optedOut int
+	if err := d.QueryRow(`SELECT count(*), count(*) FILTER (WHERE agent_id=$2 AND NOT enabled)
+FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, mcpID, worker.ID).Scan(&rows, &optedOut); err != nil || rows != 1 || optedOut != 1 {
+		t.Fatalf("reopening changed MCP visibility: rows=%d optedOut=%d err=%v", rows, optedOut, err)
 	}
 	for _, agent := range agents {
 		names, err := d.AgentSkillNames(agent.ID)
@@ -468,9 +493,7 @@ VALUES ($1, 'mcp', $2, '', false)`, worker.ID, mcpID); err != nil {
 	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, worker.ID, mcpID); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.ApplyDefaultMCPAccessOnce(); err != nil {
-		t.Fatalf("repeat MCP defaults migration: %v", err)
-	}
+	reopen()
 	servers, err = d.ListMCP()
 	if err != nil {
 		t.Fatal(err)
@@ -623,11 +646,15 @@ func TestConfigStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// agent-side write. MCP is id-keyed (generic visibility join); skills are now
-	// filesystem-based, so their visibility is keyed by skill (directory) name in a
-	// dedicated table. Clear any pre-existing MCP visibility rows so the assertions
-	// below isolate on exactly what this test sets.
-	d.Exec(`DELETE FROM agent_visibility WHERE resource_kind = 'mcp' AND resource_id = $1`, mid)
+	// Toggling this resource must leave the agent's built-in grants intact.
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE resource_kind = 'mcp' AND resource_id = $1`, mid); err != nil {
+		t.Fatal(err)
+	}
+	before, err := d.AgentVisible(ag.ID, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(before)
 	if err := d.ToggleVisibility(ag.ID, "mcp", mid, true); err != nil {
 		t.Fatal(err)
 	}
@@ -638,9 +665,12 @@ func TestConfigStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	// agent-side read
-	vm, _ := d.AgentVisible(ag.ID, "mcp")
-	if len(vm) != 1 || vm[0] != mid {
-		t.Fatalf("agent visible mcp: %+v", vm)
+	vm, err := d.AgentVisible(ag.ID, "mcp")
+	want := append(slices.Clone(before), mid)
+	slices.Sort(want)
+	slices.Sort(vm)
+	if err != nil || !slices.Equal(vm, want) {
+		t.Fatalf("agent visible mcp: %v, want %v, err=%v", vm, want, err)
 	}
 	// resource-side read (same join row) → bidirectional
 	ra, _ := d.ResourceAgents("mcp", mid)
@@ -648,10 +678,13 @@ func TestConfigStores(t *testing.T) {
 		t.Fatalf("resource agents: %+v", ra)
 	}
 	// toggle off
-	d.ToggleVisibility(ag.ID, "mcp", mid, false)
-	vm2, _ := d.AgentVisible(ag.ID, "mcp")
-	if len(vm2) != 0 {
-		t.Fatalf("after toggle off: %+v", vm2)
+	if err := d.ToggleVisibility(ag.ID, "mcp", mid, false); err != nil {
+		t.Fatal(err)
+	}
+	vm2, err := d.AgentVisible(ag.ID, "mcp")
+	slices.Sort(vm2)
+	if err != nil || !slices.Equal(vm2, before) {
+		t.Fatalf("after toggle off: %v, want %v, err=%v", vm2, before, err)
 	}
 	// skill visibility is name-keyed: verify the read, then deleting the skill's
 	// visibility rows (called when a skill is removed) clears it.

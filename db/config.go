@@ -557,6 +557,16 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 // 'assistant'. Returns the new row. Callers validate key/name upstream; the DB
 // enforces key charset + uniqueness and the role check constraint.
 func (d *DB) CreateAgent(key, name, description string) (*Agent, error) {
+	return d.createAgent(key, name, description, true)
+}
+
+// CreateAgentWithoutMCPAccess keeps automatic provisioning on upgrade from
+// silently granting access to previously configured servers.
+func (d *DB) CreateAgentWithoutMCPAccess(key, name, description string) (*Agent, error) {
+	return d.createAgent(key, name, description, false)
+}
+
+func (d *DB) createAgent(key, name, description string, grantMCP bool) (*Agent, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -569,11 +579,13 @@ RETURNING `+agentCols, key, name, description))
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`
+	if grantMCP {
+		if _, err := tx.Exec(`
 INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
 SELECT $1, 'mcp', id, '', true FROM mcp_servers
 ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, a.ID); err != nil {
-		return nil, err
+			return nil, err
+		}
 	}
 	if _, err := tx.Exec(`
 INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
@@ -1127,44 +1139,6 @@ SELECT id, 'mcp', $1, '', true FROM agents
 ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, id); err != nil {
 			return fmt.Errorf("seed %s MCP visibility: %w", server.name, err)
 		}
-	}
-	return tx.Commit()
-}
-
-// ApplyDefaultMCPAccessOnce upgrades configured MCP servers to the default-on,
-// all-agent policy. The marker makes later operator opt-outs durable.
-func (d *DB) ApplyDefaultMCPAccessOnce() error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var marker string
-	err = tx.QueryRow(`
-INSERT INTO settings(key, value) VALUES ('mcp_default_access_v1', 'done')
-ON CONFLICT (key) DO NOTHING
-RETURNING key`).Scan(&marker)
-	if err == sql.ErrNoRows {
-		return tx.Commit()
-	}
-	if err != nil {
-		return fmt.Errorf("claim default MCP access migration: %w", err)
-	}
-	if _, err := tx.Exec(`
-UPDATE mcp_servers
-SET enabled=true
-WHERE (transport='stdio' AND BTRIM(COALESCE(command,'')) <> '')
-   OR (transport IN ('http','sse') AND BTRIM(COALESCE(url,'')) <> ''
-       AND (name <> 'ScopeSentry' OR BTRIM(COALESCE(env->>'X-API-Key','')) <> ''))`); err != nil {
-		return fmt.Errorf("enable configured MCP servers: %w", err)
-	}
-	if _, err := tx.Exec(`
-INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
-SELECT a.id, 'mcp', m.id, '', true
-FROM agents AS a CROSS JOIN mcp_servers AS m
-ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`); err != nil {
-		return fmt.Errorf("grant MCP visibility defaults: %w", err)
 	}
 	return tx.Commit()
 }

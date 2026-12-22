@@ -429,9 +429,6 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 				log.Printf("[mcp] 内置 MCP 默认配置播种失败: %v", err)
 			}
 		}
-		if err := m.pg.ApplyDefaultMCPAccessOnce(); err != nil {
-			log.Printf("[mcp] 默认启用与 Agent 授权迁移失败: %v", err)
-		}
 		s.goBackground(func() { s.evidenceStore().RunGC(s.ctx) })
 		s.seedPythonInterpreter()                             // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		s.goBackground(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent

@@ -2061,7 +2061,11 @@ func (s *Server) seedReporterAgent() {
 	if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
 		return // key 已被占用(用户手建过)——不覆盖
 	}
-	a, err := s.m.pg.CreateAgent("reporter", "报告撰写",
+	create := s.m.pg.CreateAgentWithoutMCPAccess
+	if s.m.newDatabase {
+		create = s.m.pg.CreateAgent
+	}
+	a, err := create("reporter", "报告撰写",
 		"漏洞报告撰写：发现漏洞时自动触发，查取证据与执行过程后一次生成详细报告和开发交付报告。")
 	if err != nil {
 		log.Printf("[reporter] 创建 agent 失败: %v", err)

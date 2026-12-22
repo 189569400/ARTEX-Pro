@@ -251,6 +251,7 @@ type Manager struct {
 	dir          string
 	workspaceDir string
 	pg           *pgdb.DB
+	newDatabase  bool
 	assets       *pgdb.AssetStore
 	traffic      *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich       *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
@@ -401,7 +402,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, err
 	}
 	log.Printf("[pg] 数据库配置来源: %s", source)
-	pg, err := pgdb.Open(dsn)
+	pg, newDatabase, err := pgdb.OpenWithInitStatus(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +416,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, workspaceDir: workspaceDir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, workspaceDir: workspaceDir, pg: pg, newDatabase: newDatabase, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
