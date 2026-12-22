@@ -50,6 +50,8 @@ test("a real HTTP/1 server rejects literal HTTP/2.0 with 505 and accepts the cop
       [
         "from http.server import BaseHTTPRequestHandler, HTTPServer",
         "class Handler(BaseHTTPRequestHandler):",
+        // 解析请求行失败时仍需要状态行，Python 默认按 HTTP/0.9 省略响应头。
+        " default_request_version = 'HTTP/1.0'",
         " def do_GET(self):",
         "  self.send_response(200)",
         "  self.send_header('Content-Length', '2')",
