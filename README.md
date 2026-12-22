@@ -116,7 +116,9 @@ go test ./agent ./server ./sandbox
 git diff --check
 ```
 
-需要 PostgreSQL 的集成测试须显式连接隔离测试库；未配置时部分用例会跳过。前端检查若出现既有基线问题，应在提交说明中区分新增问题与既有问题，避免无关的全文件格式化。
+需要 PostgreSQL 的集成测试须显式连接隔离测试库。未配置时部分用例会跳过。运行 `go run ./scripts/test-go-isolated` 前，为 `ARTEX_PG_DSN` 和 `ARTEX_TEST_PG_DSN` 指定本机回环测试库，库名须含独立的 `test` 标记。使用 Unix 套接字时，URL 不填主机，通过单个 `host` 参数指定系统临时目录下的 `artex-pg-test-*/socket`，库名以 `artex_test_` 开头。其他可用查询参数为 `sslmode`、`connect_timeout` 和 `application_name`。
+
+前端检查若出现既有基线问题，应在提交说明中区分新增问题与既有问题，避免无关的全文件格式化。
 
 ## 架构与开发文档
 
@@ -168,6 +170,8 @@ flowchart LR
 提交前同步影响到的文档。有关当前蜜罐识别与规避 Sandbox 和报告恢复的实现，参见 [0.3.21 架构说明](docs/2026-12-03-0.3.21-架构说明.md)。
 
 ## 分支与提交
+
+发布标签采用 `v主版本.次版本.修订号` 格式。带预发布后缀的标签（如 `v0.3.21-rc.1`）生成 GitHub 预发布和对应版本的镜像。只有正式版本会更新 GitHub 最新版本及镜像的 `latest` 标签。
 
 在 `artex-dev` 完成功能、测试和评审后，通过 Pull Request 合入 `main`。提交信息使用 `<type>(<scope>): <简体中文主题>`，例如：
 
