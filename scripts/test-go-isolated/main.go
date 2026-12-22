@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/internal/testpg"
 )
 
 const testDatabaseTimeout = 15 * time.Second
@@ -27,11 +27,11 @@ func main() {
 
 func run(requestedPackages []string) error {
 	baseDSN := os.Getenv("ARTEX_PG_DSN")
-	if _, err := testDatabaseURL(baseDSN); err != nil {
+	if _, err := testpg.Parse(baseDSN); err != nil {
 		return err
 	}
 	baseIntegrationDSN := os.Getenv("ARTEX_TEST_PG_DSN")
-	if _, err := testDatabaseURL(baseIntegrationDSN); err != nil {
+	if _, err := testpg.Parse(baseIntegrationDSN); err != nil {
 		return fmt.Errorf("ARTEX_TEST_PG_DSN: %w", err)
 	}
 
@@ -223,7 +223,7 @@ func testDatabaseIdentifier(databaseName string) (pgx.Identifier, error) {
 }
 
 func maintenanceDSN(testDSN string) (string, error) {
-	u, err := testDatabaseURL(testDSN)
+	u, err := testpg.Parse(testDSN)
 	if err != nil {
 		return "", err
 	}
@@ -232,23 +232,8 @@ func maintenanceDSN(testDSN string) (string, error) {
 	return u.String(), nil
 }
 
-func testDatabaseURL(dsn string) (*url.URL, error) {
-	u, err := url.Parse(dsn)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		return nil, errors.New("必须配置 PostgreSQL URL 格式的测试 DSN")
-	}
-	host := strings.ToLower(u.Hostname())
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		return nil, errors.New("测试数据库必须位于本机，拒绝连接非 loopback 主机")
-	}
-	if !strings.Contains(strings.ToLower(strings.TrimPrefix(u.Path, "/")), "test") {
-		return nil, errors.New("测试数据库名称必须包含 test")
-	}
-	return u, nil
-}
-
 func withDatabaseName(dsn, databaseName string) (string, error) {
-	u, err := testDatabaseURL(dsn)
+	u, err := testpg.Parse(dsn)
 	if err != nil {
 		return "", err
 	}

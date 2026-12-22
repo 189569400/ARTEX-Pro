@@ -7,11 +7,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/internal/testpg"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
@@ -32,43 +32,9 @@ func openSandboxIntegrationDB(t *testing.T) *db.DB {
 	return pg
 }
 
-var sandboxTestDatabase = regexp.MustCompile(`(^|[_-])test([_-]|$)`)
-
 func validSandboxTestDSN(dsn string) bool {
-	u, err := url.Parse(dsn)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Fragment != "" {
-		return false
-	}
-	name := strings.TrimPrefix(u.Path, "/")
-	if !sandboxTestDatabase.MatchString(name) || strings.Contains(name, "/") || len(name) > 63 {
-		return false
-	}
-	params, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return false
-	}
-	// pgx 可用查询参数重定向连接，不能只校验 URL 的主机和路径。
-	for key := range params {
-		switch strings.ToLower(key) {
-		case "host":
-			if key != "host" || u.Host != "" || len(params[key]) != 1 {
-				return false
-			}
-		case "hostaddr", "port", "dbname", "database", "service", "servicefile":
-			return false
-		}
-	}
-	if u.Host != "" {
-		return u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"
-	}
-	dir := params.Get("host")
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.Contains(dir, ",") ||
-		!strings.HasPrefix(name, "artex_test_") {
-		return false
-	}
-	parent := filepath.Dir(dir)
-	return filepath.Dir(parent) == os.TempDir() && strings.HasPrefix(filepath.Base(parent), "artex-pg-test-") &&
-		filepath.Base(dir) == "socket"
+	_, err := testpg.Parse(dsn)
+	return err == nil
 }
 
 func TestSandboxTestDSNRequiresLocalTestDatabase(t *testing.T) {

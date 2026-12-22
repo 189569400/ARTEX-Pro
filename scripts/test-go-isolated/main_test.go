@@ -5,13 +5,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/wpsec/ARTEX-local/internal/testpg"
 )
 
 func TestWithDatabaseNamePreservesTestURLSettings(t *testing.T) {
@@ -24,6 +27,45 @@ func TestWithDatabaseNamePreservesTestURLSettings(t *testing.T) {
 	}
 }
 
+func TestIsolatedTestURLsKeepPrivateSocket(t *testing.T) {
+	socket := filepath.Join(os.TempDir(), "artex-pg-test-fixture", "socket")
+	base := "postgres:///artex_test_control?sslmode=disable&host=" + url.QueryEscape(socket)
+	dsn, err := withDatabaseName(base, "artex_test_isolated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := testpg.Parse(dsn)
+	if err != nil || u.Path != "/artex_test_isolated" || u.Host != "" || u.Query().Get("host") != socket {
+		t.Fatal("derived package DSN lost the private socket")
+	}
+	admin, err := maintenanceDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err = url.Parse(admin)
+	if err != nil || u.Path != "/postgres" || u.Host != "" || u.Query().Get("host") != socket {
+		t.Fatal("maintenance DSN lost the private socket")
+	}
+}
+
+func TestIsolatedTestURLsRejectAmbiguousDestinations(t *testing.T) {
+	for _, dsn := range []string{
+		"postgres://localhost/latest",
+		"postgres://localhost/artex_test?host=localhost",
+		"postgres://localhost/artex_test?dbname=other",
+		"postgres://localhost/artex_test?service=local",
+		"postgres://localhost/artex_test?sslmode=disable&sslmode=require",
+		"postgres://localhost/artex_test%2Fother",
+	} {
+		if _, err := withDatabaseName(dsn, "artex_test_isolated"); err == nil {
+			t.Error("package DSN accepted ambiguous destination")
+		}
+		if _, err := maintenanceDSN(dsn); err == nil {
+			t.Error("maintenance DSN accepted ambiguous destination")
+		}
+	}
+}
+
 func TestTestDatabaseURLRejectsNonLoopbackAndNonTestDatabases(t *testing.T) {
 	for _, dsn := range []string{
 		"postgres://postgres@db.example:5432/artex_test?sslmode=disable",
@@ -32,7 +74,7 @@ func TestTestDatabaseURLRejectsNonLoopbackAndNonTestDatabases(t *testing.T) {
 		"host=localhost dbname=artex_test",
 	} {
 		t.Run(dsn, func(t *testing.T) {
-			if _, err := testDatabaseURL(dsn); err == nil {
+			if _, err := testpg.Parse(dsn); err == nil {
 				t.Fatal("unsafe or invalid test DSN was accepted")
 			}
 		})
@@ -77,7 +119,7 @@ func TestPostgresTemporaryDatabaseLifecycle(t *testing.T) {
 	if dsn == "" {
 		t.Skip("isolated PostgreSQL test DSN is not configured")
 	}
-	if _, err := testDatabaseURL(dsn); err != nil {
+	if _, err := testpg.Parse(dsn); err != nil {
 		t.Fatal(err)
 	}
 
